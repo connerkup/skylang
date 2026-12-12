@@ -318,3 +318,208 @@ def test_native_bench_subcommand(tmp_path: Path):
     stats = json.loads(proc.stdout)
     assert stats["iterations"] == 5
     assert stats["median_ms"] >= 0.0
+
+
+def test_native_multifile_project_check_and_errors(tmp_path: Path):
+    bin_path = _ensure_rust_native()
+    proj = tmp_path / "wallet_proj"
+    proj.mkdir()
+    (proj / "entities.lx").write_text(
+        """system MultiWallet:
+  dof: 1
+  entity Wallet:
+    id: UUID
+    balance: Quantity
+    invariant nonneg: balance >= 0
+  store Db: Relational<Wallet>
+""",
+        encoding="utf-8",
+    )
+    (proj / "main.lx").write_text(
+        """import "./entities.lx"
+
+system MultiWallet:
+  contract Credit(id: UUID, amount: Quantity):
+    guarantee: Atomic
+    require amount >= 1 && amount <= 1000 else "BAD_AMT"
+    w = Db.get(Wallet, id) else "NF"
+    require w.balance <= 1000000 else "CAP"
+    w.balance += amount
+    Db.save(w)
+""",
+        encoding="utf-8",
+    )
+    cert_out = tmp_path / "project_cert.json"
+    proc = subprocess.run(
+        [str(bin_path), "check", str(proj), "--json", "--emit-cert", str(cert_out)],
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    rep = json.loads(proc.stdout)
+    assert rep["passed"] is True
+    assert rep["halted"] is False
+    assert cert_out.is_file()
+    chk = verify_proof_certificate(
+        json.loads(cert_out.read_text(encoding="utf-8")),
+        require_no_oracle=True,
+    )
+    assert chk.ok is True, chk.reason
+
+    # Missing import -> LXP001
+    miss = tmp_path / "missing"
+    miss.mkdir()
+    (miss / "main.lx").write_text('import "./ghost.lx"\nsystem S { entity E { id: UUID } }', encoding="utf-8")
+    p_miss = subprocess.run([str(bin_path), "check", str(miss), "--json"], capture_output=True, text=True)
+    assert p_miss.returncode == 2
+    assert any(d["code"] == "LXP001" for d in json.loads(p_miss.stdout)["diagnostics"])
+
+    # Cyclic import -> LXP001
+    cyc = tmp_path / "cycle"
+    cyc.mkdir()
+    (cyc / "a.lx").write_text('import "./b.lx"\nsystem S { entity E { id: UUID } }', encoding="utf-8")
+    (cyc / "b.lx").write_text('import "./a.lx"\nsystem S { store Db: Relational<E> }', encoding="utf-8")
+    p_cyc = subprocess.run([str(bin_path), "check", str(cyc / "a.lx"), "--json"], capture_output=True, text=True)
+    assert p_cyc.returncode == 2
+    assert any(d["code"] == "LXP001" for d in json.loads(p_cyc.stdout)["diagnostics"])
+
+    # Duplicate entity across modules -> LXR001
+    dup = tmp_path / "dup"
+    dup.mkdir()
+    (dup / "a.lx").write_text("system S { entity E { id: UUID } }", encoding="utf-8")
+    (dup / "main.lx").write_text('import "./a.lx"\nsystem S { entity E { id: UUID } }', encoding="utf-8")
+    p_dup = subprocess.run([str(bin_path), "check", str(dup), "--json"], capture_output=True, text=True)
+    assert p_dup.returncode == 2
+    assert any(d["code"] == "LXR001" for d in json.loads(p_dup.stdout)["diagnostics"])
+
+
+def test_native_lsp_multifile_cross_file_hover_definition_and_live_refresh(tmp_path: Path):
+    bin_path = _ensure_rust_native()
+    entities_src = """system MultiApp:
+  dof: 1
+  entity Wallet:
+    id: UUID
+    balance: Quantity
+    invariant nonneg: balance >= 0
+  store Db: Relational<Wallet>
+"""
+    main_src = """import "./entities.lx"
+
+system MultiApp:
+  contract Credit(id: UUID, amount: Quantity):
+    guarantee: Atomic
+    require amount >= 1 && amount <= 1000 else "BAD_AMT"
+    w = Db.get(Wallet, id) else "NF"
+    require w.balance <= 1000000 else "CAP"
+    w.balance += amount
+    Db.save(w)
+"""
+    entities_lx = tmp_path / "entities.lx"
+    entities_lx.write_text(entities_src, encoding="utf-8")
+    main_lx = tmp_path / "main.lx"
+    main_lx.write_text(main_src, encoding="utf-8")
+    main_uri = main_lx.resolve().as_uri()
+    ent_uri = entities_lx.resolve().as_uri()
+
+    proc = subprocess.Popen(
+        [str(bin_path), "lsp"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    assert proc.stdin is not None and proc.stdout is not None
+    try:
+        proc.stdin.write(
+            _frame({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}})
+        )
+        proc.stdin.flush()
+        _read_until_id(proc.stdout, 1)
+        proc.stdin.write(_frame({"jsonrpc": "2.0", "method": "initialized", "params": {}}))
+
+        proc.stdin.write(
+            _frame(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/didOpen",
+                    "params": {"textDocument": {"uri": main_uri, "text": main_src}},
+                }
+            )
+        )
+        proc.stdin.flush()
+        main_diags = _read_notification(proc.stdout, "textDocument/publishDiagnostics")
+        assert main_diags["params"]["diagnostics"] == []
+
+        # Hover on imported `Wallet` inside `w = Db.get(Wallet, id)` (line index 6, character 16)
+        proc.stdin.write(
+            _frame(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "textDocument/hover",
+                    "params": {"textDocument": {"uri": main_uri}, "position": {"line": 6, "character": 16}},
+                }
+            )
+        )
+        proc.stdin.flush()
+        hov = _read_until_id(proc.stdout, 2)
+        assert "Wallet" in hov["result"]["contents"]["value"]
+        assert "entities.lx" in hov["result"]["contents"]["value"]
+
+        # Go-to-definition on imported `Wallet` jumps to entities.lx
+        proc.stdin.write(
+            _frame(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "textDocument/definition",
+                    "params": {"textDocument": {"uri": main_uri}, "position": {"line": 6, "character": 16}},
+                }
+            )
+        )
+        proc.stdin.flush()
+        defn = _read_until_id(proc.stdout, 3)
+        assert defn["result"] and defn["result"][0]["uri"].lower().endswith("entities.lx")
+        assert defn["result"][0]["range"]["start"]["line"] == 2  # `  entity Wallet:` on 0-based line 2
+
+        # Unsaved didChange on entities.lx breaking `Wallet` -> main.lx diagnostics refresh live
+        proc.stdin.write(
+            _frame(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/didOpen",
+                    "params": {"textDocument": {"uri": ent_uri, "text": entities_src}},
+                }
+            )
+        )
+        proc.stdin.write(
+            _frame(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/didChange",
+                    "params": {
+                        "textDocument": {"uri": ent_uri},
+                        "contentChanges": [{"text": entities_src.replace("balance >= 0", "balance >= 9999999")}],
+                    },
+                }
+            )
+        )
+        proc.stdin.flush()
+        # Drain notifications until we observe main_uri re-published with non-empty diagnostics
+        saw_refreshed_error = False
+        for _ in range(5):
+            note = _read_notification(proc.stdout, "textDocument/publishDiagnostics")
+            if note["params"]["uri"] == main_uri and note["params"]["diagnostics"]:
+                saw_refreshed_error = True
+                break
+        assert saw_refreshed_error, "expected live refresh of importing main.lx diagnostics"
+
+        proc.stdin.write(_frame({"jsonrpc": "2.0", "id": 4, "method": "shutdown", "params": None}))
+        proc.stdin.flush()
+        _read_until_id(proc.stdout, 4)
+        proc.stdin.write(_frame({"jsonrpc": "2.0", "method": "exit", "params": None}))
+        proc.stdin.flush()
+        assert proc.wait(timeout=10) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)

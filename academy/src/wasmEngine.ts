@@ -16,9 +16,12 @@ interface SkyLangWasmExports extends WebAssembly.Exports {
   wasm_alloc: (len: number) => number;
   wasm_dealloc: (ptr: number, len: number) => void;
   wasm_analyze: (ptr: number, len: number) => bigint;
+  wasm_analyze_project: (ptr: number, len: number) => bigint;
   wasm_verify_cert: (ptr: number, len: number, strictNoOracle: number) => bigint;
   wasm_hover: (ptr: number, len: number, line: number, col: number) => bigint;
+  wasm_hover_project: (ptr: number, len: number) => bigint;
   wasm_seed_state: (ptr: number, len: number) => bigint;
+  wasm_seed_project: (ptr: number, len: number) => bigint;
   wasm_execute: (ptr: number, len: number) => bigint;
   wasm_analyze_forge: (ptr: number, len: number) => bigint;
   wasm_execute_forge: (ptr: number, len: number) => bigint;
@@ -82,6 +85,62 @@ export async function analyzeLoom(source: string): Promise<WasmAnalysisResult> {
   const parsed = readPacked(exp, u64) as Omit<WasmAnalysisResult, "elapsed_ms">;
   const elapsed_ms = Math.round((performance.now() - t0) * 1000) / 1000;
   return { ...parsed, elapsed_ms };
+}
+
+export async function analyzeLoomProject(
+  files: Record<string, string>,
+  entry?: string
+): Promise<WasmAnalysisResult> {
+  const exp = await getWasm();
+  const t0 = performance.now();
+  const payload = JSON.stringify(entry !== undefined ? { entry, files } : { files });
+  const bytes = enc.encode(payload);
+  const ptr = exp.wasm_alloc(bytes.length);
+  if (bytes.length > 0) {
+    new Uint8Array(exp.memory.buffer).set(bytes, ptr);
+  }
+  const u64 = exp.wasm_analyze_project(ptr, bytes.length);
+  exp.wasm_dealloc(ptr, bytes.length);
+  const parsed = readPacked(exp, u64) as Omit<WasmAnalysisResult, "elapsed_ms">;
+  const elapsed_ms = Math.round((performance.now() - t0) * 1000) / 1000;
+  return { ...parsed, elapsed_ms };
+}
+
+export async function hoverLoomProject(
+  files: Record<string, string>,
+  file: string,
+  line: number,
+  col: number,
+  entry?: string
+): Promise<HoverResult | null> {
+  const exp = await getWasm();
+  const payload = JSON.stringify(
+    entry !== undefined ? { entry, file, line, col, files } : { file, line, col, files }
+  );
+  const bytes = enc.encode(payload);
+  const ptr = exp.wasm_alloc(bytes.length);
+  if (bytes.length > 0) {
+    new Uint8Array(exp.memory.buffer).set(bytes, ptr);
+  }
+  const u64 = exp.wasm_hover_project(ptr, bytes.length);
+  exp.wasm_dealloc(ptr, bytes.length);
+  return readPacked(exp, u64) as HoverResult | null;
+}
+
+export async function seedLoomProject(
+  files: Record<string, string>,
+  entry?: string
+): Promise<SeedStateResult> {
+  const exp = await getWasm();
+  const payload = JSON.stringify(entry !== undefined ? { entry, files } : { files });
+  const bytes = enc.encode(payload);
+  const ptr = exp.wasm_alloc(bytes.length);
+  if (bytes.length > 0) {
+    new Uint8Array(exp.memory.buffer).set(bytes, ptr);
+  }
+  const u64 = exp.wasm_seed_project(ptr, bytes.length);
+  exp.wasm_dealloc(ptr, bytes.length);
+  return readPacked(exp, u64) as SeedStateResult;
 }
 
 export async function verifyCertWasm(

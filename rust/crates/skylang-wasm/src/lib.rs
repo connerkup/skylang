@@ -10,6 +10,9 @@ use std::collections::BTreeMap;
 use skylang_core::ast::{Program, Span};
 use skylang_core::constructive::verify_program_constructive;
 use skylang_core::parser::parse_source;
+use skylang_core::project::{
+    load_project_from_map, normalize_virtual_path, LoadedProject, ProjectError,
+};
 use skylang_e3::certificate::verify_proof_certificate;
 use skylang_e3::json::{parse_json, to_canonical_json, JsonValue};
 
@@ -64,49 +67,132 @@ fn sym_obj(name: &str, kind: &str, span: Span) -> JsonValue {
     JsonValue::Object(m)
 }
 
+pub(crate) fn load_project_from_json_value(req: &JsonValue) -> Result<LoadedProject, ProjectError> {
+    let entry = req.get("entry").and_then(JsonValue::as_str).unwrap_or("");
+    let Some(files_obj) = req.get("files").and_then(JsonValue::as_object) else {
+        return Err(ProjectError::new(
+            "LXP001",
+            "project request missing `files` object",
+            None,
+            Span::zero(),
+        ));
+    };
+    let mut files = BTreeMap::new();
+    for (k, v) in files_obj {
+        let Some(src) = v.as_str() else {
+            return Err(ProjectError::new(
+                "LXP001",
+                format!("file `{k}` source must be a string"),
+                Some(k.clone()),
+                Span::zero(),
+            ));
+        };
+        files.insert(k.clone(), src.to_string());
+    }
+    load_project_from_map(entry, &files)
+}
+
+fn error_analysis_json(
+    code: &str,
+    message: &str,
+    file: Option<&str>,
+    line: usize,
+    col: usize,
+) -> String {
+    let mut dm = BTreeMap::new();
+    dm.insert("code".to_string(), JsonValue::Str(code.to_string()));
+    dm.insert("message".to_string(), JsonValue::Str(message.to_string()));
+    dm.insert("line".to_string(), JsonValue::Int(line as i128));
+    dm.insert("col".to_string(), JsonValue::Int(col as i128));
+    if let Some(f) = file {
+        dm.insert("file".to_string(), JsonValue::Str(f.to_string()));
+    }
+
+    let mut out = BTreeMap::new();
+    out.insert("passed".to_string(), JsonValue::Bool(false));
+    out.insert("halted".to_string(), JsonValue::Bool(true));
+    out.insert("obligations_count".to_string(), JsonValue::Int(0));
+    out.insert(
+        "diagnostics".to_string(),
+        JsonValue::Array(vec![JsonValue::Object(dm)]),
+    );
+    out.insert("symbols".to_string(), JsonValue::Array(Vec::new()));
+    out.insert("schema".to_string(), JsonValue::Null);
+    out.insert("emitted_sql".to_string(), JsonValue::Str(String::new()));
+    out.insert("emitted_ts".to_string(), JsonValue::Str(String::new()));
+    to_canonical_json(&JsonValue::Object(out))
+}
+
+fn analyze_program_to_json(
+    prog: &Program,
+    modules: Option<&[String]>,
+    origin_file: Option<&BTreeMap<String, String>>,
+) -> String {
+    let rep = verify_program_constructive(prog);
+    let mut out = rep.to_json().as_object().cloned().unwrap_or_default();
+    if let Some(ref cert) = rep.proof_certificate {
+        let ir = skylang_core::contract_ir::contract_ir(prog);
+        let chk = verify_proof_certificate(cert, true, ir.as_ref());
+        out.insert("cert_verification".to_string(), chk.to_json());
+    }
+    out.insert("symbols".to_string(), symbols_json(prog));
+    out.insert("schema".to_string(), runtime::schema_json(prog));
+    out.insert(
+        "emitted_sql".to_string(),
+        JsonValue::Str(emit_sql_preview(prog)),
+    );
+    out.insert(
+        "emitted_ts".to_string(),
+        JsonValue::Str(emit_ts_preview(prog)),
+    );
+    if let Some(mods) = modules {
+        out.insert(
+            "modules".to_string(),
+            JsonValue::Array(mods.iter().cloned().map(JsonValue::Str).collect()),
+        );
+    }
+    if let Some(origins) = origin_file {
+        out.insert(
+            "origin_file".to_string(),
+            JsonValue::Object(
+                origins
+                    .iter()
+                    .map(|(k, v)| (k.clone(), JsonValue::Str(v.clone())))
+                    .collect(),
+            ),
+        );
+    }
+    to_canonical_json(&JsonValue::Object(out))
+}
+
 pub fn analyze_to_json(source: &str) -> String {
     match parse_source(source) {
-        Err(perr) => {
-            let mut dm = BTreeMap::new();
-            dm.insert("code".to_string(), JsonValue::Str(perr.code));
-            dm.insert("message".to_string(), JsonValue::Str(perr.message));
-            dm.insert("line".to_string(), JsonValue::Int(perr.line as i128));
-            dm.insert("col".to_string(), JsonValue::Int(perr.col as i128));
+        Err(perr) => error_analysis_json(&perr.code, &perr.message, None, perr.line, perr.col),
+        Ok(prog) => analyze_program_to_json(&prog, None, None),
+    }
+}
 
-            let mut out = BTreeMap::new();
-            out.insert("passed".to_string(), JsonValue::Bool(false));
-            out.insert("halted".to_string(), JsonValue::Bool(true));
-            out.insert("obligations_count".to_string(), JsonValue::Int(0));
-            out.insert(
-                "diagnostics".to_string(),
-                JsonValue::Array(vec![JsonValue::Object(dm)]),
-            );
-            out.insert("symbols".to_string(), JsonValue::Array(Vec::new()));
-            out.insert("schema".to_string(), JsonValue::Null);
-            out.insert("emitted_sql".to_string(), JsonValue::Str(String::new()));
-            out.insert("emitted_ts".to_string(), JsonValue::Str(String::new()));
-            to_canonical_json(&JsonValue::Object(out))
+/// Analyze a multi-file Loom virtual workspace JSON payload: `{entry?, files: {path: source}}`.
+pub fn analyze_project_to_json(req_json: &str) -> String {
+    let req = match parse_json(req_json) {
+        Ok(v) => v,
+        Err(e) => {
+            return error_analysis_json("LXP001", &format!("invalid JSON request: {e}"), None, 1, 1);
         }
-        Ok(prog) => {
-            let rep = verify_program_constructive(&prog);
-            let mut out = rep.to_json().as_object().cloned().unwrap_or_default();
-            if let Some(ref cert) = rep.proof_certificate {
-                let ir = skylang_core::contract_ir::contract_ir(&prog);
-                let chk = verify_proof_certificate(cert, true, ir.as_ref());
-                out.insert("cert_verification".to_string(), chk.to_json());
-            }
-            out.insert("symbols".to_string(), symbols_json(&prog));
-            out.insert("schema".to_string(), runtime::schema_json(&prog));
-            out.insert(
-                "emitted_sql".to_string(),
-                JsonValue::Str(emit_sql_preview(&prog)),
-            );
-            out.insert(
-                "emitted_ts".to_string(),
-                JsonValue::Str(emit_ts_preview(&prog)),
-            );
-            to_canonical_json(&JsonValue::Object(out))
-        }
+    };
+    match load_project_from_json_value(&req) {
+        Err(perr) => error_analysis_json(
+            &perr.code,
+            &perr.message,
+            perr.file.as_deref(),
+            perr.line,
+            perr.col,
+        ),
+        Ok(loaded) => analyze_program_to_json(
+            &loaded.program,
+            Some(&loaded.modules),
+            Some(&loaded.origin_file),
+        ),
     }
 }
 
@@ -168,14 +254,11 @@ fn hover_markdown_json(md: &str) -> String {
     to_canonical_json(&JsonValue::Object(m))
 }
 
-pub fn hover_to_json(source: &str, line: usize, col: usize) -> String {
-    let row = match source.lines().nth(line) {
-        Some(r) => r,
-        None => return "null".to_string(),
-    };
+fn token_at_cursor(source: &str, line: usize, col: usize) -> Option<&str> {
+    let row = source.lines().nth(line)?;
     let bytes = row.as_bytes();
     if bytes.is_empty() {
-        return "null".to_string();
+        return None;
     }
     let mut idx = col.min(bytes.len() - 1);
     let is_id = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
@@ -183,7 +266,7 @@ pub fn hover_to_json(source: &str, line: usize, col: usize) -> String {
         idx -= 1;
     }
     if !is_id(bytes[idx]) {
-        return "null".to_string();
+        return None;
     }
     let mut start = idx;
     while start > 0 && is_id(bytes[start - 1]) {
@@ -193,53 +276,60 @@ pub fn hover_to_json(source: &str, line: usize, col: usize) -> String {
     while end < bytes.len() && is_id(bytes[end]) {
         end += 1;
     }
-    let token = &row[start..end];
-    let Ok(prog) = parse_source(source) else {
-        if let Some(doc) = keyword_hover(token) {
-            return hover_markdown_json(doc);
+    Some(&row[start..end])
+}
+
+fn hover_in_program(
+    prog: &Program,
+    token: &str,
+    origin_file: Option<&BTreeMap<String, String>>,
+    current_file: &str,
+) -> String {
+    let origin_tag = |kind: &str, name: &str| -> String {
+        let Some(origins) = origin_file else {
+            return String::new();
+        };
+        let key = format!("{kind}:{name}");
+        match origins.get(&key) {
+            Some(f) if !current_file.is_empty() && f != current_file => format!(" (defined in `{f}`)"),
+            _ => String::new(),
         }
-        return "null".to_string();
     };
-    let rep = verify_program_constructive(&prog);
+    let rep = verify_program_constructive(prog);
     for sys in &prog.systems {
         if sys.name == token {
-            let mut m = BTreeMap::new();
-            m.insert(
-                "markdown".to_string(),
-                JsonValue::Str(format!(
-                    "system `{}` — {} entities, {} contracts (E3: {})",
-                    sys.name,
-                    sys.entities.len(),
-                    sys.contracts.len(),
-                    if rep.passed { "passed" } else { "failed" }
-                )),
-            );
-            return to_canonical_json(&JsonValue::Object(m));
+            return hover_markdown_json(&format!(
+                "system `{}` — {} entities, {} contracts (E3: {})",
+                sys.name,
+                sys.entities.len(),
+                sys.contracts.len(),
+                if rep.passed { "passed" } else { "failed" }
+            ));
         }
         for pr in &sys.principals {
             if pr.name == token {
-                let flds: Vec<String> = pr.fields.iter().map(|f| format!("{}: {}", f.name, f.type_name)).collect();
-                let mut m = BTreeMap::new();
-                m.insert(
-                    "markdown".to_string(),
-                    JsonValue::Str(format!("principal `{}` — fields: {}", pr.name, flds.join(", "))),
-                );
-                return to_canonical_json(&JsonValue::Object(m));
+                let flds: Vec<String> = pr
+                    .fields
+                    .iter()
+                    .map(|f| format!("{}: {}", f.name, f.type_name))
+                    .collect();
+                return hover_markdown_json(&format!(
+                    "principal `{}` — fields: {}{}",
+                    pr.name,
+                    flds.join(", "),
+                    origin_tag("principal", &pr.name)
+                ));
             }
         }
         for rf in &sys.refinements {
             if rf.name == token {
-                let mut m = BTreeMap::new();
-                m.insert(
-                    "markdown".to_string(),
-                    JsonValue::Str(format!(
-                        "refine `{}`: `{}` where `{}`",
-                        rf.name,
-                        rf.base_type,
-                        rf.predicate.to_source()
-                    )),
-                );
-                return to_canonical_json(&JsonValue::Object(m));
+                return hover_markdown_json(&format!(
+                    "refine `{}`: `{}` where `{}`{}",
+                    rf.name,
+                    rf.base_type,
+                    rf.predicate.to_source(),
+                    origin_tag("refinement", &rf.name)
+                ));
             }
         }
         for pol in &sys.policies {
@@ -248,54 +338,54 @@ pub fn hover_to_json(source: &str, line: usize, col: usize) -> String {
                     Some(f) => format!("{}.{f}", pol.entity),
                     None => pol.entity.clone(),
                 };
-                let mut m = BTreeMap::new();
-                m.insert(
-                    "markdown".to_string(),
-                    JsonValue::Str(format!(
-                        "policy `{}` on `{target}`: `{}`",
-                        pol.name,
-                        pol.expr.to_source()
-                    )),
-                );
-                return to_canonical_json(&JsonValue::Object(m));
+                return hover_markdown_json(&format!(
+                    "policy `{}` on `{target}`: `{}`{}",
+                    pol.name,
+                    pol.expr.to_source(),
+                    origin_tag("policy", &pol.name)
+                ));
             }
         }
         for ent in &sys.entities {
             if ent.name == token {
-                let flds: Vec<String> = ent.fields.iter().map(|f| format!("{}: {}", f.name, f.type_name)).collect();
+                let flds: Vec<String> = ent
+                    .fields
+                    .iter()
+                    .map(|f| format!("{}: {}", f.name, f.type_name))
+                    .collect();
                 let trs: Vec<String> = ent.transitions.iter().map(|t| t.field.clone()).collect();
                 let tr_note = if trs.is_empty() {
                     String::new()
                 } else {
                     format!(" | transitions: {}", trs.join(", "))
                 };
-                let mut m = BTreeMap::new();
-                m.insert(
-                    "markdown".to_string(),
-                    JsonValue::Str(format!(
-                        "entity `{}` — fields: {} | invariants: {}{}",
-                        ent.name,
-                        flds.join(", "),
-                        ent.invariants.len(),
-                        tr_note
-                    )),
-                );
-                return to_canonical_json(&JsonValue::Object(m));
+                return hover_markdown_json(&format!(
+                    "entity `{}` — fields: {} | invariants: {}{}{}",
+                    ent.name,
+                    flds.join(", "),
+                    ent.invariants.len(),
+                    tr_note,
+                    origin_tag("entity", &ent.name)
+                ));
             }
         }
         for con in &sys.contracts {
             if con.name == token {
-                let mut m = BTreeMap::new();
-                m.insert(
-                    "markdown".to_string(),
-                    JsonValue::Str(format!(
-                        "contract `{}` — guarantees: {} | E3: {}",
-                        con.name,
-                        if con.guarantees.is_empty() { "none".to_string() } else { con.guarantees.join(", ") },
-                        if rep.passed { "proved_by_construction" } else { "unverified" }
-                    )),
-                );
-                return to_canonical_json(&JsonValue::Object(m));
+                return hover_markdown_json(&format!(
+                    "contract `{}` — guarantees: {} | E3: {}{}",
+                    con.name,
+                    if con.guarantees.is_empty() {
+                        "none".to_string()
+                    } else {
+                        con.guarantees.join(", ")
+                    },
+                    if rep.passed {
+                        "proved_by_construction"
+                    } else {
+                        "unverified"
+                    },
+                    origin_tag("contract", &con.name)
+                ));
             }
         }
     }
@@ -303,6 +393,73 @@ pub fn hover_to_json(source: &str, line: usize, col: usize) -> String {
         return hover_markdown_json(doc);
     }
     "null".to_string()
+}
+
+pub fn hover_to_json(source: &str, line: usize, col: usize) -> String {
+    let Some(token) = token_at_cursor(source, line, col) else {
+        return "null".to_string();
+    };
+    let Ok(prog) = parse_source(source) else {
+        if let Some(doc) = keyword_hover(token) {
+            return hover_markdown_json(doc);
+        }
+        return "null".to_string();
+    };
+    hover_in_program(&prog, token, None, "")
+}
+
+/// Hover lookup inside a virtual multi-file project JSON payload:
+/// `{entry?, file?, line, col, files: {path: source}}`.
+pub fn hover_project_to_json(req_json: &str) -> String {
+    let Ok(req) = parse_json(req_json) else {
+        return "null".to_string();
+    };
+    let Some(files_obj) = req.get("files").and_then(JsonValue::as_object) else {
+        return "null".to_string();
+    };
+    let mut norm_files = BTreeMap::new();
+    for (k, v) in files_obj {
+        if let Some(s) = v.as_str() {
+            norm_files.insert(normalize_virtual_path(k), s.to_string());
+        }
+    }
+    let line = req
+        .get("line")
+        .and_then(JsonValue::as_i128)
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or(0);
+    let col = req
+        .get("col")
+        .and_then(JsonValue::as_i128)
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or(0);
+    let loaded = load_project_from_json_value(&req);
+    let req_file = req
+        .get("file")
+        .and_then(JsonValue::as_str)
+        .map(normalize_virtual_path)
+        .filter(|s| !s.is_empty());
+    let target_file = match (&req_file, &loaded) {
+        (Some(f), _) => f.clone(),
+        (None, Ok(lp)) => lp.entry.clone(),
+        (None, Err(_)) => req
+            .get("entry")
+            .and_then(JsonValue::as_str)
+            .map(normalize_virtual_path)
+            .unwrap_or_else(|| "main.lx".to_string()),
+    };
+    let Some(src) = norm_files.get(&target_file) else {
+        return "null".to_string();
+    };
+    let Some(token) = token_at_cursor(src, line, col) else {
+        return "null".to_string();
+    };
+    match loaded {
+        Ok(lp) => hover_in_program(&lp.program, token, Some(&lp.origin_file), &target_file),
+        Err(_) => keyword_hover(token)
+            .map(hover_markdown_json)
+            .unwrap_or_else(|| "null".to_string()),
+    }
 }
 
 fn pack_output(s: String) -> u64 {
@@ -409,4 +566,25 @@ pub unsafe extern "C" fn wasm_execute_clay(ptr: *const u8, len: usize) -> u64 {
     let slice = if ptr.is_null() || len == 0 { &[] } else { std::slice::from_raw_parts(ptr, len) };
     let s = std::str::from_utf8(slice).unwrap_or("");
     pack_output(clay::execute_clay_to_json(s))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wasm_analyze_project(ptr: *const u8, len: usize) -> u64 {
+    let slice = if ptr.is_null() || len == 0 { &[] } else { std::slice::from_raw_parts(ptr, len) };
+    let s = std::str::from_utf8(slice).unwrap_or("");
+    pack_output(analyze_project_to_json(s))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wasm_hover_project(ptr: *const u8, len: usize) -> u64 {
+    let slice = if ptr.is_null() || len == 0 { &[] } else { std::slice::from_raw_parts(ptr, len) };
+    let s = std::str::from_utf8(slice).unwrap_or("");
+    pack_output(hover_project_to_json(s))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wasm_seed_project(ptr: *const u8, len: usize) -> u64 {
+    let slice = if ptr.is_null() || len == 0 { &[] } else { std::slice::from_raw_parts(ptr, len) };
+    let s = std::str::from_utf8(slice).unwrap_or("");
+    pack_output(runtime::seed_project_to_json(s))
 }

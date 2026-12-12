@@ -35,6 +35,23 @@ def rust_ir(path: Path, native_bin: Path = NATIVE_BIN) -> str:
     return proc.stdout.strip()
 
 
+def python_project_ir(path: Path) -> str:
+    from skylang.loom.ir.contract_ir import canonical_json, contract_ir
+    from skylang.project import load_project
+
+    lp = load_project(path)
+    ir = contract_ir(lp.program)
+    return "null" if ir is None else canonical_json(ir)
+
+
+def rust_project_ir(path: Path, native_bin: Path = NATIVE_BIN) -> str:
+    proc = subprocess.run(
+        [str(native_bin), "parse", str(path), "--project", "--json", "--ir"],
+        capture_output=True, text=True, encoding="utf-8", timeout=NATIVE_TIMEOUT_S,
+    )
+    return proc.stdout.strip()
+
+
 def first_diff(a: Any, b: Any, path: str = "$") -> Tuple[str, Any, Any]:
     if type(a) is not type(b):
         return path, a, b
@@ -51,8 +68,7 @@ def first_diff(a: Any, b: Any, path: str = "$") -> Tuple[str, Any, Any]:
     return path, a, b
 
 
-def compare_file(path: Path, native_bin: Path = NATIVE_BIN) -> Dict[str, Any]:
-    py, rs = python_ir(path), rust_ir(path, native_bin)
+def compare_ir_pair(py: str, rs: str) -> Dict[str, Any]:
     if py == rs:
         return {"status": "identical"}
     try:
@@ -60,6 +76,14 @@ def compare_file(path: Path, native_bin: Path = NATIVE_BIN) -> Dict[str, Any]:
     except json.JSONDecodeError:
         where, a, b = "$", py[:120], rs[:120]
     return {"status": "differ", "path": where, "python": a, "rust": b}
+
+
+def compare_file(path: Path, native_bin: Path = NATIVE_BIN) -> Dict[str, Any]:
+    return compare_ir_pair(python_ir(path), rust_ir(path, native_bin))
+
+
+def compare_project(path: Path, native_bin: Path = NATIVE_BIN) -> Dict[str, Any]:
+    return compare_ir_pair(python_project_ir(path), rust_project_ir(path, native_bin))
 
 
 def main() -> int:

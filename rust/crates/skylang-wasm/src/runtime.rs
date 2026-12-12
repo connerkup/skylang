@@ -931,17 +931,8 @@ fn seed_entity_rows(ent: &Entity, ctx: &SysCtx) -> Vec<BTreeMap<String, Val>> {
     rows
 }
 
-/// Seed an initial deterministic relational store + default principal actor for `source`.
-pub fn seed_state_to_json(source: &str) -> String {
-    let prog = match parse_source(source) {
-        Ok(p) => p,
-        Err(e) => {
-            return to_canonical_json(&obj(vec![
-                ("ok", JsonValue::Bool(false)),
-                ("error", JsonValue::Str(e.message)),
-            ]));
-        }
-    };
+/// Seed an initial deterministic relational store + default principal actor for a parsed `Program`.
+fn seed_state_program(prog: &Program) -> String {
     let Some(sys) = prog.systems.first() else {
         return to_canonical_json(&obj(vec![
             ("ok", JsonValue::Bool(false)),
@@ -975,6 +966,44 @@ pub fn seed_state_to_json(source: &str) -> String {
         ("tables", JsonValue::Object(tables)),
         ("default_actor", default_actor),
     ]))
+}
+
+/// Seed an initial deterministic relational store + default principal actor for `source`.
+pub fn seed_state_to_json(source: &str) -> String {
+    let prog = match parse_source(source) {
+        Ok(p) => p,
+        Err(e) => {
+            return to_canonical_json(&obj(vec![
+                ("ok", JsonValue::Bool(false)),
+                ("error", JsonValue::Str(e.message)),
+            ]));
+        }
+    };
+    seed_state_program(&prog)
+}
+
+/// Seed an initial deterministic relational store for a virtual multi-file project payload:
+/// `{entry?, files: {path: source}}`.
+pub fn seed_project_to_json(req_json: &str) -> String {
+    let req = match parse_json(req_json) {
+        Ok(v) => v,
+        Err(e) => {
+            return to_canonical_json(&obj(vec![
+                ("ok", JsonValue::Bool(false)),
+                ("error", JsonValue::Str(format!("invalid JSON request: {e}"))),
+            ]));
+        }
+    };
+    let loaded = match crate::load_project_from_json_value(&req) {
+        Ok(lp) => lp,
+        Err(e) => {
+            return to_canonical_json(&obj(vec![
+                ("ok", JsonValue::Bool(false)),
+                ("error", JsonValue::Str(format!("{}: {}", e.code, e.message))),
+            ]));
+        }
+    };
+    seed_state_program(&loaded.program)
 }
 
 fn coerce_field_json(
@@ -1590,15 +1619,30 @@ pub fn execute_to_json(req_json: &str) -> String {
         .cloned()
         .unwrap_or_else(|| JsonValue::Object(BTreeMap::new()));
 
-    let prog = match parse_source(source) {
-        Ok(p) => p,
-        Err(e) => {
-            return rollback_json(
-                false,
-                RtErr::new("parse_error", format!("{} (Ln {})", e.message, e.line)),
-                orig_state_raw,
-                Vec::new(),
-            );
+    let prog = if req.get("files").is_some() {
+        match crate::load_project_from_json_value(&req) {
+            Ok(loaded) => loaded.program,
+            Err(e) => {
+                let loc = e.file.as_deref().map(|f| format!("{f}:")).unwrap_or_default();
+                return rollback_json(
+                    false,
+                    RtErr::new("parse_error", format!("{}: {} ({}Ln {})", e.code, e.message, loc, e.line)),
+                    orig_state_raw,
+                    Vec::new(),
+                );
+            }
+        }
+    } else {
+        match parse_source(source) {
+            Ok(p) => p,
+            Err(e) => {
+                return rollback_json(
+                    false,
+                    RtErr::new("parse_error", format!("{} (Ln {})", e.message, e.line)),
+                    orig_state_raw,
+                    Vec::new(),
+                );
+            }
         }
     };
     let verified = verify_program_constructive(&prog).passed;
@@ -2004,5 +2048,61 @@ mod tests {
         ]);
         let r_un = parse_json(&execute_to_json(&to_canonical_json(&req_uniq))).unwrap();
         assert_eq!(r_un.get("error_kind").and_then(JsonValue::as_str), Some("unique"));
+    }
+
+    #[test]
+    fn seed_and_execute_virtual_project() {
+        let ledger = r#"system MultiWallet:
+  dof: 1
+  entity Wallet:
+    id: UUID
+    balance: Quantity
+    invariant nonneg: balance >= 0
+  store Db: Relational<Wallet>
+"#;
+        let main = r#"import "./ledger.lx"
+
+system MultiWallet:
+  contract Credit(id: UUID, amount: Quantity):
+    guarantee: Atomic
+    require amount >= 1 && amount <= 1000 else "BAD_AMT"
+    w = Db.get(Wallet, id) else "NF"
+    require w.balance <= 1000000 else "CAP"
+    w.balance += amount
+    Db.save(w)
+"#;
+        let files = obj(vec![
+            ("ledger.lx", JsonValue::Str(ledger.to_string())),
+            ("main.lx", JsonValue::Str(main.to_string())),
+        ]);
+        let seed_req = obj(vec![
+            ("entry", JsonValue::Str("main.lx".to_string())),
+            ("files", files.clone()),
+        ]);
+        let seeded = parse_json(&seed_project_to_json(&to_canonical_json(&seed_req))).unwrap();
+        assert_eq!(seeded.get("ok").and_then(JsonValue::as_bool), Some(true));
+        let tables = seeded.get("tables").unwrap().clone();
+        let req = obj(vec![
+            ("entry", JsonValue::Str("main.lx".to_string())),
+            ("files", files),
+            ("contract", JsonValue::Str("Credit".to_string())),
+            ("state", tables),
+            (
+                "args",
+                obj(vec![
+                    ("id", JsonValue::Str("wallet-1".to_string())),
+                    ("amount", JsonValue::Int(25)),
+                ]),
+            ),
+        ]);
+        let res = parse_json(&execute_to_json(&to_canonical_json(&req))).unwrap();
+        assert_eq!(res.get("ok").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(res.get("verified").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(
+            res.get("state").unwrap().get("Wallet").unwrap().as_array().unwrap()[0]
+                .get("balance")
+                .and_then(JsonValue::as_i128),
+            Some(125)
+        );
     }
 }

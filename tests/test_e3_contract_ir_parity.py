@@ -14,7 +14,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tooling"))
 
-from contract_ir_parity import compare_file  # noqa: E402
+from contract_ir_parity import compare_file, compare_project  # noqa: E402
 from frontend_parity import NATIVE_BIN, example_files  # noqa: E402
 
 from skylang.loom.ir.contract_ir import SCHEMA, contract_ir  # noqa: E402
@@ -76,3 +76,18 @@ def test_ir_shape_and_fail_closed_rules():
     assert ["at", ["none"]] in construct[3]  # `none` is a literal, not a name
     assert body[1] == ["other"]  # loops are unmodelled: the checker must fail closed
     assert all(s[0] != "save" for s in body)  # saves carry no obligation
+
+
+@needs_native
+@pytest.mark.parametrize(
+    "rel",
+    [
+        "examples/grid_control_tower",
+        "examples/grid_control_tower/main.lx",
+        "examples/polyglot_control_plane",
+        "examples/polyglot_control_plane/main.lx",
+    ],
+)
+def test_python_and_rust_emit_identical_project_ir(rel):
+    r = compare_project(ROOT / rel)
+    assert r["status"] == "identical", r
