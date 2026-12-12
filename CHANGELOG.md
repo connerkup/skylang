@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **E3 v2 Charter item C2 (`ir_non_vacuity`) & E3 v2 checker re-lock:**
+  - Bumped Contract IR schema to `skylang.contract_ir.v1.4` with canonical `"relations"` encoding (`[name, entity, [[fk_field, target_entity], ...], predicate_expr]`) across Python (`contract_ir.py`) and Rust (`skylang-core`), verified byte-identical on all 20 examples and multi-file projects.
+  - Added pure ground non-vacuity checking (`check_ir_non_vacuity`, `non_vacuity.entity`, `non_vacuity.relation.<name>`) in both `kernel_e3/certificate.py` (873/900 code lines) and `skylang-e3/src/certificate.rs` (1,556/1,600 code lines).
+  - Added symmetric constructive row witness synthesis in `kernel_e3/constructive.py` and `skylang-core/src/constructive.rs` with 0 Rust-only / 0 Python-only proofs (`tests/test_v13_proof_parity.py`) and bidirectional Python <-> Rust cross-verification (`tests/test_e3_v2_source_binding.py`, `tests/test_v11_rust_e3_verifier.py`), completing Charter v2 and re-locking the checker as E3 v2 (`docs/MOUTH_E_Z3_TCB.md`).
 - **Multi-file `.lx` project resolution & virtual file map (`v1.3-5`):**
   - Added zero-dependency `skylang_core::project` (`load_project_from_map` and `load_project_from_disk`) with DFS post-order traversal, cycle/missing-module errors (`LXP001`), per-system merge + duplicate/header-conflict checks (`LXR001`), and fail-closed `unsupported` propagation (`LXE303`).
   - Wired multi-file loading into `skylang-native check` (with `--no-imports` opt-out), `skylang-native parse --project`, and `skylang-native lsp` (cross-file hover, go-to-definition, and live unsaved-buffer diagnostics refresh).

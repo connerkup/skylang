@@ -1,4 +1,4 @@
-//! Canonical contract IR (`skylang.contract_ir.v1.3`), the source binding for E3 v2 certificates.
+//! Canonical contract IR (`skylang.contract_ir.v1.4`), the source binding for E3 v2 certificates.
 //!
 //! Independent twin of `src/skylang/loom/ir/contract_ir.py`; format in
 //! `docs/E3_CONTRACT_IR_V1.md`. Neither front end is trusted: the two must produce
@@ -12,7 +12,7 @@ use skylang_e3::json::{canonical_hash, JsonValue};
 
 use crate::ast::{Expr, Program, Stmt};
 
-pub const SCHEMA: &str = "skylang.contract_ir.v1.3";
+pub const SCHEMA: &str = "skylang.contract_ir.v1.4";
 
 fn s(v: &str) -> JsonValue {
     JsonValue::Str(v.to_string())
@@ -177,6 +177,14 @@ pub fn contract_ir(prog: &Program) -> Option<JsonValue> {
         .iter()
         .map(|r| arr(vec![s(&r.name), ty(&r.base_type), expr_ir(&r.predicate)]))
         .collect();
+    let relations = sys
+        .relations
+        .iter()
+        .map(|r| {
+            let bs = r.bindings.iter().map(|(f, t)| arr(vec![s(f), s(t)])).collect();
+            arr(vec![s(&r.name), s(&r.entity), arr(bs), expr_ir(&r.expr)])
+        })
+        .collect();
     Some(obj(vec![
         ("schema", s(SCHEMA)),
         ("system", s(&sys.name)),
@@ -185,6 +193,7 @@ pub fn contract_ir(prog: &Program) -> Option<JsonValue> {
         ("entities", arr(entities)),
         ("functions", arr(functions)),
         ("policies", arr(policies)),
+        ("relations", arr(relations)),
         ("contracts", arr(contracts)),
     ]))
 }

@@ -6,7 +6,7 @@ use crate::json::{canonical_hash, JsonValue};
 use crate::rat::Rat;
 
 pub const CERT_SCHEMA: &str = "skylang.proof_cert.v2";
-pub const IR_SCHEMA: &str = "skylang.contract_ir.v1.3";
+pub const IR_SCHEMA: &str = "skylang.contract_ir.v1.4";
 const ROOT_KEYS: [&str; 5] = ["schema", "system", "contract_ir", "summary", "obligations"];
 pub const TIER_CONSTRUCTION: &str = "proved_by_construction";
 pub const TIER_CERTIFICATE: &str = "proved_by_certificate";
@@ -23,35 +23,17 @@ pub struct CertificateCheckResult {
 
 impl CertificateCheckResult {
     pub fn ok_result(checked_count: usize, oracle_count: usize) -> Self {
-        Self {
-            ok: true,
-            reason: "ok".to_string(),
-            checked_count,
-            oracle_count,
-        }
+        Self { ok: true, reason: "ok".to_string(), checked_count, oracle_count }
     }
-
     pub fn err_result(reason: impl Into<String>) -> Self {
-        Self {
-            ok: false,
-            reason: reason.into(),
-            checked_count: 0,
-            oracle_count: 0,
-        }
+        Self { ok: false, reason: reason.into(), checked_count: 0, oracle_count: 0 }
     }
-
     pub fn to_json(&self) -> JsonValue {
         let mut m = BTreeMap::new();
         m.insert("ok".to_string(), JsonValue::Bool(self.ok));
         m.insert("reason".to_string(), JsonValue::Str(self.reason.clone()));
-        m.insert(
-            "checked_count".to_string(),
-            JsonValue::Int(self.checked_count as i128),
-        );
-        m.insert(
-            "oracle_count".to_string(),
-            JsonValue::Int(self.oracle_count as i128),
-        );
+        m.insert("checked_count".to_string(), JsonValue::Int(self.checked_count as i128));
+        m.insert("oracle_count".to_string(), JsonValue::Int(self.oracle_count as i128));
         JsonValue::Object(m)
     }
 }
@@ -59,10 +41,7 @@ impl CertificateCheckResult {
 fn json_to_int(v: &JsonValue) -> Result<i128, String> {
     match v {
         JsonValue::Int(i) => Ok(*i),
-        JsonValue::Str(s) => s
-            .trim()
-            .parse::<i128>()
-            .map_err(|_| format!("expected integer, got {s:?}")),
+        JsonValue::Str(s) => s.trim().parse::<i128>().map_err(|_| format!("expected integer, got {s:?}")),
         _ => Err("expected integer value".to_string()),
     }
 }
@@ -74,46 +53,29 @@ fn opt_int(v: Option<&JsonValue>) -> Result<Option<i128>, String> {
     }
 }
 
+fn obj_f<'a>(w: &'a BTreeMap<String, JsonValue>, k: &str, msg: &str) -> Result<&'a BTreeMap<String, JsonValue>, String> {
+    w.get(k).and_then(JsonValue::as_object).ok_or_else(|| msg.to_string())
+}
+
 fn verify_interval_bound(w: &BTreeMap<String, JsonValue>) -> Result<(), String> {
-    let derived = w
-        .get("derived")
-        .and_then(JsonValue::as_object)
-        .ok_or_else(|| "interval_bound missing derived or goal".to_string())?;
-    let goal = w
-        .get("goal")
-        .and_then(JsonValue::as_object)
-        .ok_or_else(|| "interval_bound missing derived or goal".to_string())?;
-
-    let d_lo = opt_int(derived.get("lo"))?;
-    let d_hi = opt_int(derived.get("hi"))?;
-    let g_lo = opt_int(goal.get("lo"))?;
-    let g_hi = opt_int(goal.get("hi"))?;
-
-    if let (Some(dl), Some(dh)) = (d_lo, d_hi) {
-        if dl > dh {
-            return Err("interval_bound empty derived interval".to_string());
-        }
+    let derived = obj_f(w, "derived", "interval_bound missing derived or goal")?;
+    let goal = obj_f(w, "goal", "interval_bound missing derived or goal")?;
+    let (d_lo, d_hi) = (opt_int(derived.get("lo"))?, opt_int(derived.get("hi"))?);
+    let (g_lo, g_hi) = (opt_int(goal.get("lo"))?, opt_int(goal.get("hi"))?);
+    if matches!((d_lo, d_hi), (Some(dl), Some(dh)) if dl > dh) {
+        return Err("interval_bound empty derived interval".to_string());
     }
-    if let Some(gl) = g_lo {
-        match d_lo {
-            None => return Err("interval_bound lower bound fails goal".to_string()),
-            Some(dl) if dl < gl => return Err("interval_bound lower bound fails goal".to_string()),
-            _ => {}
-        }
+    if g_lo.is_some_and(|gl| d_lo.is_none_or(|dl| dl < gl)) {
+        return Err("interval_bound lower bound fails goal".to_string());
     }
-    if let Some(gh) = g_hi {
-        match d_hi {
-            None => return Err("interval_bound upper bound fails goal".to_string()),
-            Some(dh) if dh > gh => return Err("interval_bound upper bound fails goal".to_string()),
-            _ => {}
-        }
+    if g_hi.is_some_and(|gh| d_hi.is_none_or(|dh| dh > gh)) {
+        return Err("interval_bound upper bound fails goal".to_string());
     }
     Ok(())
 }
 
 fn verify_difference_bound(w: &BTreeMap<String, JsonValue>) -> Result<(), String> {
-    let diff_lo = opt_int(w.get("diff_lo"))?
-        .ok_or_else(|| "difference_bound lower bound insufficient".to_string())?;
+    let diff_lo = opt_int(w.get("diff_lo"))?.ok_or_else(|| "difference_bound lower bound insufficient".to_string())?;
     let goal_min = opt_int(w.get("goal_min"))?.unwrap_or(0);
     if diff_lo < goal_min {
         return Err("difference_bound lower bound insufficient".to_string());
@@ -122,48 +84,24 @@ fn verify_difference_bound(w: &BTreeMap<String, JsonValue>) -> Result<(), String
 }
 
 fn eval_iv_tree(node: &JsonValue, env: &BTreeMap<String, JsonValue>) -> Result<(i128, i128), String> {
-    let arr = node
-        .as_array()
-        .ok_or_else(|| "malformed interval_eval node".to_string())?;
-    if arr.is_empty() {
-        return Err("malformed interval_eval node".to_string());
-    }
-    let tag = arr[0]
-        .as_str()
-        .ok_or_else(|| "malformed interval_eval node".to_string())?;
+    let arr = node.as_array().ok_or_else(|| "malformed interval_eval node".to_string())?;
+    let tag = arr.first().and_then(JsonValue::as_str).ok_or_else(|| "malformed interval_eval node".to_string())?;
     match tag {
         "const" => {
-            if arr.len() < 2 {
-                return Err("malformed interval_eval const".to_string());
-            }
-            let v = json_to_int(&arr[1])?;
+            let v = json_to_int(arr.get(1).ok_or_else(|| "malformed interval_eval const".to_string())?)?;
             Ok((v, v))
         }
         "var" => {
-            if arr.len() < 2 {
-                return Err("malformed interval_eval var".to_string());
-            }
-            let name = arr[1].to_display_string();
-            let b = env
-                .get(&name)
-                .and_then(JsonValue::as_array)
-                .ok_or_else(|| format!("missing var {name:?} in env"))?;
-            if b.len() < 2 {
-                return Err(format!("malformed env interval for {name:?}"));
-            }
-            let lo = json_to_int(&b[0])?;
-            let hi = json_to_int(&b[1])?;
-            if lo > hi {
-                return Err("empty env interval".to_string());
-            }
+            let name = arr.get(1).ok_or_else(|| "malformed interval_eval var".to_string())?.to_display_string();
+            let b = env.get(&name).and_then(JsonValue::as_array).ok_or_else(|| format!("missing var {name:?} in env"))?;
+            if b.len() < 2 { return Err(format!("malformed env interval for {name:?}")); }
+            let (lo, hi) = (json_to_int(&b[0])?, json_to_int(&b[1])?);
+            if lo > hi { return Err("empty env interval".to_string()); }
             Ok((lo, hi))
         }
         "+" | "-" | "*" | "/" => {
-            if arr.len() < 3 {
-                return Err(format!("malformed interval_eval op {tag:?}"));
-            }
-            let (a_lo, a_hi) = eval_iv_tree(&arr[1], env)?;
-            let (b_lo, b_hi) = eval_iv_tree(&arr[2], env)?;
+            if arr.len() < 3 { return Err(format!("malformed interval_eval op {tag:?}")); }
+            let ((a_lo, a_hi), (b_lo, b_hi)) = (eval_iv_tree(&arr[1], env)?, eval_iv_tree(&arr[2], env)?);
             match tag {
                 "+" => Ok((a_lo + b_lo, a_hi + b_hi)),
                 "-" => Ok((a_lo - b_hi, a_hi - b_lo)),
@@ -172,16 +110,9 @@ fn eval_iv_tree(node: &JsonValue, env: &BTreeMap<String, JsonValue>) -> Result<(
                     Ok((*ps.iter().min().unwrap(), *ps.iter().max().unwrap()))
                 }
                 "/" => {
-                    if b_lo <= 0 {
-                        return Err("interval_eval divisor must be strictly positive".to_string());
-                    }
+                    if b_lo <= 0 { return Err("interval_eval divisor must be strictly positive".to_string()); }
                     // Python `//` is floor division (matches div_euclid for b > 0).
-                    let qs = [
-                        a_lo.div_euclid(b_lo),
-                        a_lo.div_euclid(b_hi),
-                        a_hi.div_euclid(b_lo),
-                        a_hi.div_euclid(b_hi),
-                    ];
+                    let qs = [a_lo.div_euclid(b_lo), a_lo.div_euclid(b_hi), a_hi.div_euclid(b_lo), a_hi.div_euclid(b_hi)];
                     Ok((*qs.iter().min().unwrap(), *qs.iter().max().unwrap()))
                 }
                 _ => unreachable!(),
@@ -192,126 +123,62 @@ fn eval_iv_tree(node: &JsonValue, env: &BTreeMap<String, JsonValue>) -> Result<(
 }
 
 fn verify_interval_eval(w: &BTreeMap<String, JsonValue>) -> Result<(), String> {
-    let env = w
-        .get("env")
-        .and_then(JsonValue::as_object)
-        .ok_or_else(|| "interval_eval missing env or goal".to_string())?;
-    let goal = w
-        .get("goal")
-        .and_then(JsonValue::as_object)
-        .ok_or_else(|| "interval_eval missing env or goal".to_string())?;
-    let expr = w
-        .get("expr")
-        .ok_or_else(|| "interval_eval error: missing expr".to_string())?;
-
+    let env = obj_f(w, "env", "interval_eval missing env or goal")?;
+    let goal = obj_f(w, "goal", "interval_eval missing env or goal")?;
+    let expr = w.get("expr").ok_or_else(|| "interval_eval error: missing expr".to_string())?;
     let (lo, hi) = eval_iv_tree(expr, env).map_err(|e| format!("interval_eval error: {e}"))?;
-
     if let Some(le_var_val) = goal.get("le_var") {
         let var_name = le_var_val.to_display_string();
-        let fvar = goal
-            .get("numerator_factor_var")
-            .ok_or_else(|| "interval_eval missing numerator_factor_var".to_string())?
-            .to_display_string();
-        let d = json_to_int(
-            goal.get("divisor")
-                .ok_or_else(|| "interval_eval missing divisor".to_string())?,
-        )?;
-        let expr_arr = expr
-            .as_array()
-            .ok_or_else(|| "interval_eval scaled-ratio shape mismatch".to_string())?;
-        let expected_const = JsonValue::Array(vec![
-            JsonValue::Str("const".to_string()),
-            JsonValue::Int(d),
-        ]);
-        if expr_arr.len() != 3 || expr_arr[0].as_str() != Some("/") || expr_arr[2] != expected_const
-        {
+        let fvar = goal.get("numerator_factor_var").ok_or_else(|| "interval_eval missing numerator_factor_var".to_string())?.to_display_string();
+        let d = json_to_int(goal.get("divisor").ok_or_else(|| "interval_eval missing divisor".to_string())?)?;
+        let expr_arr = expr.as_array().ok_or_else(|| "interval_eval scaled-ratio shape mismatch".to_string())?;
+        let exp_const = JsonValue::Array(vec![JsonValue::Str("const".to_string()), JsonValue::Int(d)]);
+        if expr_arr.len() != 3 || expr_arr[0].as_str() != Some("/") || expr_arr[2] != exp_const {
             return Err("interval_eval scaled-ratio shape mismatch".to_string());
         }
-        let mul_arr = expr_arr[1]
-            .as_array()
-            .ok_or_else(|| "interval_eval scaled-ratio mul shape mismatch".to_string())?;
+        let mul_arr = expr_arr[1].as_array().ok_or_else(|| "interval_eval scaled-ratio mul shape mismatch".to_string())?;
         if mul_arr.len() != 3 || mul_arr[0].as_str() != Some("*") {
             return Err("interval_eval scaled-ratio mul shape mismatch".to_string());
         }
-        let v_node = JsonValue::Array(vec![
-            JsonValue::Str("var".to_string()),
-            JsonValue::Str(var_name),
-        ]);
-        let f_node = JsonValue::Array(vec![
-            JsonValue::Str("var".to_string()),
-            JsonValue::Str(fvar),
-        ]);
-        let (v_lo, _) = eval_iv_tree(&v_node, env).map_err(|e| format!("interval_eval error: {e}"))?;
-        let (f_lo, f_hi) =
-            eval_iv_tree(&f_node, env).map_err(|e| format!("interval_eval error: {e}"))?;
+        let var_n = |s: String| JsonValue::Array(vec![JsonValue::Str("var".to_string()), JsonValue::Str(s)]);
+        let (v_lo, _) = eval_iv_tree(&var_n(var_name), env).map_err(|e| format!("interval_eval error: {e}"))?;
+        let (f_lo, f_hi) = eval_iv_tree(&var_n(fvar), env).map_err(|e| format!("interval_eval error: {e}"))?;
         if v_lo < 0 || f_lo < 0 || f_hi > d || d <= 0 {
             return Err("interval_eval scaled-ratio bounds fail".to_string());
         }
         return Ok(());
     }
-
     if goal.get("div_positive").and_then(JsonValue::as_bool) == Some(true) && lo < 1 {
         return Err("interval_eval divisor not strictly positive".to_string());
     }
     if let Some(g_lo) = opt_int(goal.get("lo"))? {
-        if lo < g_lo {
-            return Err(format!("interval_eval lower bound {lo} < {g_lo}"));
-        }
+        if lo < g_lo { return Err(format!("interval_eval lower bound {lo} < {g_lo}")); }
     }
     if let Some(g_hi) = opt_int(goal.get("hi"))? {
-        if hi > g_hi {
-            return Err(format!("interval_eval upper bound {hi} > {g_hi}"));
-        }
+        if hi > g_hi { return Err(format!("interval_eval upper bound {hi} > {g_hi}")); }
     }
     Ok(())
 }
 
 fn verify_finite_state(w: &BTreeMap<String, JsonValue>) -> Result<(), String> {
-    let allowed = w
-        .get("allowed_edges")
-        .and_then(JsonValue::as_array)
-        .ok_or_else(|| "finite_state missing allowed_edges or checked_edges".to_string())?;
-    let checked = w
-        .get("checked_edges")
-        .and_then(JsonValue::as_array)
-        .ok_or_else(|| "finite_state missing allowed_edges or checked_edges".to_string())?;
-    if checked.is_empty() {
-        return Err("finite_state missing allowed_edges or checked_edges".to_string());
-    }
-    let mut allowed_set: BTreeSet<(String, String)> = BTreeSet::new();
-    for e in allowed {
-        if let Some(pair) = e.as_array() {
-            if pair.len() == 2 {
-                allowed_set.insert((pair[0].to_display_string(), pair[1].to_display_string()));
-            }
-        }
-    }
+    let allowed = w.get("allowed_edges").and_then(JsonValue::as_array).ok_or_else(|| "finite_state missing allowed_edges or checked_edges".to_string())?;
+    let checked = w.get("checked_edges").and_then(JsonValue::as_array).ok_or_else(|| "finite_state missing allowed_edges or checked_edges".to_string())?;
+    if checked.is_empty() { return Err("finite_state missing allowed_edges or checked_edges".to_string()); }
+    let allowed_set: BTreeSet<(String, String)> = allowed.iter().filter_map(JsonValue::as_array).filter(|p| p.len() == 2)
+        .map(|p| (p[0].to_display_string(), p[1].to_display_string())).collect();
     for edge in checked {
-        let pair = edge
-            .as_array()
-            .ok_or_else(|| "finite_state malformed checked edge".to_string())?;
-        if pair.len() != 2 {
-            return Err("finite_state malformed checked edge".to_string());
-        }
-        let src = pair[0].to_display_string();
-        let dst = pair[1].to_display_string();
+        let pair = edge.as_array().filter(|p| p.len() == 2).ok_or_else(|| "finite_state malformed checked edge".to_string())?;
+        let (src, dst) = (pair[0].to_display_string(), pair[1].to_display_string());
         if src != dst && !allowed_set.contains(&(src.clone(), dst.clone())) {
-            return Err(format!(
-                "finite_state disallowed transition {src:?} -> {dst:?}"
-            ));
+            return Err(format!("finite_state disallowed transition {src:?} -> {dst:?}"));
         }
     }
     Ok(())
 }
 
 pub fn verify_witness(witness: &JsonValue) -> Result<(), String> {
-    let w = witness
-        .as_object()
-        .ok_or_else(|| "witness must be a dict".to_string())?;
-    let kind = w
-        .get("kind")
-        .and_then(JsonValue::as_str)
-        .ok_or_else(|| "unknown witness kind None".to_string())?;
+    let w = witness.as_object().ok_or_else(|| "witness must be a dict".to_string())?;
+    let kind = w.get("kind").and_then(JsonValue::as_str).ok_or_else(|| "unknown witness kind None".to_string())?;
     match kind {
         "interval_bound" => verify_interval_bound(w),
         "difference_bound" => verify_difference_bound(w),
@@ -319,51 +186,32 @@ pub fn verify_witness(witness: &JsonValue) -> Result<(), String> {
         "finite_state" => verify_finite_state(w),
         "inductive_loop" => {
             for part in ["base", "step", "decreases"] {
-                let sub = w
-                    .get(part)
-                    .ok_or_else(|| format!("inductive_loop {part}: witness must be a dict"))?;
+                let sub = w.get(part).ok_or_else(|| format!("inductive_loop {part}: witness must be a dict"))?;
                 verify_witness(sub).map_err(|r| format!("inductive_loop {part}: {r}"))?;
             }
             Ok(())
         }
         "congruence_case" => {
-            let cases = w
-                .get("cases")
-                .and_then(JsonValue::as_array)
-                .ok_or_else(|| "congruence_case missing cases".to_string())?;
-            if cases.is_empty() {
-                return Err("congruence_case missing cases".to_string());
-            }
+            let cases = w.get("cases").and_then(JsonValue::as_array).filter(|c| !c.is_empty()).ok_or_else(|| "congruence_case missing cases".to_string())?;
             for (idx, case) in cases.iter().enumerate() {
-                let cobj = case
-                    .as_object()
-                    .ok_or_else(|| format!("congruence_case {idx} missing guard"))?;
-                let guard = cobj.get("guard").map(JsonValue::to_display_string).unwrap_or_default();
-                if guard.is_empty() || matches!(cobj.get("guard"), None | Some(JsonValue::Null)) {
+                let cobj = case.as_object().ok_or_else(|| format!("congruence_case {idx} missing guard"))?;
+                if cobj.get("guard").filter(|v| !matches!(v, JsonValue::Null)).map(JsonValue::to_display_string).unwrap_or_default().is_empty() {
                     return Err(format!("congruence_case {idx} missing guard"));
                 }
-                let sub = cobj
-                    .get("witness")
-                    .ok_or_else(|| format!("congruence_case {idx}: witness must be a dict"))?;
+                let sub = cobj.get("witness").ok_or_else(|| format!("congruence_case {idx}: witness must be a dict"))?;
                 verify_witness(sub).map_err(|r| format!("congruence_case {idx}: {r}"))?;
             }
             Ok(())
         }
         "case_split" => {
-            let branches = w
-                .get("branches")
-                .and_then(JsonValue::as_array)
-                .ok_or_else(|| "case_split missing branches".to_string())?;
-            if branches.is_empty() {
-                return Err("case_split missing branches".to_string());
-            }
+            let branches = w.get("branches").and_then(JsonValue::as_array).filter(|b| !b.is_empty()).ok_or_else(|| "case_split missing branches".to_string())?;
             for (idx, br) in branches.iter().enumerate() {
                 verify_witness(br).map_err(|r| format!("case_split branch {idx}: {r}"))?;
             }
             Ok(())
         }
         "z3_oracle" => Ok(()),
-        "ir_farkas" | "ir_transitions" | "ir_policy" => {
+        "ir_farkas" | "ir_transitions" | "ir_policy" | "ir_non_vacuity" => {
             Err(format!("{kind} is checked only as a whole obligation's witness"))
         }
         other => Err(format!("unknown witness kind {other:?}")),
@@ -496,6 +344,14 @@ fn derive_obligations_full(ir: &JsonValue) -> Result<(BTreeSet<Key>, BTreeSet<Ke
             bindable.extend(refs.iter().map(|r| key(&cn, &format!("refine.{r}"))));
             bindable.insert(key("arithmetic", "overflow"));
         }
+    }
+    let sys_name = ir.get("system").and_then(JsonValue::as_str).ok_or_else(bad)?;
+    for e in ir.get("entities").and_then(JsonValue::as_array).ok_or_else(bad)? {
+        let en = e.get("name").and_then(JsonValue::as_str).ok_or_else(bad)?;
+        bindable.insert((sys_name.to_string(), en.to_string(), "non_vacuity.entity".to_string()));
+    }
+    for r in ir.get("relations").and_then(JsonValue::as_array).into_iter().flatten() {
+        bindable.insert((sys_name.to_string(), s_at(r, 1)?.to_string(), format!("non_vacuity.relation.{}", s_at(r, 0)?)));
     }
     Ok((required, bindable, alt_req))
 }
@@ -1435,114 +1291,261 @@ fn check_binding(cert: &BTreeMap<String, JsonValue>, obligations: &[JsonValue]) 
     Ok(())
 }
 
+fn div_floor(a: i128, b: i128) -> Option<i128> {
+    let q = a.checked_div(b)?;
+    let r = a.checked_rem(b)?;
+    if r != 0 && ((r < 0) != (b < 0)) { q.checked_sub(1) } else { Some(q) }
+}
+
+fn ground_eval(e: &JsonValue, fields: &BTreeMap<String, JsonValue>, objs: &BTreeMap<String, &JsonValue>, enums: &BTreeSet<String>) -> Result<JsonValue, String> {
+    let (t, a) = parts(e)?;
+    let at = |i: usize| a.get(i).ok_or_else(bad);
+    match t {
+        "none" => return Ok(JsonValue::Null),
+        "str" if matches!(a.get(1), Some(JsonValue::Str(_))) => return Ok(a[1].clone()),
+        "int" if matches!(a.get(1), Some(JsonValue::Int(_))) => return Ok(a[1].clone()),
+        "bool" if matches!(a.get(1), Some(JsonValue::Bool(_))) => return Ok(a[1].clone()),
+        "dec" => {
+            let s = at(1)?.as_str().ok_or_else(bad)?;
+            return dec_minor(s).map(JsonValue::Int).ok_or_else(|| format!("non-minor decimal {s:?}"));
+        }
+        "name" => {
+            if let Some(n) = a.get(1).and_then(JsonValue::as_str) {
+                if let Some(v) = fields.get(n) { return Ok(v.clone()); }
+                if let Some(o) = objs.get(n) { return Ok((*o).clone()); }
+                if enums.contains(n) { return Ok(JsonValue::Str(n.to_string())); }
+            }
+        }
+        "field" => {
+            let b = at(1)?;
+            let obj_hit = b.as_array().filter(|x| x.first().and_then(JsonValue::as_str) == Some("name"))
+                .and_then(|x| x.get(1)?.as_str()).and_then(|n| objs.get(n)).map(|o| (*o).clone());
+            let (v, fld) = (match obj_hit { Some(o) => o, None => ground_eval(b, fields, objs, enums)? }, s_at(e, 2)?);
+            if fld == "isSome" { return Ok(JsonValue::Bool(!matches!(v, JsonValue::Null))); }
+            if fld == "isNone" { return Ok(JsonValue::Bool(matches!(v, JsonValue::Null))); }
+            if fld == "length" {
+                if let JsonValue::Array(xs) = &v { return Ok(JsonValue::Int(xs.len() as i128)); }
+            }
+            if let JsonValue::Object(m) = &v {
+                if let Some(fv) = m.get(fld) { return Ok(fv.clone()); }
+            }
+        }
+        "un" => {
+            let (op, v) = (s_at(e, 1)?, ground_eval(at(2)?, fields, objs, enums)?);
+            if op == "!" { if let JsonValue::Bool(b) = v { return Ok(JsonValue::Bool(!b)); } }
+            if op == "-" { if let JsonValue::Int(n) = v { return n.checked_neg().map(JsonValue::Int).ok_or_else(ovf); } }
+        }
+        "bin" => {
+            let op = s_at(e, 1)?;
+            let lv = ground_eval(at(2)?, fields, objs, enums)?;
+            if matches!(op, "&&" | "||") {
+                let JsonValue::Bool(lb) = lv else { return Err(format!("expected bool in {op}")); };
+                if (op == "&&" && !lb) || (op == "||" && lb) { return Ok(JsonValue::Bool(lb)); }
+                if let JsonValue::Bool(rb) = ground_eval(at(3)?, fields, objs, enums)? { return Ok(JsonValue::Bool(rb)); }
+            } else {
+                let rv = ground_eval(at(3)?, fields, objs, enums)?;
+                if let (JsonValue::Int(l), JsonValue::Int(r)) = (&lv, &rv) {
+                    let res = match op {
+                        "+" => l.checked_add(*r).ok_or_else(ovf).map(JsonValue::Int),
+                        "-" => l.checked_sub(*r).ok_or_else(ovf).map(JsonValue::Int),
+                        "*" => l.checked_mul(*r).ok_or_else(ovf).map(JsonValue::Int),
+                        "/" if *r != 0 => div_floor(*l, *r).ok_or_else(ovf).map(JsonValue::Int),
+                        "<" => Ok(JsonValue::Bool(l < r)),
+                        "<=" => Ok(JsonValue::Bool(l <= r)),
+                        ">" => Ok(JsonValue::Bool(l > r)),
+                        ">=" => Ok(JsonValue::Bool(l >= r)),
+                        "==" => Ok(JsonValue::Bool(l == r)),
+                        "!=" => Ok(JsonValue::Bool(l != r)),
+                        _ => Err(format!("bad expression {e:?}")),
+                    };
+                    if !matches!(op, "<" | "<=" | ">" | ">=" | "+" | "-" | "*" | "/" | "==" | "!=") {
+                        return Err(format!("bad expression {e:?}"));
+                    }
+                    return res;
+                }
+                if matches!(op, "==" | "!=") {
+                    let eq = if matches!(lv, JsonValue::Null) || matches!(rv, JsonValue::Null) {
+                        Some(matches!(lv, JsonValue::Null) && matches!(rv, JsonValue::Null))
+                    } else {
+                        match (&lv, &rv) {
+                            (JsonValue::Str(l), JsonValue::Str(r)) => Some(l == r),
+                            (JsonValue::Bool(l), JsonValue::Bool(r)) => Some(l == r),
+                            _ => None,
+                        }
+                    };
+                    if let Some(b) = eq { return Ok(JsonValue::Bool(if op == "==" { b } else { !b })); }
+                }
+            }
+        }
+        _ => {}
+    }
+    Err(format!("bad expression {e:?}"))
+}
+
+fn check_val(val: &JsonValue, ty: &str, refs: &BTreeMap<&str, (&str, &JsonValue)>, enums: &BTreeSet<String>, depth: usize) -> Result<(), String> {
+    if depth > 8 { return Err(format!("cyclic refinement {ty:?}")); }
+    if let Some(&(base_ty, pred)) = refs.get(ty) {
+        check_val(val, base_ty, refs, enums, depth + 1)?;
+        let mut self_map = BTreeMap::new();
+        self_map.insert("self".to_string(), val.clone());
+        if ground_eval(pred, &self_map, &BTreeMap::new(), enums)? != JsonValue::Bool(true) {
+            return Err(format!("refinement {ty} failed"));
+        }
+        return Ok(());
+    }
+    let t = ty.trim();
+    if let Some(inner) = t.strip_prefix("Optional<").and_then(|s| s.strip_suffix('>')) {
+        if !matches!(val, JsonValue::Null) { check_val(val, inner.trim(), refs, enums, depth + 1)?; }
+        return Ok(());
+    }
+    let base = t.split('(').next().unwrap_or("").split('<').next().unwrap_or("").trim();
+    if let Some((lo, hi)) = bounds(base) {
+        if !matches!(val, JsonValue::Int(v) if (lo..=hi).contains(v)) {
+            return Err(format!("{ty} expects int in [{lo}, {hi}]"));
+        }
+    } else if base == "Enum" {
+        let vs = parse_enum(ty);
+        if !vs.as_ref().is_some_and(|xs| matches!(val, JsonValue::Str(s) if xs.contains(s))) {
+            return Err(format!("{ty} invalid enum value"));
+        }
+    } else if base == "List" {
+        if !matches!(val, JsonValue::Array(xs) if xs.is_empty()) {
+            return Err(format!("{ty} expects empty list"));
+        }
+    } else if !matches!((base, val), ("Bool" | "Boolean", JsonValue::Bool(_)) | ("String" | "UUID" | "Ref" | "ref" | "Email", JsonValue::Str(_))) {
+        return Err(format!("invalid value for field type {ty:?}"));
+    }
+    Ok(())
+}
+
+/// Check an `ir_non_vacuity` concrete row witness against entity/relation predicates in `ir`.
+pub fn check_ir_non_vacuity(ir: &JsonValue, entry: &BTreeMap<String, JsonValue>) -> Result<(), String> {
+    if entry.get("contract") != ir.get("system") {
+        return Err("ir_non_vacuity contract must match system".to_string());
+    }
+    let rows = entry.get("witness").and_then(|w| w.get("rows")).and_then(JsonValue::as_object)
+        .ok_or_else(|| "ir_non_vacuity missing rows map".to_string())?;
+    let ents: BTreeMap<&str, &JsonValue> = ir.get("entities").and_then(JsonValue::as_array).ok_or_else(bad)?
+        .iter().map(|e| Ok((e.get("name").and_then(JsonValue::as_str).ok_or_else(bad)?, e))).collect::<Result<_, String>>()?;
+    let mut refs: BTreeMap<&str, (&str, &JsonValue)> = BTreeMap::new();
+    for r in ir.get("refinements").and_then(JsonValue::as_array).into_iter().flatten() {
+        let arr = r.as_array().ok_or_else(bad)?;
+        refs.insert(s_at(r, 0)?, (s_at(r, 1)?, arr.get(2).ok_or_else(bad)?));
+    }
+    let mut enums = BTreeSet::new();
+    for e in ents.values() {
+        for f in e.get("fields").and_then(JsonValue::as_array).ok_or_else(bad)? {
+            if let Some(vs) = parse_enum(s_at(f, 1)?) { enums.extend(vs); }
+        }
+    }
+    for (_, (rty, _)) in &refs {
+        if let Some(vs) = parse_enum(rty) { enums.extend(vs); }
+    }
+    let check_row = |ename: &str, rval: Option<&JsonValue>| -> Result<(), String> {
+        let e = ents.get(ename).ok_or_else(|| format!("invalid row for entity {ename:?}"))?;
+        let rdata = rval.and_then(JsonValue::as_object).ok_or_else(|| format!("invalid row for entity {ename:?}"))?;
+        for f in e.get("fields").and_then(JsonValue::as_array).ok_or_else(bad)? {
+            let (fname, fty) = (s_at(f, 0)?, s_at(f, 1)?);
+            let val = rdata.get(fname).ok_or_else(|| format!("{ename} missing field {fname:?}"))?;
+            check_val(val, fty, &refs, &enums, 0)?;
+        }
+        for i in e.get("invariants").and_then(JsonValue::as_array).ok_or_else(bad)? {
+            let (iname, iexpr) = (s_at(i, 0)?, i.as_array().and_then(|a| a.get(1)).ok_or_else(bad)?);
+            if ground_eval(iexpr, rdata, &BTreeMap::new(), &enums)? != JsonValue::Bool(true) {
+                return Err(format!("entity {ename} invariant {iname} failed"));
+            }
+        }
+        Ok(())
+    };
+    let inv = entry.get("invariant").and_then(JsonValue::as_str).unwrap_or("");
+    let target_ent = entry.get("entity").and_then(JsonValue::as_str).unwrap_or("");
+    if inv == "non_vacuity.entity" {
+        return check_row(target_ent, rows.get("row"));
+    }
+    let Some(rname) = inv.strip_prefix("non_vacuity.relation.") else {
+        return Err(format!("unknown non_vacuity obligation {inv:?}"));
+    };
+    let rel = ir.get("relations").and_then(JsonValue::as_array).into_iter().flatten()
+        .find(|r| s_at(r, 0).ok() == Some(rname) && s_at(r, 1).ok() == Some(target_ent))
+        .ok_or_else(|| format!("unknown relation {target_ent}.{rname}"))?;
+    let src_val = rows.get("row").ok_or_else(|| format!("invalid row for entity {target_ent:?}"))?;
+    check_row(target_ent, Some(src_val))?;
+    let src = src_val.as_object().ok_or_else(bad)?;
+    let mut objs = BTreeMap::from([("row".to_string(), src_val)]);
+    for pair in arr_at(rel, 2)? {
+        let (fk, tent) = (s_at(pair, 0)?, s_at(pair, 1)?);
+        let tval = rows.get(fk).ok_or_else(|| format!("invalid row for entity {tent:?}"))?;
+        check_row(tent, Some(tval))?;
+        let tgt = tval.as_object().ok_or_else(bad)?;
+        let fk_val = src.get(fk).filter(|v| !matches!(v, JsonValue::Null));
+        if fk_val.is_none() || fk_val != tgt.get("id") {
+            return Err(format!("foreign key link {fk} mismatch"));
+        }
+        objs.insert(fk.to_string(), tval);
+    }
+    let pred = rel.as_array().and_then(|a| a.get(3)).ok_or_else(bad)?;
+    if ground_eval(pred, src, &objs, &enums)? != JsonValue::Bool(true) {
+        return Err(format!("relation {rname} predicate failed"));
+    }
+    Ok(())
+}
+
 pub fn build_proof_certificate(system_name: &str, entries: Vec<JsonValue>, contract_ir: JsonValue) -> JsonValue {
     let mut cert_entries = Vec::with_capacity(entries.len());
-    let mut c_construction: i128 = 0;
-    let mut c_certificate: i128 = 0;
-    let mut c_oracle: i128 = 0;
-
+    let (mut c_construction, mut c_certificate, mut c_oracle) = (0i128, 0i128, 0i128);
+    let def_w = JsonValue::Object(BTreeMap::from([("kind".to_string(), JsonValue::Str("z3_oracle".to_string()))]));
     for entry in entries {
         let obj = entry.as_object().cloned().unwrap_or_default();
-        let tier = obj
-            .get("proof_tier")
-            .and_then(JsonValue::as_str)
-            .unwrap_or(TIER_Z3_ORACLE)
-            .to_string();
+        let tier = obj.get("proof_tier").and_then(JsonValue::as_str).unwrap_or(TIER_Z3_ORACLE).to_string();
         match tier.as_str() {
             TIER_CONSTRUCTION => c_construction += 1,
             TIER_CERTIFICATE => c_certificate += 1,
             TIER_Z3_ORACLE => c_oracle += 1,
             _ => {}
         }
-        let mut body = BTreeMap::new();
-        body.insert(
-            "contract".to_string(),
-            obj.get("contract").cloned().unwrap_or(JsonValue::Str(String::new())),
-        );
-        body.insert(
-            "entity".to_string(),
-            obj.get("entity").cloned().unwrap_or(JsonValue::Str(String::new())),
-        );
-        body.insert(
-            "invariant".to_string(),
-            obj.get("invariant").cloned().unwrap_or(JsonValue::Str(String::new())),
-        );
-        body.insert(
-            "formula".to_string(),
-            obj.get("formula").cloned().unwrap_or(JsonValue::Str(String::new())),
-        );
-        body.insert(
-            "status".to_string(),
-            obj.get("status").cloned().unwrap_or(JsonValue::Str("unsat".to_string())),
-        );
-        body.insert("proof_tier".to_string(), JsonValue::Str(tier));
-        let default_witness = {
-            let mut m = BTreeMap::new();
-            m.insert("kind".to_string(), JsonValue::Str("z3_oracle".to_string()));
-            JsonValue::Object(m)
-        };
-        body.insert(
-            "witness".to_string(),
-            obj.get("witness")
-                .filter(|v| !matches!(v, JsonValue::Null))
-                .cloned()
-                .unwrap_or(default_witness),
-        );
+        let s_or = |k: &str, d: &str| obj.get(k).cloned().unwrap_or_else(|| JsonValue::Str(d.to_string()));
         let mut assumes = obj.get("assumes").and_then(JsonValue::as_array).map(<[_]>::to_vec).unwrap_or_default();
         assumes.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
-        body.insert("assumes".to_string(), JsonValue::Array(assumes));
+        let mut body = BTreeMap::from([
+            ("contract".to_string(), s_or("contract", "")), ("entity".to_string(), s_or("entity", "")),
+            ("invariant".to_string(), s_or("invariant", "")), ("formula".to_string(), s_or("formula", "")),
+            ("status".to_string(), s_or("status", "unsat")), ("proof_tier".to_string(), JsonValue::Str(tier)),
+            ("witness".to_string(), obj.get("witness").filter(|v| !matches!(v, JsonValue::Null)).cloned().unwrap_or_else(|| def_w.clone())),
+            ("assumes".to_string(), JsonValue::Array(assumes)),
+        ]);
         let h = canonical_hash(&JsonValue::Object(body.clone()));
         body.insert("sha256".to_string(), JsonValue::Str(h));
         cert_entries.push(JsonValue::Object(body));
     }
-
-    let mut summary = BTreeMap::new();
-    summary.insert("total".to_string(), JsonValue::Int(cert_entries.len() as i128));
-    summary.insert(TIER_CONSTRUCTION.to_string(), JsonValue::Int(c_construction));
-    summary.insert(TIER_CERTIFICATE.to_string(), JsonValue::Int(c_certificate));
-    summary.insert(TIER_Z3_ORACLE.to_string(), JsonValue::Int(c_oracle));
-
-    let mut root_core = BTreeMap::new();
-    root_core.insert("schema".to_string(), JsonValue::Str(CERT_SCHEMA.to_string()));
-    root_core.insert("system".to_string(), JsonValue::Str(system_name.to_string()));
-    root_core.insert("contract_ir".to_string(), contract_ir);
-    root_core.insert("summary".to_string(), JsonValue::Object(summary));
-    root_core.insert("obligations".to_string(), JsonValue::Array(cert_entries));
-
+    let summary = JsonValue::Object(BTreeMap::from([
+        ("total".to_string(), JsonValue::Int(cert_entries.len() as i128)),
+        (TIER_CONSTRUCTION.to_string(), JsonValue::Int(c_construction)),
+        (TIER_CERTIFICATE.to_string(), JsonValue::Int(c_certificate)),
+        (TIER_Z3_ORACLE.to_string(), JsonValue::Int(c_oracle)),
+    ]));
+    let mut root_core = BTreeMap::from([
+        ("schema".to_string(), JsonValue::Str(CERT_SCHEMA.to_string())),
+        ("system".to_string(), JsonValue::Str(system_name.to_string())),
+        ("contract_ir".to_string(), contract_ir),
+        ("summary".to_string(), summary),
+        ("obligations".to_string(), JsonValue::Array(cert_entries)),
+    ]);
     let root_hash = canonical_hash(&JsonValue::Object(root_core.clone()));
     root_core.insert("certificate_sha256".to_string(), JsonValue::Str(root_hash));
     JsonValue::Object(root_core)
 }
 
 /// Check a certificate. `expected_ir`, when given, is the contract IR of the source it claims.
-pub fn verify_proof_certificate(
-    cert: &JsonValue,
-    require_no_oracle: bool,
-    expected_ir: Option<&JsonValue>,
-) -> CertificateCheckResult {
-    let obj = match cert.as_object() {
-        Some(m) => m,
-        None => return CertificateCheckResult::err_result("invalid certificate schema"),
-    };
-    if obj.get("schema").and_then(JsonValue::as_str) != Some(CERT_SCHEMA) {
+pub fn verify_proof_certificate(cert: &JsonValue, require_no_oracle: bool, expected_ir: Option<&JsonValue>) -> CertificateCheckResult {
+    let Some(obj) = cert.as_object().filter(|m| m.get("schema").and_then(JsonValue::as_str) == Some(CERT_SCHEMA)) else {
         return CertificateCheckResult::err_result("invalid certificate schema");
-    }
-
-    let mut root_core = BTreeMap::new();
-    for k in ROOT_KEYS {
-        root_core.insert(
-            k.to_string(),
-            obj.get(k).cloned().unwrap_or(JsonValue::Null),
-        );
-    }
-    let expected_root = canonical_hash(&JsonValue::Object(root_core));
-    if obj.get("certificate_sha256").and_then(JsonValue::as_str) != Some(expected_root.as_str()) {
+    };
+    let root_core: BTreeMap<String, JsonValue> = ROOT_KEYS.iter().map(|k| (k.to_string(), obj.get(*k).cloned().unwrap_or(JsonValue::Null))).collect();
+    if obj.get("certificate_sha256").and_then(JsonValue::as_str) != Some(canonical_hash(&JsonValue::Object(root_core)).as_str()) {
         return CertificateCheckResult::err_result("certificate_sha256 digest mismatch");
     }
-
-    let obligations = match obj.get("obligations").and_then(JsonValue::as_array) {
-        Some(arr) => arr,
-        None => return CertificateCheckResult::err_result("missing obligations list"),
+    let Some(obligations) = obj.get("obligations").and_then(JsonValue::as_array) else {
+        return CertificateCheckResult::err_result("missing obligations list");
     };
     if obligations.iter().any(|e| e.as_object().is_none()) {
         return CertificateCheckResult::err_result("missing or malformed obligations list");
@@ -1553,32 +1556,14 @@ pub fn verify_proof_certificate(
     if let Err(reason) = check_binding(obj, obligations) {
         return CertificateCheckResult::err_result(reason);
     }
-
-    let mut c_construction: i128 = 0;
-    let mut c_certificate: i128 = 0;
-    let mut c_oracle: i128 = 0;
-    let mut checked = 0usize;
-    let mut oracle_count = 0usize;
-
+    let (mut c_construction, mut c_certificate, mut c_oracle, mut checked, mut oracle_count) = (0i128, 0i128, 0i128, 0usize, 0usize);
     for (idx, entry_val) in obligations.iter().enumerate() {
-        let entry = match entry_val.as_object() {
-            Some(m) => m,
-            None => return CertificateCheckResult::err_result(format!("obligation {idx} malformed")),
+        let Some(entry) = entry_val.as_object() else {
+            return CertificateCheckResult::err_result(format!("obligation {idx} malformed"));
         };
         let claimed_hash = entry.get("sha256").and_then(JsonValue::as_str).unwrap_or("");
-        let mut core = BTreeMap::new();
-        for k in [
-            "contract",
-            "entity",
-            "invariant",
-            "formula",
-            "status",
-            "proof_tier",
-            "witness",
-            "assumes",
-        ] {
-            core.insert(k.to_string(), entry.get(k).cloned().unwrap_or(JsonValue::Null));
-        }
+        let core: BTreeMap<String, JsonValue> = ["contract", "entity", "invariant", "formula", "status", "proof_tier", "witness", "assumes"]
+            .iter().map(|k| (k.to_string(), entry.get(*k).cloned().unwrap_or(JsonValue::Null))).collect();
         if canonical_hash(&JsonValue::Object(core)) != claimed_hash {
             return CertificateCheckResult::err_result(format!("obligation {idx} sha256 mismatch"));
         }
@@ -1587,40 +1572,26 @@ pub fn verify_proof_certificate(
             TIER_CONSTRUCTION => c_construction += 1,
             TIER_CERTIFICATE => c_certificate += 1,
             TIER_Z3_ORACLE => c_oracle += 1,
-            _ => {
-                return CertificateCheckResult::err_result(format!(
-                    "obligation {idx} invalid proof_tier {tier:?}"
-                ));
-            }
+            _ => return CertificateCheckResult::err_result(format!("obligation {idx} invalid proof_tier {tier:?}")),
         }
         let witness = entry.get("witness").unwrap_or(&JsonValue::Null);
         let wkind = witness.get("kind").and_then(JsonValue::as_str);
         let inv_s = entry.get("invariant").and_then(JsonValue::as_str).unwrap_or("");
-        if tier != TIER_Z3_ORACLE
-            && entry.get("entity").and_then(JsonValue::as_str) == Some("arithmetic")
-            && inv_s == "overflow"
-            && wkind != Some("ir_farkas")
-        {
-            return CertificateCheckResult::err_result(format!(
-                "obligation {idx} invalid witness: overflow obligation requires ir_farkas witness"
-            ));
-        }
-        if tier != TIER_Z3_ORACLE && inv_s.starts_with("transitions.") && wkind != Some("ir_transitions") {
-            return CertificateCheckResult::err_result(format!(
-                "obligation {idx} invalid witness: transitions obligation requires ir_transitions witness"
-            ));
-        }
-        if tier != TIER_Z3_ORACLE && inv_s.starts_with("policy.") && wkind != Some("ir_policy") {
-            return CertificateCheckResult::err_result(format!(
-                "obligation {idx} invalid witness: policy obligation requires ir_policy witness"
-            ));
+        let req_kind = if entry.get("entity").and_then(JsonValue::as_str) == Some("arithmetic") && inv_s == "overflow" {
+            Some(("overflow", "ir_farkas"))
+        } else {
+            [("transitions.", "transitions", "ir_transitions"), ("policy.", "policy", "ir_policy"), ("non_vacuity.", "non_vacuity", "ir_non_vacuity")]
+                .into_iter().find(|(p, _, _)| inv_s.starts_with(p)).map(|(_, l, w)| (l, w))
+        };
+        if let Some((lbl, need_w)) = req_kind.filter(|_| tier != TIER_Z3_ORACLE && wkind != req_kind.map(|x| x.1)) {
+            return CertificateCheckResult::err_result(format!("obligation {idx} invalid witness: {lbl} obligation requires {need_w} witness"));
         }
         let checked_witness = if wkind == Some("ir_farkas") && tier != TIER_Z3_ORACLE {
             check_ir_farkas(&obj["contract_ir"], entry)
+        } else if wkind == Some("ir_non_vacuity") && tier != TIER_Z3_ORACLE {
+            check_ir_non_vacuity(&obj["contract_ir"], entry).map(|_| Vec::new())
         } else if matches!(wkind, Some("ir_transitions" | "ir_policy")) && tier != TIER_Z3_ORACLE {
-            check_ir_sec(&obj["contract_ir"], entry, wkind == Some("ir_policy"))
-                .map(|_| Vec::new())
-                .map_err(|r| format!("{}: {r}", wkind.unwrap()))
+            check_ir_sec(&obj["contract_ir"], entry, wkind == Some("ir_policy")).map(|_| Vec::new()).map_err(|r| format!("{}: {r}", wkind.unwrap()))
         } else {
             verify_witness(witness).map(|_| Vec::new())
         };
@@ -1646,39 +1617,15 @@ pub fn verify_proof_certificate(
         }
         if tier == TIER_Z3_ORACLE {
             oracle_count += 1;
-            if require_no_oracle {
-                return CertificateCheckResult::err_result(format!(
-                    "obligation {idx} relies on z3_oracle"
-                ));
-            }
-        } else if witness.get("kind").and_then(JsonValue::as_str) == Some("z3_oracle") {
-            return CertificateCheckResult::err_result(format!(
-                "obligation {idx} claims {tier} with z3_oracle witness"
-            ));
+            if require_no_oracle { return CertificateCheckResult::err_result(format!("obligation {idx} relies on z3_oracle")); }
+        } else if wkind == Some("z3_oracle") {
+            return CertificateCheckResult::err_result(format!("obligation {idx} claims {tier} with z3_oracle witness"));
         }
         checked += 1;
     }
-
     let summary = obj.get("summary").and_then(JsonValue::as_object);
-    let total_ok = summary
-        .and_then(|s| s.get("total"))
-        .and_then(JsonValue::as_i128)
-        == Some(obligations.len() as i128);
-    let tier_ok = summary
-        .and_then(|s| s.get(TIER_CONSTRUCTION))
-        .and_then(JsonValue::as_i128)
-        == Some(c_construction)
-        && summary
-            .and_then(|s| s.get(TIER_CERTIFICATE))
-            .and_then(JsonValue::as_i128)
-            == Some(c_certificate)
-        && summary
-            .and_then(|s| s.get(TIER_Z3_ORACLE))
-            .and_then(JsonValue::as_i128)
-            == Some(c_oracle);
-    if !total_ok || !tier_ok {
-        return CertificateCheckResult::err_result("summary counts mismatch");
-    }
-
+    let counts_ok = [("total", obligations.len() as i128), (TIER_CONSTRUCTION, c_construction), (TIER_CERTIFICATE, c_certificate), (TIER_Z3_ORACLE, c_oracle)]
+        .into_iter().all(|(k, v)| summary.and_then(|s| s.get(k)).and_then(JsonValue::as_i128) == Some(v));
+    if !counts_ok { return CertificateCheckResult::err_result("summary counts mismatch"); }
     CertificateCheckResult::ok_result(checked, oracle_count)
 }

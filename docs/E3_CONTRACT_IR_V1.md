@@ -1,4 +1,4 @@
-# Contract IR v1.3 (`skylang.contract_ir.v1.3`)
+# Contract IR v1.4 (`skylang.contract_ir.v1.4`)
 
 The source binding for E3 v2 certificates ([`MOUTH_E_Z3_TCB.md`](MOUTH_E_Z3_TCB.md), v2 charter). The E3 checker derives every obligation from this IR and requires a matching witness for each one, instead of trusting the prover's obligation list.
 
@@ -16,13 +16,14 @@ JSON serialized as Python `json.dumps(ir, sort_keys=True, separators=(",", ":"))
 
 ```
 {
-  "schema": "skylang.contract_ir.v1.3",
+  "schema": "skylang.contract_ir.v1.4",
   "system": "<first system name>",
   "principals": [[name, [[field, type], ...]]],
   "refinements": [[name, base_type, predicate_expr]],
   "entities": [
     {"name": E, "fields": [[f, type]], "invariants": [[name, expr]], "transitions": [[field, [[from, to], ...sorted]]]}
   ],
+  "relations": [[name, entity, [[fk_field, target_entity], ...], predicate_expr]],
   "functions": [[Module.fn, [[p, type]], return_type, [requires_expr], [ensures_expr]]],
   "policies": [[name, entity, field_or_null, expr]],
   "contracts": [{"name": C, "params": [[p, type]], "body": [stmt]}]
@@ -65,7 +66,7 @@ A certificate carries the IR in `contract_ir`, and `certificate_sha256` covers `
 Both checkers (`kernel_e3/certificate.py::derive_obligations`, `skylang-e3/src/certificate.rs::derive_obligations`) derive two sets of `(contract, entity, invariant)` keys:
 
 - **Required:** every invariant of every entity a contract writes (constructs or assigns a field through a `lookup` or `construct` binding, in either branch of an `if`), every `transitions.<field>` declared on an entity whose `<field>` is assigned, and every `policy.<name>` declared on an entity the contract binds (entity-level) or mutates/constructs the guarded field of (field-level). Note: Z3 certificates record policies under `entity: "arithmetic"`, while E3 records `entity: <EntityName>`; the checker accepts either key for coverage.
-- **Bindable:** in a contract with no `["other"]` and no field write through a name that is not an entity binding, every invariant, `transitions.<field>`, `policy.<name>`, and `refine.<name>` of entities/refinements it touches, plus `(contract, "arithmetic", "overflow")`. Only these keys may carry a `proved_by_construction` or `proved_by_certificate` witness. Everything else (Forge function obligations, `forge_requires`, loop invariants, relations, queries, migrations) must be `proved_by_z3_oracle`.
+- **Bindable:** in a contract with no `["other"]` and no field write through a name that is not an entity binding, every invariant, `transitions.<field>`, `policy.<name>`, and `refine.<name>` of entities/refinements it touches, plus `(contract, "arithmetic", "overflow")`; and at system scope `(system, entity, "non_vacuity.entity")` for every declared entity and `(system, entity, "non_vacuity.relation.<name>")` for every declared relation (`v1.4`). Only these keys may carry a `proved_by_construction` or `proved_by_certificate` witness. Everything else (Forge function obligations, `forge_requires`, loop invariants, relation preservation across mutations, queries, migrations) must be `proved_by_z3_oracle`.
 
 `skylang verify-cert --source <dir|file.lx>` additionally requires `contract_ir` to equal the IR of the given source; `skylang-verify --ir <file>` does the same with an IR from `skylang-native parse <file.lx> --json --ir`, so the binding can be checked against the independent Rust front end.
 
@@ -105,5 +106,10 @@ A Farkas proof is bound to the source: the checker builds every linear row itsel
 
 - **`ir_transitions`:** Verified directly from the IR for `(contract, entity, "transitions.<field>")`. Both checkers walk every reachable path (splitting on `if` and `||` up to `MAX_CASES = 64`), track finite `Enum(<=64)` state sets as `u64` bitmasks narrowed by equality/disequality guards, and check that every assignment `b.<field> = rhs` only crosses edges `(pre, target)` allowed by `transitions.<field>` (or reflexive self-transitions).
 - **`ir_policy`:** Verified directly from the IR for `(contract, entity, "policy.<name>")`. Both checkers track finite-enum bitmasks and scalar path equality/disequality across `if` and `||`-guards, require a declared `principal` parameter in `principals`, and evaluate the policy expression on `actor` and `row` at `construct` sites, at field-level `assign` sites, and at end-of-path for entity-level `lookup` bindings.
+
+## Non-vacuity binding (`ir_non_vacuity`, Charter item C2, `v1.4`)
+
+- **Obligations:** System-scoped `(system, entity, "non_vacuity.entity")` and `(system, entity, "non_vacuity.relation.<name>")` may be certified only with `witness.kind == "ir_non_vacuity"` (never nested). Both constructive provers synthesize concrete sample rows only for entities that declare invariants or refined fields and for declared relations whose source and foreign-key targets can be instantiated cleanly, and pass each candidate witness through `check_ir_non_vacuity` before emitting `unsat`.
+- **Witness format:** `{"kind": "ir_non_vacuity", "rows": {"row": {<field>: <json>, ...}, "<fk_field>": {<field>: <json>, ...}}}`. For every referenced row, the ground checker validates every field type against the numeric tower / enum variants / empty `List` / `Optional` / refinement predicates (`self`), checks every entity invariant, verifies non-null foreign-key links (`src[fk] == tgt["id"]`), and evaluates the relation predicate using a pure ground expression evaluator (no deduction).
 
 **Parked legacy kinds (Amendment 3):** Unbound Z3-emitted witness kinds (`interval_eval`, `inductive_loop`, `congruence_case`) stay on `z3_oracle` rather than adding IR derivation for host-only Z3 obligations.

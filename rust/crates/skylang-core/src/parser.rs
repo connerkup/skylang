@@ -1032,7 +1032,7 @@ impl Cursor {
         if indented {
             self.next();
         }
-        let _predicate = self.parse_expr()?;
+        let predicate = self.parse_expr()?;
         self.skip_line();
         if indented && matches!(self.peek().kind, TokKind::Dedent) {
             self.next();
@@ -1042,6 +1042,7 @@ impl Cursor {
             name,
             entity,
             bindings,
+            expr: predicate,
         })
     }
 
