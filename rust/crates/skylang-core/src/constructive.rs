@@ -5,7 +5,7 @@ mod predicates;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use skylang_e3::certificate::{build_proof_certificate, MAX_CASES, TIER_CONSTRUCTION, TIER_REQUIRES_Z3};
+use skylang_e3::certificate::{build_proof_certificate, check_ir_non_vacuity, MAX_CASES, TIER_CONSTRUCTION, TIER_REQUIRES_Z3};
 use skylang_e3::json::JsonValue;
 
 use crate::ast::{Contract, Entity, Expr, Policy, Principal, Program, Refinement, Stmt};
@@ -715,6 +715,78 @@ fn analyze_contract(
     (obs_count, ok_all)
 }
 
+fn synth_val(key: &str, ty: &str, env: &AbstractEnv, ivs: &BTreeMap<String, Interval>, refs: &BTreeMap<String, Refinement>) -> JsonValue {
+    let rty = resolve_base(ty, refs);
+    if let Some(inner) = rty.strip_prefix("Optional<").and_then(|s| s.strip_suffix('>')) {
+        return if env.known_some.contains(key) {
+            synth_val(key, inner.trim(), env, ivs, refs)
+        } else {
+            JsonValue::Null
+        };
+    }
+    let base = base_head(&rty);
+    if let Some((blo, bhi)) = type_bounds(base) {
+        let iv = ivs.get(key).copied().unwrap_or(Interval { lo: blo, hi: bhi });
+        let mut v = 0i128;
+        if let Some(lo) = iv.lo { if v < lo { v = lo; } }
+        if let Some(hi) = iv.hi { if v > hi { v = hi; } }
+        return JsonValue::Int(v);
+    }
+    if base == "Enum" {
+        if let Some((vs, mask)) = env.enum_masks.get(key).cloned().or_else(|| parse_enum(&rty).map(|v| { let n = v.len(); (v, all_mask(n)) })) {
+            let pick = vs.iter().enumerate().find(|(i, _)| (mask & (1u64 << i)) != 0).map(|(_, s)| s.clone()).unwrap_or_else(|| vs.first().cloned().unwrap_or_default());
+            return JsonValue::Str(pick);
+        }
+        return JsonValue::Str(String::new());
+    }
+    if base == "List" { return JsonValue::Array(Vec::new()); }
+    if matches!(base, "Bool" | "Boolean") { return JsonValue::Bool(false); }
+    if matches!(base, "UUID" | "Ref" | "ref") {
+        return JsonValue::Str(env.known_eq_str.get(key).cloned().unwrap_or_else(|| "u0".to_string()));
+    }
+    if base == "Email" {
+        return JsonValue::Str(env.known_eq_str.get(key).cloned().unwrap_or_else(|| "a@b.c".to_string()));
+    }
+    if let Some(s) = env.known_eq_str.get(key) { return JsonValue::Str(s.clone()); }
+    let neq = env.known_neq_str.get(key);
+    let pick = ["s", "s1", "s2", "s3"].into_iter().find(|c| neq.is_none_or(|s| !s.contains(*c))).unwrap_or("s");
+    JsonValue::Str(pick.to_string())
+}
+
+fn synth_entity_row(ent: &Entity, env: &AbstractEnv, refs: &BTreeMap<String, Refinement>) -> BTreeMap<String, JsonValue> {
+    let mut ivs = env.intervals.clone();
+    for _ in 0..ent.fields.len().max(1) {
+        for ((a, b), d) in &env.diffs {
+            let (Some(ia), Some(ib)) = (ivs.get(a).copied(), ivs.get(b).copied()) else { continue };
+            let mut na = ia;
+            let mut nb = ib;
+            if let (Some(dl), Some(blo)) = (d.lo, ib.lo) { if let Some(v) = blo.checked_add(dl) { na = na.intersect(Interval { lo: Some(v), hi: None }); } }
+            if let (Some(dh), Some(bhi)) = (d.hi, ib.hi) { if let Some(v) = bhi.checked_add(dh) { na = na.intersect(Interval { lo: None, hi: Some(v) }); } }
+            if let (Some(dl), Some(ahi)) = (d.lo, ia.hi) { if let Some(v) = ahi.checked_sub(dl) { nb = nb.intersect(Interval { lo: None, hi: Some(v) }); } }
+            if let (Some(dh), Some(alo)) = (d.hi, ia.lo) { if let Some(v) = alo.checked_sub(dh) { nb = nb.intersect(Interval { lo: Some(v), hi: None }); } }
+            ivs.insert(a.clone(), na);
+            ivs.insert(b.clone(), nb);
+        }
+    }
+    ent.fields.iter().map(|f| (f.name.clone(), synth_val(&format!("{}.{}", ent.name, f.name), &f.type_name, env, &ivs, refs))).collect()
+}
+
+fn non_vacuity_entry(sys_name: &str, ent_name: &str, inv: &str, rows: BTreeMap<String, JsonValue>) -> BTreeMap<String, JsonValue> {
+    BTreeMap::from([
+        ("contract".to_string(), JsonValue::Str(sys_name.to_string())),
+        ("entity".to_string(), JsonValue::Str(ent_name.to_string())),
+        ("invariant".to_string(), JsonValue::Str(inv.to_string())),
+        ("formula".to_string(), JsonValue::Str("exists row".to_string())),
+        ("status".to_string(), JsonValue::Str("unsat".to_string())),
+        ("proof_tier".to_string(), JsonValue::Str(TIER_CONSTRUCTION.to_string())),
+        ("witness".to_string(), JsonValue::Object(BTreeMap::from([
+            ("kind".to_string(), JsonValue::Str("ir_non_vacuity".to_string())),
+            ("rows".to_string(), JsonValue::Object(rows)),
+        ]))),
+        ("assumes".to_string(), JsonValue::Array(Vec::new())),
+    ])
+}
+
 pub fn verify_program_constructive(prog: &Program) -> NativeCheckReport {
     // Fail closed: never report a pass for input the native subset skipped. Contracts
     // are still analysed below so per-obligation results stay visible, but any
@@ -804,8 +876,12 @@ pub fn verify_program_constructive(prog: &Program) -> NativeCheckReport {
             });
         }
     }
+
+    let ir = crate::contract_ir::contract_ir(prog).unwrap_or(JsonValue::Null);
+    let mut seed_rows: BTreeMap<String, BTreeMap<String, JsonValue>> = BTreeMap::new();
     for ent in entities.values() {
-        if entity_seed_env(ent, &ent.name, true, &refs).unreachable {
+        let seeded = entity_seed_env(ent, &ent.name, true, &refs);
+        if seeded.unreachable {
             all_ok = false;
             total_obs += 1;
             results.push(ob(&sys.name, &ent.name, "dof.overspecified", "sat", TIER_CONSTRUCTION));
@@ -815,6 +891,42 @@ pub fn verify_program_constructive(prog: &Program) -> NativeCheckReport {
                 line: ent.span.line,
                 col: ent.span.col,
             });
+        } else {
+            let row = synth_entity_row(ent, &seeded, &refs);
+            let has_ax = !ent.invariants.is_empty() || ent.fields.iter().any(|f| refs.contains_key(&f.type_name));
+            if !matches!(ir, JsonValue::Null) && has_ax {
+                let rows = BTreeMap::from([("row".to_string(), JsonValue::Object(row.clone()))]);
+                let entry_map = non_vacuity_entry(&sys.name, &ent.name, "non_vacuity.entity", rows);
+                if check_ir_non_vacuity(&ir, &entry_map).is_ok() {
+                    total_obs += 1;
+                    results.push(ob(&sys.name, &ent.name, "non_vacuity.entity", "unsat", TIER_CONSTRUCTION));
+                    cert_entries.push(JsonValue::Object(entry_map));
+                }
+            }
+            seed_rows.insert(ent.name.clone(), row);
+        }
+    }
+    for rel in &sys.relations {
+        if matches!(ir, JsonValue::Null) { break; }
+        let Some(src) = seed_rows.get(&rel.entity).cloned() else { continue };
+        let mut rows_map = BTreeMap::from([("row".to_string(), JsonValue::Object(src.clone()))]);
+        let mut ok_fk = true;
+        for (fk, tent) in &rel.bindings {
+            let (Some(mut tgt), Some(fk_val)) = (seed_rows.get(tent).cloned(), src.get(fk).filter(|v| !matches!(v, JsonValue::Null)).cloned()) else {
+                ok_fk = false;
+                break;
+            };
+            tgt.insert("id".to_string(), fk_val);
+            rows_map.insert(fk.clone(), JsonValue::Object(tgt));
+        }
+        if ok_fk {
+            let inv = format!("non_vacuity.relation.{}", rel.name);
+            let entry_map = non_vacuity_entry(&sys.name, &rel.entity, &inv, rows_map);
+            if check_ir_non_vacuity(&ir, &entry_map).is_ok() {
+                total_obs += 1;
+                results.push(ob(&sys.name, &rel.entity, &inv, "unsat", TIER_CONSTRUCTION));
+                cert_entries.push(JsonValue::Object(entry_map));
+            }
         }
     }
 
@@ -837,7 +949,6 @@ pub fn verify_program_constructive(prog: &Program) -> NativeCheckReport {
     }
 
     let cert = if all_ok {
-        let ir = crate::contract_ir::contract_ir(prog).unwrap_or(JsonValue::Null);
         Some(build_proof_certificate(&sys.name, cert_entries, ir))
     } else {
         None

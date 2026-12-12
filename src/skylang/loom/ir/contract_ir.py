@@ -18,7 +18,7 @@ from typing import Any, Dict, List, Optional
 
 from skylang.loom.ast import nodes as ast
 
-SCHEMA = "skylang.contract_ir.v1.3"
+SCHEMA = "skylang.contract_ir.v1.4"
 
 _OPS = {"and": "&&", "or": "||", "not": "!"}
 
@@ -129,6 +129,10 @@ def contract_ir(program: ast.Program) -> Optional[Dict[str, Any]]:
         "functions": sorted(functions, key=lambda f: f[0]),
         "policies": [
             [p.name, p.entity, p.field_name, expr_ir(p.expression)] for p in getattr(sys0, "policies", [])
+        ],
+        "relations": [
+            [r.name, r.entity, [[b.fk_field, b.target_entity] for b in r.bindings], expr_ir(r.expression)]
+            for r in getattr(sys0, "relations", [])
         ],
         "contracts": [
             {

@@ -76,7 +76,7 @@ system Treasury {
 
 def _ir(body):
     return {
-        "schema": "skylang.contract_ir.v1.3",
+        "schema": "skylang.contract_ir.v1.4",
         "system": "S",
         "principals": [],
         "refinements": [],
@@ -104,7 +104,7 @@ def _reason(ir, entries):
 def test_derive_required_and_bindable():
     required, bindable = derive_obligations(_ir(WRITE))
     assert required == {("C", "E", "a"), ("C", "E", "b")}
-    assert bindable == required | {("C", "arithmetic", "overflow")}
+    assert bindable == required | {("C", "arithmetic", "overflow"), ("S", "E", "non_vacuity.entity")}
     # Lookup without a write: nothing required, still bindable.
     required, bindable = derive_obligations(_ir([["lookup", "x", "E", ["int", 1]]]))
     assert required == set() and ("C", "E", "a") in bindable
@@ -177,7 +177,7 @@ def test_constructive_certificate_binds_to_its_source(tmp_path: Path):
 def _farkas_ir(op, rhs):
     """`C(n: Int)`: `ensure n >= 0`, look up `x: E`, `x.q <op> rhs`; `E.nonneg` is `q >= 0`."""
     return {
-        "schema": "skylang.contract_ir.v1.3",
+        "schema": "skylang.contract_ir.v1.4",
         "system": "S",
         "principals": [],
         "refinements": [],
@@ -220,7 +220,7 @@ def test_ir_farkas_binds_overflow_to_the_source():
             {"name": "E", "fields": [["q", "Int"], ["tag", "String"], ["st", "Enum(A,B)"]], "invariants": [["nonneg", ["bin", ">=", ["name", "q"], ["int", 0]]]], "transitions": []}
         ] + (extra_entities or [])
         return {
-            "schema": "skylang.contract_ir.v1.3",
+            "schema": "skylang.contract_ir.v1.4",
             "system": "S",
             "principals": [],
             "refinements": [],
@@ -436,6 +436,7 @@ def test_ir_transitions_and_policy_source_binding():
     assert kinds["transitions.status"] == "ir_transitions"
     assert kinds["policy.acct_tenant"] == "ir_policy"
     assert kinds["policy.acct_freeze"] == "ir_policy"
+    assert kinds["non_vacuity.entity"] == "ir_non_vacuity"
     assert verify_proof_certificate(cert, require_no_oracle=True, expected_ir=contract_ir(parse_source(SLICE1A_FULL))).ok
 
     # Disallowed transition fails sat.
@@ -508,3 +509,113 @@ def test_bidirectional_cross_verification_slice_1a(tmp_path: Path):
     assert rs_cert is not None
     chk_py = verify_proof_certificate(rs_cert, require_no_oracle=True, expected_ir=contract_ir(parse_source(SLICE1A_FULL)))
     assert chk_py.ok, chk_py.reason
+
+
+@needs_native
+def test_ir_non_vacuity_entity_and_relation_cross_verification(tmp_path: Path):
+    # 1. Bidirectional cross-verification on standalone entity invariants + refinement.
+    ent_src = """system NonVacEntity:
+  refine PosPrice: Currency(USD) where self > 0.00
+  entity Item:
+    id: UUID
+    price: PosPrice
+    qty: Quantity
+    invariant min_qty: qty >= 1
+  entity Note:
+    id: UUID
+    status: Enum(Draft, Active)
+    note: Optional<String>
+    invariant active_note: status != Active || note.isSome
+  store Db: Relational<Item, Note>
+  contract Restock(id: UUID, add: Quantity):
+    guarantee: Atomic
+    require add >= 1 && add <= 100 else "BAD"
+    row = Db.get(Item, id) else reject("NF")
+    require row.qty <= 1000000 else "CAP"
+    row.qty += add
+    Db.save(row)
+"""
+    elx = tmp_path / "nonvac_ent.lx"
+    elx.write_text(ent_src, encoding="utf-8")
+    py_res = compile_source(ent_src, run_surfaces=False, use_cache=False, no_z3=True)
+    assert not py_res.halted, py_res.diagnostics
+    py_cert = py_res.verify.proof_certificate
+    nv_py = [o for o in py_cert["obligations"] if o["invariant"] == "non_vacuity.entity"]
+    assert len(nv_py) == 2 and all(o["witness"]["kind"] == "ir_non_vacuity" for o in nv_py)
+
+    ir_proc = subprocess.run([str(NATIVE_BIN), "parse", str(elx), "--json", "--ir"], capture_output=True, text=True, encoding="utf-8")
+    assert ir_proc.returncode == 0, ir_proc.stderr
+    cp, ip = tmp_path / "py_nv.json", tmp_path / "rs_nv_ir.json"
+    cp.write_text(json.dumps(py_cert), encoding="utf-8")
+    ip.write_text(ir_proc.stdout, encoding="utf-8")
+    chk_rs = subprocess.run([str(VERIFY_BIN), str(cp), "--ir", str(ip), "--strict-no-oracle", "--json"], capture_output=True, text=True, encoding="utf-8")
+    assert chk_rs.returncode == 0, chk_rs.stdout + chk_rs.stderr
+    assert json.loads(chk_rs.stdout)["ok"] is True
+
+    rs_out = subprocess.run([str(NATIVE_BIN), "check", str(elx), "--json"], capture_output=True, text=True, encoding="utf-8")
+    rs_json = json.loads(rs_out.stdout)
+    assert rs_json["passed"] is True, rs_out.stdout
+    rs_cert = rs_json["proof_certificate"]
+    assert any(o["invariant"] == "non_vacuity.entity" and o["witness"]["kind"] == "ir_non_vacuity" for o in rs_cert["obligations"])
+    chk_py = verify_proof_certificate(rs_cert, require_no_oracle=True, expected_ir=contract_ir(parse_source(ent_src)))
+    assert chk_py.ok, chk_py.reason
+
+    # Adversarial tampering: row breaking min_qty or refinement or edited IR rejected by both.
+    bad_qty = json.loads(json.dumps(py_cert["obligations"]))
+    bad_qty[0]["witness"]["rows"]["row"]["qty"] = 0
+    bad_ref = json.loads(json.dumps(py_cert["obligations"]))
+    bad_ref[0]["witness"]["rows"]["row"]["price"] = 0
+    bad_kind = json.loads(json.dumps(py_cert["obligations"]))
+    bad_kind[0]["witness"] = {"kind": "interval_bound", "derived": {"lo": 1, "hi": 1}, "goal": {"lo": 1}}
+    for bad_obs, exp_sub in ((bad_qty, "invariant"), (bad_ref, "refinement"), (bad_kind, "requires ir_non_vacuity")):
+        bc = build_proof_certificate("NonVacEntity", bad_obs, py_cert["contract_ir"])
+        assert exp_sub in verify_proof_certificate(bc, require_no_oracle=True).reason
+        bp = tmp_path / "bad_nv.json"
+        bp.write_text(json.dumps(bc), encoding="utf-8")
+        rchk = json.loads(subprocess.run([str(VERIFY_BIN), str(bp), "--strict-no-oracle", "--json"], capture_output=True, text=True).stdout)
+        assert rchk["ok"] is False and exp_sub in rchk["reason"]
+
+    # 2. Relation non-vacuity on both an example project and an inline relation spec.
+    from skylang.project import compile_project
+    grid_main = ROOT / "examples" / "grid_control_tower" / "main.lx"
+    py_grid, _ = compile_project(grid_main, run_surfaces=False, use_cache=False, no_z3=True)
+    assert any(o.invariant == "non_vacuity.relation.order_org_integrity" and o.status == "unsat" for o in py_grid.verify.obligations)
+    rs_grid = json.loads(subprocess.run([str(NATIVE_BIN), "check", str(grid_main), "--json"], capture_output=True, text=True, encoding="utf-8").stdout)
+    assert any(o["invariant"] == "non_vacuity.relation.order_org_integrity" and o["status"] == "unsat" for o in rs_grid["obligations"])
+
+    rel_src = """system NonVacRel:
+  entity Org:
+    id: UUID
+  entity Order:
+    id: UUID
+    orgId: ref<Org>
+    invariant ok: id != ""
+  store Db: Relational<Org, Order>
+  relation same_org on Order(orgId -> Org): row.orgId == orgId.id
+"""
+    rlx = tmp_path / "nonvac_rel.lx"
+    rlx.write_text(rel_src, encoding="utf-8")
+    rel_py = compile_source(rel_src, run_surfaces=False, use_cache=False, no_z3=True)
+    rel_ir_rs = json.loads(subprocess.run([str(NATIVE_BIN), "parse", str(rlx), "--json", "--ir"], capture_output=True, text=True, encoding="utf-8").stdout)
+    rel_obs = [o for o in json.loads(json.dumps(build_proof_certificate("NonVacRel", [
+        {"contract": "NonVacRel", "entity": "Order", "invariant": "non_vacuity.entity", "formula": "exists row", "status": "unsat", "proof_tier": TIER_CONSTRUCTION,
+         "witness": {"kind": "ir_non_vacuity", "rows": {"row": {"id": "u0", "orgId": "u0"}}}, "assumes": []},
+        {"contract": "NonVacRel", "entity": "Order", "invariant": "non_vacuity.relation.same_org", "formula": "exists row", "status": "unsat", "proof_tier": TIER_CONSTRUCTION,
+         "witness": {"kind": "ir_non_vacuity", "rows": {"row": {"id": "u0", "orgId": "u0"}, "orgId": {"id": "u0"}}}, "assumes": []},
+    ], contract_ir(parse_source(rel_src)))))["obligations"]]
+    rel_cert = build_proof_certificate("NonVacRel", rel_obs, rel_ir_rs)
+    assert verify_proof_certificate(rel_cert, require_no_oracle=True, expected_ir=contract_ir(parse_source(rel_src))).ok
+    rcp = tmp_path / "rel_cert.json"
+    rcp.write_text(json.dumps(rel_cert), encoding="utf-8")
+    assert json.loads(subprocess.run([str(VERIFY_BIN), str(rcp), "--strict-no-oracle", "--json"], capture_output=True, text=True).stdout)["ok"] is True
+
+    # Tampered FK target id fails closed in both checkers.
+    bad_rel = json.loads(json.dumps(rel_obs))
+    bad_rel[1]["witness"]["rows"]["orgId"]["id"] = "u1"
+    bad_rel_cert = build_proof_certificate("NonVacRel", bad_rel, rel_ir_rs)
+    assert "foreign key link" in verify_proof_certificate(bad_rel_cert, require_no_oracle=True).reason
+    brp = tmp_path / "bad_rel.json"
+    brp.write_text(json.dumps(bad_rel_cert), encoding="utf-8")
+    br_rs = json.loads(subprocess.run([str(VERIFY_BIN), str(brp), "--strict-no-oracle", "--json"], capture_output=True, text=True).stdout)
+    assert br_rs["ok"] is False and "foreign key link" in br_rs["reason"]
+    assert len(list(tmp_path.glob("*.json"))) >= 1 and len(rel_py.verify.obligations) >= 2

@@ -15,6 +15,7 @@ SMT = ROOT / "src" / "skylang" / "loom" / "verify" / "smt.py"
 def test_e_z3_tcb_locked_e3_true_by_construction():
     text = DOC.read_text(encoding="utf-8")
     assert "**LOCKED E3**" in text
+    assert "re-locked as E3 v2" in text
     # The one sanctioned reopening is bounded by a written charter with an exit gate.
     assert "## v2 charter (approved 2026-12-05)" in text
     assert "Exit gate (re-lock as v2)" in text

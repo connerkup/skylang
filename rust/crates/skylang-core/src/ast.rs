@@ -132,6 +132,7 @@ pub struct Relation {
     pub name: String,
     pub entity: String,
     pub bindings: Vec<(String, String)>,
+    pub expr: Expr,
     pub span: Span,
 }
 

@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any, Dict, List, Optional, Tuple
 
-from skylang.kernel_e3.certificate import MAX_CASES, TIER_CONSTRUCTION, TIER_REQUIRES_Z3, build_proof_certificate
+from skylang.kernel_e3.certificate import MAX_CASES, TIER_CONSTRUCTION, TIER_REQUIRES_Z3, build_proof_certificate, check_ir_non_vacuity
 from skylang.loom.ast import nodes as ast
 from skylang.loom.ir.contract_ir import contract_ir
 from skylang.loom.ir.transition import Transition, TransitionProgram, expression_to_source
@@ -870,19 +870,100 @@ def _sys_tables(sys0: Any) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, An
     return entities, refs, principals, pols_by_ent, c_params
 
 
+def _synth_val(key: str, ty: str, env: AbstractEnv, ivs: Dict[str, Interval], refs: Dict[str, Any]) -> Any:
+    rty = _resolve_base(ty, refs)
+    if rty.startswith("Optional<") and rty.endswith(">"):
+        return _synth_val(key, rty[9:-1].strip(), env, ivs, refs) if key in env.known_some else None
+    base = rty.split("(", 1)[0].split("<", 1)[0].strip()
+    if (b := type_bounds(base)) is not None:
+        iv = ivs.get(key, Interval(b[0], b[1]))
+        v = 0
+        if iv.lo is not None and v < iv.lo:
+            v = iv.lo
+        if iv.hi is not None and v > iv.hi:
+            v = iv.hi
+        return v
+    if base == "Enum":
+        vs, mask = env.enum_masks.get(key) or ((evs := _parse_enum(rty) or []), (1 << len(evs)) - 1)
+        return next((name for i, name in enumerate(vs) if mask & (1 << i)), vs[0] if vs else "")
+    if base == "List":
+        return []
+    if base in ("Bool", "Boolean"):
+        return False
+    if base in ("UUID", "Ref", "ref"):
+        return env.known_eq_str.get(key, "u0")
+    if base == "Email":
+        return env.known_eq_str.get(key, "a@b.c")
+    if key in env.known_eq_str:
+        return env.known_eq_str[key]
+    neq = env.known_neq_str.get(key, set())
+    return next((c for c in ("s", "s1", "s2", "s3") if c not in neq), "s")
+
+
+def _synth_entity_row(ent: Any, env: AbstractEnv, refs: Dict[str, Any]) -> Dict[str, Any]:
+    ivs = dict(env.intervals)
+    for _ in range(max(1, len(ent.fields))):
+        for (a, b), d in sorted(env.diffs.items()):
+            if a in ivs and b in ivs:
+                if d.lo is not None and ivs[b].lo is not None:
+                    ivs[a] = ivs[a].intersect(Interval(ivs[b].lo + d.lo, None))
+                if d.hi is not None and ivs[b].hi is not None:
+                    ivs[a] = ivs[a].intersect(Interval(None, ivs[b].hi + d.hi))
+                if d.lo is not None and ivs[a].hi is not None:
+                    ivs[b] = ivs[b].intersect(Interval(None, ivs[a].hi - d.lo))
+                if d.hi is not None and ivs[a].lo is not None:
+                    ivs[b] = ivs[b].intersect(Interval(ivs[a].lo - d.hi, None))
+    return {f.name: _synth_val(f"{ent.name}.{f.name}", _full_ty(f.type_name, getattr(f, "type_args", None)), env, ivs, refs) for f in ent.fields}
+
+
 def verify_program_constructive(program: ast.Program, transitions: TransitionProgram, source_ir: Optional[Dict[str, Any]] = None) -> VerifyReport:
     sys0 = program.first_system() if program.systems else None
     sys_name = sys0.name if sys0 else "System"
     entities, refs, principals, pols_by_ent, c_params = _sys_tables(sys0)
     obs, tiers, entries, passed = [], {}, [], True
+    ir = source_ir if source_ir is not None else contract_ir(program)
     if sys0 and (getattr(sys0, "forge_joints", []) or getattr(sys0, "workflows", [])):
         obs.append(Obligation(sys_name, sys_name, "e3.external_boundary", "forge/workflow requires Z3", "needs_z3", proof_tier=TIER_REQUIRES_Z3))
         passed = False
-    for ent in entities.values():
-        if _entity_seed_env(ent, ent.name, refs=refs)[1]:
-            obs.append(Obligation(sys_name, ent.name, "dof.overspecified", "entity invariants contradict", "sat", proof_tier=TIER_CONSTRUCTION))
-            tiers[f"{sys_name}/{ent.name}/dof.overspecified"] = TIER_CONSTRUCTION
+    seed_ok: Dict[str, Tuple[Any, AbstractEnv, Dict[str, Any]]] = {}
+    for ename, ent in sorted(entities.items()):
+        env, dead = _entity_seed_env(ent, ename, refs=refs)
+        if dead:
+            obs.append(Obligation(sys_name, ename, "dof.overspecified", "entity invariants contradict", "sat", proof_tier=TIER_CONSTRUCTION))
+            tiers[f"{sys_name}/{ename}/dof.overspecified"] = TIER_CONSTRUCTION
             passed = False
+        else:
+            row = _synth_entity_row(ent, env, refs)
+            seed_ok[ename] = (ent, env, row)
+            has_ax = bool(ent.invariants) or any(_full_ty(f.type_name, getattr(f, "type_args", None)) in refs for f in ent.fields)
+            if ir is not None and has_ax:
+                e = {"contract": sys_name, "entity": ename, "invariant": "non_vacuity.entity", "formula": "exists row",
+                     "status": "unsat", "proof_tier": TIER_CONSTRUCTION, "witness": {"kind": "ir_non_vacuity", "rows": {"row": row}}, "assumes": []}
+                if check_ir_non_vacuity(ir, e)[0]:
+                    obs.append(Obligation(sys_name, ename, "non_vacuity.entity", "exists row", "unsat", proof_tier=TIER_CONSTRUCTION))
+                    tiers[f"{sys_name}/{ename}/non_vacuity.entity"] = TIER_CONSTRUCTION
+                    entries.append(e)
+    for rel in (getattr(sys0, "relations", []) if sys0 and ir is not None else []):
+        if rel.entity not in seed_ok or any(b.target_entity not in seed_ok for b in rel.bindings):
+            continue
+        src = dict(seed_ok[rel.entity][2])
+        rows_map = {"row": src}
+        ok_fk = True
+        for b in rel.bindings:
+            tgt = dict(seed_ok[b.target_entity][2])
+            if src.get(b.fk_field) is None:
+                ok_fk = False
+                break
+            tgt["id"] = src[b.fk_field]
+            rows_map[b.fk_field] = tgt
+        if ok_fk:
+            inv = f"non_vacuity.relation.{rel.name}"
+            e = {"contract": sys_name, "entity": rel.entity, "invariant": inv, "formula": "exists row",
+                 "status": "unsat", "proof_tier": TIER_CONSTRUCTION, "witness": {"kind": "ir_non_vacuity", "rows": rows_map}, "assumes": []}
+            if check_ir_non_vacuity(ir, e)[0]:
+                obs.append(Obligation(sys_name, rel.entity, inv, "exists row", "unsat", proof_tier=TIER_CONSTRUCTION))
+                tiers[f"{sys_name}/{rel.entity}/{inv}"] = TIER_CONSTRUCTION
+                entries.append(e)
     for tr in transitions.transitions:
         t_obs, t_tiers, t_entries, tr_ok = _analyze_transition(tr, entities, refs, principals, pols_by_ent, c_params.get(tr.contract))
         obs.extend(t_obs)
@@ -896,7 +977,7 @@ def verify_program_constructive(program: ast.Program, transitions: TransitionPro
                 obs.append(Obligation(tr.contract, ename, name, f"{name} is not modelled by the E3 kernel", "needs_z3", proof_tier=TIER_REQUIRES_Z3))
                 tiers[f"{tr.contract}/{ename}/{name}"] = TIER_REQUIRES_Z3
                 passed = False
-    cert = build_proof_certificate(sys_name, entries, source_ir or contract_ir(program)) if passed and entries else None
+    cert = build_proof_certificate(sys_name, entries, ir) if passed and entries else None
     return VerifyReport(obligations=obs, passed=passed, notes="E3 constructive kernel (zero Z3)", proof_tiers=tiers, proof_certificate=cert)
 
 

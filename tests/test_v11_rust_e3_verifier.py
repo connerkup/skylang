@@ -49,7 +49,7 @@ def _ir_for(system: str, entries: list) -> dict:
     invariants = sorted({e["invariant"] for e in entries})
     contracts = sorted({e["contract"] for e in entries})
     return {
-        "schema": "skylang.contract_ir.v1.3",
+        "schema": "skylang.contract_ir.v1.4",
         "system": system,
         "principals": [],
         "refinements": [],
@@ -67,7 +67,7 @@ def _cert(system: str, entries: list) -> dict:
 def _farkas_cert(op: str, rhs: list, cases: list, assumes: list) -> dict:
     """`C(n: Int)`: `ensure n >= 0`, look up `x: E`, `x.q <op> rhs`; certify `E.nonneg` (`q >= 0`)."""
     ir = {
-        "schema": "skylang.contract_ir.v1.3",
+        "schema": "skylang.contract_ir.v1.4",
         "system": "F",
         "principals": [],
         "refinements": [],
@@ -289,7 +289,7 @@ def test_all_nine_witness_kinds_and_adversarial_tamper_parity(tmp_path: Path):
     # Overflow content binding: valid witness passes both checkers; edited source, unbound
     # witness on overflow, and narrowing `let` fail closed in both Python and Rust.
     ovf_ir = lambda extra, cap=10: {
-        "schema": "skylang.contract_ir.v1.3",
+        "schema": "skylang.contract_ir.v1.4",
         "system": "O",
         "principals": [],
         "refinements": [],
@@ -339,6 +339,46 @@ def test_all_nine_witness_kinds_and_adversarial_tamper_parity(tmp_path: Path):
     m6 = json.loads(json.dumps(cert))
     m6["summary"]["total"] = 999
     mutations.append(("bad_summary", m6))
+
+    # Differential ir_non_vacuity (entity + relation) valid vs tampered
+    nv_ir = {
+        "schema": "skylang.contract_ir.v1.4",
+        "system": "NV",
+        "principals": [],
+        "refinements": [],
+        "entities": [
+            {"name": "Org", "fields": [["id", "UUID"]], "invariants": [], "transitions": []},
+            {"name": "Order", "fields": [["id", "UUID"], ["orgId", "UUID"], ["qty", "Quantity"]], "invariants": [["pos", ["bin", ">=", ["name", "qty"], ["int", 1]]]], "transitions": []},
+        ],
+        "relations": [["org_ok", "Order", [["orgId", "Org"]], ["bin", "==", ["field", ["name", "row"], "orgId"], ["field", ["name", "orgId"], "id"]]]],
+        "functions": [],
+        "policies": [],
+        "contracts": [],
+    }
+    nv_entries = [
+        {"contract": "NV", "entity": "Order", "invariant": "non_vacuity.entity", "formula": "exists row", "status": "unsat",
+         "proof_tier": TIER_CONSTRUCTION, "witness": {"kind": "ir_non_vacuity", "rows": {"row": {"id": "u0", "orgId": "u0", "qty": 1}}}},
+        {"contract": "NV", "entity": "Order", "invariant": "non_vacuity.relation.org_ok", "formula": "exists row", "status": "unsat",
+         "proof_tier": TIER_CONSTRUCTION, "witness": {"kind": "ir_non_vacuity", "rows": {"row": {"id": "u0", "orgId": "u0", "qty": 1}, "orgId": {"id": "u0"}}}},
+    ]
+    nv_ok = build_proof_certificate("NV", nv_entries, nv_ir)
+    nv_p = tmp_path / "nv_ok.json"
+    nv_p.write_text(json.dumps(nv_ok), encoding="utf-8")
+    assert verify_proof_certificate(nv_ok, require_no_oracle=True).ok
+    assert _run_rust_verify(bin_path, nv_p, strict=True)[1]["ok"] is True
+
+    bad_nv_row = json.loads(json.dumps(nv_entries))
+    bad_nv_row[0]["witness"]["rows"]["row"]["qty"] = 0
+    mutations.append(("nonvac_tampered_row", build_proof_certificate("NV", bad_nv_row, nv_ir)))
+    bad_nv_fk = json.loads(json.dumps(nv_entries))
+    bad_nv_fk[1]["witness"]["rows"]["orgId"]["id"] = "u1"
+    mutations.append(("nonvac_tampered_fk", build_proof_certificate("NV", bad_nv_fk, nv_ir)))
+    bad_nv_kind = json.loads(json.dumps(nv_entries))
+    bad_nv_kind[0]["witness"] = {"kind": "interval_bound", "derived": {"lo": 1, "hi": 1}, "goal": {"lo": 1}}
+    mutations.append(("nonvac_wrong_kind", build_proof_certificate("NV", bad_nv_kind, nv_ir)))
+    bad_nv_ir = json.loads(json.dumps(nv_ir))
+    bad_nv_ir["entities"][1]["invariants"][0][1][3] = ["int", 5]
+    mutations.append(("nonvac_edited_ir", build_proof_certificate("NV", nv_entries, bad_nv_ir)))
 
     for label, bad_cert in mutations:
         p = tmp_path / f"{label}.json"
