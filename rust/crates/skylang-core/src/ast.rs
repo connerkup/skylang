@@ -1,0 +1,286 @@
+//! AST types for the zero-dependency Rust Loom parser and constructive E3 prover.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Span {
+    pub line: usize,
+    pub col: usize,
+    pub end_line: usize,
+    pub end_col: usize,
+}
+
+impl Span {
+    pub fn zero() -> Self {
+        Self {
+            line: 1,
+            col: 1,
+            end_line: 1,
+            end_col: 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Program {
+    pub imports: Vec<(String, Span)>,
+    pub systems: Vec<System>,
+    /// Top-level `transition Name(from: A, to: B)` migrations (structure only; their
+    /// proof obligations are checked by the Python compiler, so each is also `unsupported`).
+    pub transitions: Vec<String>,
+    /// Declarations the native subset recognised as present but does not model.
+    /// The constructive prover refuses to pass a program with any of these (`LXE303`).
+    pub unsupported: Vec<Unsupported>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Unsupported {
+    pub construct: String,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct System {
+    pub name: String,
+    pub refines: Option<String>,
+    pub dof: Option<i64>,
+    pub entities: Vec<Entity>,
+    pub records: Vec<Record>,
+    pub adts: Vec<Adt>,
+    pub refinements: Vec<Refinement>,
+    pub policies: Vec<Policy>,
+    pub relations: Vec<Relation>,
+    pub defs: Vec<Def>,
+    /// Read-only `query` names (bodies are verified only by the Python compiler).
+    pub queries: Vec<String>,
+    pub stores: Vec<Store>,
+    pub principals: Vec<Principal>,
+    pub contracts: Vec<Contract>,
+    pub workflows: Vec<String>,
+    pub views: Vec<String>,
+    pub fabrics: Vec<(String, String, Span)>,
+    pub forges: Vec<(String, String, Span)>,
+    /// `fn` signatures declared in `forge` / `fabric` blocks, named `Module.fn`.
+    pub functions: Vec<FnSig>,
+    pub span: Span,
+}
+
+/// A foreign function's declared contract (`fn f(..) -> T requires .. ensures ..`).
+#[derive(Debug, Clone)]
+pub struct FnSig {
+    pub name: String,
+    pub params: Vec<Param>,
+    pub return_type: String,
+    pub requires: Vec<Expr>,
+    pub ensures: Vec<Expr>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Entity {
+    pub name: String,
+    pub fields: Vec<Field>,
+    pub invariants: Vec<Invariant>,
+    pub uniques: Vec<Vec<String>>,
+    pub indexes: Vec<Vec<String>>,
+    pub transitions: Vec<StateTransitions>,
+    pub span: Span,
+}
+
+/// `transitions <field> { From -> To | To2 ... }`: allowed Enum state changes.
+#[derive(Debug, Clone)]
+pub struct StateTransitions {
+    pub field: String,
+    pub rules: Vec<(String, Vec<String>)>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct Record {
+    pub name: String,
+    pub fields: Vec<Field>,
+    pub span: Span,
+}
+
+/// `type Name = | Variant(field: T, ...) | ...`
+#[derive(Debug, Clone)]
+pub struct Adt {
+    pub name: String,
+    pub variants: Vec<(String, Vec<Field>)>,
+    pub span: Span,
+}
+
+/// `refine Name: Base where <predicate over self>`
+#[derive(Debug, Clone)]
+pub struct Refinement {
+    pub name: String,
+    pub base_type: String,
+    pub predicate: Expr,
+    pub span: Span,
+}
+
+/// `policy Name on Entity[.field]: <expr>`
+#[derive(Debug, Clone)]
+pub struct Policy {
+    pub name: String,
+    pub entity: String,
+    pub field: Option<String>,
+    pub expr: Expr,
+    pub span: Span,
+}
+
+/// `relation Name on Entity(a -> B, ...): <expr>`
+#[derive(Debug, Clone)]
+pub struct Relation {
+    pub name: String,
+    pub entity: String,
+    pub bindings: Vec<(String, String)>,
+    pub span: Span,
+}
+
+/// `def name(params) -> T: <body>`; the body is kept opaque (calls are unknown to E3).
+#[derive(Debug, Clone)]
+pub struct Def {
+    pub name: String,
+    pub params: Vec<Param>,
+    pub return_type: String,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct Field {
+    pub name: String,
+    pub type_name: String,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct Invariant {
+    pub name: String,
+    pub expr: Expr,
+    pub source: String,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct Store {
+    pub name: String,
+    pub kind: String,
+    pub entity: String,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct Principal {
+    pub name: String,
+    pub fields: Vec<Field>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct Param {
+    pub name: String,
+    pub type_name: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Contract {
+    pub name: String,
+    pub params: Vec<Param>,
+    pub guarantees: Vec<String>,
+    pub outcomes: Vec<String>,
+    pub body: Vec<Stmt>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum Stmt {
+    Lookup {
+        binding: String,
+        entity: String,
+        key: Expr,
+        reject: Option<String>,
+        span: Span,
+    },
+    Ensure {
+        condition: Expr,
+        source: String,
+        reject: Option<String>,
+        span: Span,
+    },
+    Let {
+        binding: String,
+        type_ref: Option<String>,
+        value: Expr,
+        source: String,
+        span: Span,
+    },
+    Assign {
+        target: Expr,
+        op: String,
+        value: Expr,
+        source: String,
+        span: Span,
+    },
+    Construct {
+        binding: String,
+        entity: String,
+        fields: Vec<(String, Expr, String)>,
+        span: Span,
+    },
+    If {
+        condition: Expr,
+        source: String,
+        then_body: Vec<Stmt>,
+        else_body: Vec<Stmt>,
+        span: Span,
+    },
+    Save {
+        binding: Option<String>,
+        span: Span,
+    },
+    Return {
+        value: Expr,
+        span: Span,
+    },
+    Outcome {
+        span: Span,
+    },
+    Other {
+        kind: String,
+        span: Span,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum Expr {
+    IntLit(i128),
+    /// Exact decimal literal text. The constructive prover treats it as unknown
+    /// (defers to Z3), matching the Python kernel outside typed `Currency` contexts.
+    DecimalLit(String),
+    StrLit(String),
+    BoolLit(bool),
+    NullLit,
+    Name(String),
+    Field(Box<Expr>, String),
+    Unary(String, Box<Expr>),
+    Binary(Box<Expr>, String, Box<Expr>),
+    Call(String, Vec<Expr>),
+}
+
+impl Expr {
+    pub fn to_source(&self) -> String {
+        match self {
+            Expr::IntLit(i) => i.to_string(),
+            Expr::DecimalLit(d) => d.clone(),
+            Expr::StrLit(s) => format!("{s:?}"),
+            Expr::BoolLit(b) => if *b { "true" } else { "false" }.to_string(),
+            Expr::NullLit => "null".to_string(),
+            Expr::Name(n) => n.clone(),
+            Expr::Field(obj, f) => format!("{}.{f}", obj.to_source()),
+            Expr::Unary(op, inner) => format!("{op}{}", inner.to_source()),
+            Expr::Binary(l, op, r) => format!("({} {op} {})", l.to_source(), r.to_source()),
+            Expr::Call(name, args) => {
+                let a: Vec<String> = args.iter().map(Expr::to_source).collect();
+                format!("{name}({})", a.join(", "))
+            }
+        }
+    }
+}

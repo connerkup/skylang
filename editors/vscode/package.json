@@ -1,0 +1,83 @@
+{
+  "name": "skylang-vscode",
+  "displayName": "SkyLang (Loom & Forge)",
+  "description": "Deterministic Language Server, diagnostics, hover proof tiers, go-to-definition, and syntax highlighting for SkyLang (.lx, .z).",
+  "version": "1.3.0",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/connerkup/skylang.git"
+  },
+  "publisher": "skylang",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Linters"
+  ],
+  "activationEvents": [
+    "onLanguage:loom",
+    "onLanguage:forge"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "loom",
+        "aliases": ["Loom", "loom"],
+        "extensions": [".lx"],
+        "configuration": "./language-configuration.json"
+      },
+      {
+        "id": "forge",
+        "aliases": ["Forge", "forge"],
+        "extensions": [".z"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "loom",
+        "scopeName": "source.loom",
+        "path": "./syntaxes/loom.tmLanguage.json"
+      },
+      {
+        "language": "forge",
+        "scopeName": "source.forge",
+        "path": "./syntaxes/forge.tmLanguage.json"
+      }
+    ],
+    "configuration": {
+      "title": "SkyLang",
+      "properties": {
+        "skylang.executablePath": {
+          "type": "string",
+          "default": "skylang",
+          "description": "Path to the skylang CLI executable."
+        },
+        "skylang.noZ3": {
+          "type": "boolean",
+          "default": false,
+          "description": "Run the E3 constructive kernel only (--no-z3) in the language server."
+        },
+        "skylang.useNativeLsp": {
+          "type": "boolean",
+          "default": false,
+          "description": "Use the zero-dependency Rust skylang-native LSP server (--native)."
+        }
+      }
+    }
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "@types/vscode": "^1.85.0",
+    "typescript": "^5.4.0"
+  },
+  "scripts": {
+    "compile": "tsc -p ./"
+  }
+}

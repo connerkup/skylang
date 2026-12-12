@@ -1,0 +1,33 @@
+system RiskPolicy {
+  entity CreditAccount {
+    id: UUID
+    balance: Currency(USD)
+    limit: Currency(USD)
+
+    invariant NonNegBalance: balance >= 0.00
+    invariant WithinLimit: balance <= limit
+  }
+
+  store RiskDb: Relational<CreditAccount>
+
+  contract AuthorizeCharge(requestId: UUID, accountId: UUID, amount: Currency(USD)) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: requestId
+
+    onExecute {
+      acct = RiskDb.get(CreditAccount, accountId) else reject("ACCOUNT_NOT_FOUND")
+      // Policy section A: upper authorization ceiling
+      ensure amount > 0.00 && amount <= 500.00 else reject("POLICY_VIOLATION")
+      // Policy section B: invariant preservation guard
+      ensure amount <= (acct.limit - acct.balance) else reject("OVER_LIMIT")
+      ensure acct.balance >= 0.00 else reject("BAD_BALANCE")
+      ensure acct.limit >= 0.00 else reject("BAD_LIMIT")
+      ensure accountId == acct.id else reject("ACCOUNT_MISMATCH")
+      ensure requestId == requestId else reject("BAD_REQUEST")
+      acct.balance += amount
+      // Policy section C: lower wholesale floor
+      ensure amount <= acct.limit else reject("EXCEEDS_FACILITY")
+      RiskDb.save(acct)
+    }
+  }
+}

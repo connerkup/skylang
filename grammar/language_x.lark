@@ -1,0 +1,220 @@
+// Language X — design-tree mirror of the packaged executable grammar.
+// Runtime authority: src/language_x/grammar/language_x.lark (included in wheels).
+// Design references: language_x_v0_1.ebnf, language_x_surfaces_v0_2.ebnf
+// Parser: LALR + contextual lexer. Zero conflicts required.
+
+start: program
+
+program: [fabrics_decl] (system_decl | transition_decl)+
+fabrics_decl: "fabrics" IDENT ("," IDENT)*
+
+// --- Language Y clay (bootstrap / Y0; separate entry from LX loom) ------------
+
+clay_program: clay_item+
+
+clay_item: adt_decl
+         | fn_decl
+
+fn_decl: "fn" IDENT "(" [param ("," param)*] ")" ["->" type_ref] "{" clay_stmt* "}"
+
+clay_stmt: let_stmt
+         | clay_while_stmt
+         | clay_assign_stmt
+         | clay_ensure_stmt
+         | clay_return_stmt
+
+clay_while_stmt: "while" expression "{" clay_stmt* "}"
+clay_assign_stmt: IDENT assign_op expression
+clay_ensure_stmt: "ensure" expression "else" "reject" "(" STRING ")"
+clay_return_stmt: "return" expression
+
+transition_decl: "transition" IDENT "(" "from" ":" IDENT "," "to" ":" IDENT ")" "{" "onMigrate" "{" migrate_stmt* "}" "}"
+
+system_decl: "system" IDENT "{" system_item* "}"
+
+system_item: entity_decl
+           | record_decl
+           | store_decl
+           | stream_decl
+           | surface_decl
+           | contract_decl
+           | view_decl
+           | stitch_decl
+           | seam_decl
+           | import_patch_decl
+           | adt_decl
+
+adt_decl: "type" IDENT "=" ["|"] variant_def ("|" variant_def)*
+variant_def: IDENT ["(" [field_decl ("," field_decl)*] ")"]
+
+// --- Declarations -----------------------------------------------------------
+
+entity_decl: "entity" IDENT "{" entity_item* "}"
+entity_item: field_decl | invariant_decl
+
+record_decl: "record" IDENT "{" field_decl* "}"
+
+field_decl: IDENT ":" type_ref
+invariant_decl: "invariant" IDENT ":" expression
+
+store_decl: "store" IDENT ":" type_ref
+stream_decl: "stream" IDENT ":" type_ref
+
+surface_decl: "surface" IDENT ":" IDENT "{" surface_prop* "}"
+surface_prop: IDENT ":" (STRING | IDENT)
+
+stitch_decl: "stitch" IDENT "{" stitch_item* "}"
+stitch_item: IDENT "(" [param ("," param)*] ")"
+
+seam_decl: "seam" IDENT ["(" [param ("," param)*] ")"] ["binds" IDENT] "{" seam_meta* "onRun" "{" seam_stmt* "}" "}"
+seam_meta: "guarantee" ":" guarantee ("," guarantee)*  -> meta_guarantee
+         | "idempotency" ":" IDENT                     -> meta_idempotency
+         | "decreases" IDENT                           -> meta_decreases
+
+seam_stmt: invoke_stmt
+         | seam_while_stmt
+         | seam_assign_stmt
+         | seam_ensure_stmt
+         | let_stmt
+
+invoke_stmt: "invoke" IDENT "(" [named_arg ("," named_arg)*] ")"
+seam_while_stmt: "while" expression "{" seam_stmt* "}"
+seam_assign_stmt: IDENT assign_op expression
+seam_ensure_stmt: "ensure" expression "else" "reject" "(" STRING ")"
+
+import_patch_decl: "import" "patch" IDENT "{" patch_fabric+ "}"
+patch_expr: "patch" "{" patch_fabric+ "}"
+patch_fabric: IDENT STRING         -> patch_code
+            | IDENT "from" STRING  -> patch_import
+
+migrate_stmt: "for" "each" IDENT IDENT "{" migrate_stmt* "}" -> migrate_for_each
+            | IDENT "." IDENT assign_op expression           -> migrate_assign
+            | patch_expr                                    -> migrate_patch
+
+
+contract_decl: modifier* "contract" IDENT "(" [param ("," param)*] ")" "{" contract_meta* "onExecute" "{" statement* "}" "}"
+param: IDENT ":" type_ref
+guarantee: IDENT
+
+view_decl: "view" IDENT "binds" IDENT "{" view_item* "}"
+
+input_decl: "input" IDENT "{" prop* "}"
+action_decl: "action" IDENT "{" prop* "}"
+error_handler: "onError" "(" IDENT ")" "{" prop* "}"
+prop: IDENT ":" expression
+
+type_ref: "Currency" "(" IDENT ")"           -> type_currency
+        | "Enum" "(" IDENT ("," IDENT)* ")"  -> type_enum
+        | "Relational" "<" IDENT ("," IDENT)* ">" -> type_relational
+        | "EventQueue" "<" IDENT ">"         -> type_event_queue
+        | "Optional" "<" type_ref ">"        -> type_optional
+        | "List" "<" type_ref "," NUMBER ">" -> type_list
+        | IDENT                              -> type_ident
+
+contract_meta: "guarantee" ":" guarantee ("," guarantee)*  -> meta_guarantee
+             | "idempotency" ":" IDENT                     -> meta_idempotency
+
+!modifier: "@unsafe" | "@override" | "@target" "(" IDENT ")"
+
+!assign_op: "+=" | "-=" | "="
+
+view_item: "layout" ":" IDENT              -> view_layout
+         | "style" ":" dotted_name         -> view_style
+         | input_decl
+         | action_decl
+         | error_handler
+
+// --- Statements -------------------------------------------------------------
+
+statement: lookup_stmt
+         | ensure_stmt
+         | if_stmt
+         | for_stmt
+         | set_stmt
+         | assign_stmt
+         | construct_stmt
+         | save_stmt
+         | emit_stmt
+         | patch_stmt
+         | let_stmt
+
+block: "{" statement* "}"
+if_stmt: "if" expression block ["else" block]
+for_stmt: "for" IDENT "in" expression block
+set_stmt: "set" IDENT assign_op expression
+
+let_stmt: [LINEAR] "let" IDENT [":" type_ref] "=" expression
+
+lookup_stmt: IDENT "=" IDENT ".get" "(" IDENT "," expression ")" "else" "reject" "(" STRING ")"
+ensure_stmt: "ensure" expression "else" "reject" "(" STRING ")"
+assign_stmt: IDENT "." IDENT assign_op expression
+construct_stmt: IDENT "=" IDENT "(" [named_arg ("," named_arg)*] ")"
+named_arg: IDENT ":" expression
+save_stmt: IDENT ".save" "(" expression ("," expression)* ")"
+emit_stmt: IDENT ".emit" "(" expression ")"
+patch_stmt: IDENT "=" patch_expr
+
+// --- Expressions (explicit precedence) --------------------------------------
+
+?expression: or_expr
+
+?or_expr: and_expr
+        | or_expr LOGIC_OR and_expr          -> binop
+
+?and_expr: not_expr
+         | and_expr LOGIC_AND not_expr       -> binop
+
+?not_expr: NOT_OP not_expr                   -> unaryop
+         | comparison
+
+?comparison: sum
+           | sum COMP_OP sum                 -> binop
+
+?sum: product
+    | sum SUM_OP product                     -> binop
+
+?product: postfix
+        | product PRODUCT_OP postfix         -> binop
+
+?postfix: atom
+        | postfix "." IDENT                  -> field_access
+        | postfix "(" [expression ("," expression)*] ")" -> call
+
+?atom: NUMBER                                -> number
+     | STRING                                -> string
+     | IDENT                                 -> name
+     | "(" expression ")"
+     | patch_expr                            -> patch
+     | match_expr
+
+match_expr: "match" expression "{" match_arm* "}"
+match_arm: pattern ["if" expression] "=>" expression [","]
+
+pattern: IDENT "(" [pattern ("," pattern)*] ")" -> pat_constructor
+       | NUMBER                                -> pat_number
+       | STRING                                -> pat_string
+       | "_"                                   -> pat_wildcard
+       | IDENT                                 -> pat_var
+
+dotted_name: IDENT ("." IDENT)*
+
+// --- Terminals --------------------------------------------------------------
+
+LOGIC_OR: "||"
+LOGIC_AND: "&&"
+NOT_OP: "!"
+COMP_OP: ">=" | "<=" | "==" | "!=" | ">" | "<"
+SUM_OP: "+" | "-"
+PRODUCT_OP: "*" | "/"
+
+LINEAR: "linear"
+IDENT: /[A-Za-z][A-Za-z0-9_]*|_[A-Za-z0-9_]+/
+NUMBER: /\d+(\.\d+)?/
+STRING: /"(\\.|[^"\\])*"/
+
+COMMENT: /\/\/[^\n]*/
+BLOCK_COMMENT: /\/\*([^*]|\*(?!\/))*\*\//
+
+%ignore /[ \t\f\r\n]+/
+%ignore COMMENT
+%ignore BLOCK_COMMENT

@@ -1,0 +1,11 @@
+{
+  "schema": "language_x.corpus.v0.1",
+  "kind": "golden",
+  "profile": "contract_baseline",
+  "system": "ECommerceStore",
+  "contract": "Checkout",
+  "expect": {
+    "compiles": true,
+    "self_relation": "equivalent"
+  }
+}

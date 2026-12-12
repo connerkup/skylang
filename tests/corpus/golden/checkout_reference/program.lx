@@ -1,0 +1,83 @@
+system ECommerceStore {
+  // 1. Domain Entities & Invariants
+  entity Product {
+    id: UUID
+    name: String
+    price: Currency(USD)
+    stock: Int
+
+    invariant NonNegativeStock: stock >= 0
+    invariant ValidPrice: price > 0.00
+    // Bounds the price so that price * quantity provably stays inside the
+    // Currency domain instead of overflowing NUMERIC(12,2).
+    invariant PriceCeiling: price <= 1000000.00
+  }
+
+  entity Order {
+    id: UUID
+    customerEmail: Email
+    totalAmount: Currency(USD)
+    status: Enum(Pending, Fulfilled, Cancelled)
+
+    invariant NonNegativeTotal: totalAmount >= 0
+  }
+
+  // 2. Storage & Event Pipelines
+  store StoreDb: Relational<Product, Order>
+  stream OrderFulfillmentQueue: EventQueue<Order>
+
+  // 2b. Foreign surface — CSS remains CSS; LX only binds catalog handles
+  surface WebStyles: CSS {
+    path: "styles/global.css"
+    mode: ImportExport
+    authority: Shared
+  }
+
+  // 3. Domain Logic Contract
+  contract Checkout(requestId: UUID, productId: UUID, quantity: Int, customerEmail: Email) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: requestId
+
+    onExecute {
+      item = StoreDb.get(Product, productId) else reject("PRODUCT_NOT_FOUND")
+
+      ensure quantity > 0 else reject("INVALID_QUANTITY")
+      ensure quantity <= 1000 else reject("QUANTITY_TOO_LARGE")
+      ensure item.stock >= quantity else reject("INSUFFICIENT_STOCK")
+
+      item.stock -= quantity
+      newOrder = Order(
+        id: UUID.generate(),
+        customerEmail: customerEmail,
+        totalAmount: item.price * quantity,
+        status: Pending
+      )
+
+      StoreDb.save(item, newOrder)
+      OrderFulfillmentQueue.emit(newOrder)
+    }
+  }
+
+  // 4. Interaction & Presentation Contract
+  view CheckoutCard binds Checkout {
+    layout: ResponsiveCard
+    style: WebStyles.classes.cardPrimary
+
+    input QuantitySelector {
+      min: 1
+      max: 10
+      step: 1
+    }
+
+    action SubmitButton {
+      label: "Complete Purchase"
+      haptic: SuccessImpact
+      onTap: execute(Checkout)
+    }
+
+    onError(INSUFFICIENT_STOCK) {
+      display: "Item is currently out of stock."
+      animation: Shake
+    }
+  }
+}

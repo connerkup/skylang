@@ -1,0 +1,81 @@
+fabrics TypeScript
+
+// SkyLang Laser Forge Flagship Kernel: B2B Fulfillment & Credit Ledger.
+// Combines structured records, bounded lists, Bool branches, Optional timestamps,
+// mechanistic NUMERIC(12,2) Currency arithmetic, and Atomic + ExactlyOnce outbox emission.
+system FulfillmentCore {
+  record LineItem {
+    sku: String
+    qty: Quantity
+    unitPrice: Currency(USD)
+  }
+
+  entity CustomerAccount {
+    id: UUID
+    creditLimit: Currency(USD)
+    exposure: Currency(USD)
+    creditHold: Bool
+    suspendedAt: Optional<Timestamp>
+
+    invariant NonNegativeExposure: exposure >= 0.00
+    invariant ExposureWithinLimit: exposure <= creditLimit
+    invariant ActiveAccountConsistent: suspendedAt.isNone || suspendedAt.isSome
+  }
+
+  entity ShipmentOrder {
+    id: UUID
+    accountId: UUID
+    lines: List<LineItem, 8>
+    total: Currency(USD)
+    placedAt: Timestamp
+
+    invariant NonNegativeTotal: total >= 0.00
+  }
+
+  store LedgerDb: Relational<CustomerAccount, ShipmentOrder>
+  stream DispatchQueue: EventQueue<ShipmentOrder>
+
+  contract CommitOrder(
+    requestId: UUID,
+    orderId: UUID,
+    accountId: UUID,
+    vipOverride: Bool,
+    lines: List<LineItem, 8>
+  ) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: requestId
+
+    onExecute {
+      acct = LedgerDb.get(CustomerAccount, accountId) else reject("ACCOUNT_NOT_FOUND")
+      ensure acct.suspendedAt.isNone else reject("ACCOUNT_SUSPENDED")
+      ensure lines.length > 0 else reject("EMPTY_ORDER")
+
+      let total: Currency(USD) = 0
+      for line in lines {
+        ensure line.qty > 0 && line.qty <= 500 else reject("INVALID_LINE_QTY")
+        ensure line.unitPrice >= 0.00 && line.unitPrice <= 100000.00 else reject("INVALID_LINE_PRICE")
+        set total += line.unitPrice * line.qty
+      }
+
+      if acct.creditHold {
+        ensure vipOverride else reject("CREDIT_HOLD_REQUIRES_OVERRIDE")
+        ensure total <= (acct.creditLimit - acct.exposure) else reject("OVER_CREDIT_LIMIT")
+      } else {
+        ensure total <= (acct.creditLimit - acct.exposure) else reject("OVER_CREDIT_LIMIT")
+      }
+
+      acct.exposure += total
+      let now: Timestamp = Clock.now()
+      ord = ShipmentOrder(
+        id: orderId,
+        accountId: accountId,
+        lines: lines,
+        total: total,
+        placedAt: now
+      )
+
+      LedgerDb.save(acct, ord)
+      DispatchQueue.emit(ord)
+    }
+  }
+}

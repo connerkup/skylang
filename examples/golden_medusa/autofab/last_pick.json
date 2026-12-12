@@ -1,0 +1,22 @@
+{
+  "picked_at": "2026-08-17T14:30:48.730797+00:00",
+  "kind": "money_bignumber",
+  "detail": "Medusa uses bigNumber for stock/price fields; golden.lx uses Int quantities only.",
+  "hold_skipped": [
+    "cart_surface_area",
+    "money_bignumber",
+    "order_module"
+  ],
+  "open_remaining": [
+    "cart_surface_area",
+    "order_module"
+  ],
+  "rules": [
+    "ONE gap only \u2014 do not close other gaps",
+    "No view/surface/UI",
+    "No Floor 11 / W densify unless gap explicitly claims Plane A",
+    "Keep fabrics TypeScript; emit must still compile",
+    "Update gap_catalog: remove from required_gap_kinds, append closed_gaps, add covered_checks if mapped",
+    "Do not claim Medusa parity"
+  ]
+}

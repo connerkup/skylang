@@ -1,0 +1,10 @@
+system HeliosControlPlane:
+  entity ClearingAccount:
+    id: UUID
+    balance: Quantity
+    reserved: Quantity
+    status: String
+    invariant nonneg_bal: balance >= 0
+    invariant nonneg_res: reserved >= 0
+
+  store Db: Relational<ClearingAccount>

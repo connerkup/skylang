@@ -1,0 +1,9 @@
+system Mvp {
+  entity E { x: Int }
+  store S : E
+  contract Run() {
+    onExecute {
+      ensure true else reject("x")
+    }
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "schema": "language_x.corpus.v0.1",
+  "kind": "pair",
+  "profile": "contract_baseline",
+  "system": "Probe",
+  "contract": "Adjust",
+  "expect": {
+    "adjudicable": true,
+    "relation": "expanded"
+  }
+}

@@ -1,0 +1,79 @@
+system MultiFabricShowcase:
+  dof: 1
+  refine DiscountPct: Quantity where self >= 0 && self <= 50
+
+  type ShippingTier =
+    | Standard(fee: Quantity)
+    | Express(fee: Quantity)
+
+  def tier_fee(t: ShippingTier) -> Quantity:
+    match t { Standard(fee) => fee, Express(fee) => fee }
+
+  entity Order:
+    id: UUID
+    units: Quantity
+    discountPct: DiscountPct
+    total: Quantity
+    boxes: Quantity
+    status: Enum(Reserved, Confirmed, Cancelled)
+
+    invariant units_positive: units >= 1 && units <= 10000
+    invariant total_nonneg: total >= 0
+    invariant boxes_positive: boxes >= 1
+
+  store Db: Relational<Order>
+
+  fabric PyPricing (python) from "./pricing.py" timeout 3000:
+    fn apply_discount(amount: Quantity, pct: Quantity) -> Quantity requires amount >= 0 && amount <= 1000000 && pct >= 0 && pct <= 50 ensures result >= 0 && result <= amount
+
+  fabric WasmPack (forge) from "./packing.z":
+    fn calc_boxes(units: Quantity, cap: Quantity) -> Quantity requires units >= 1 && units <= 10000 && cap >= 1 && cap <= 1000 ensures result >= 1 && result <= units
+
+  stitch OrderEvent:
+    Reserve(orderId: UUID, units: Quantity, unitPrice: Quantity, cap: Quantity)
+    Cancel(orderId: UUID)
+
+  contract ReserveOrder(orderId: UUID, units: Quantity, unitPrice: Quantity, cap: Quantity, tier: ShippingTier):
+    guarantee: Atomic, ExactlyOnce
+    idempotency: orderId
+    require units >= 1 and units <= 1000 else "INVALID_UNITS"
+    require unitPrice >= 1 and unitPrice <= 1000 else "INVALID_PRICE"
+    require cap >= 1 and cap <= 1000 else "INVALID_CAP"
+    let base = units * unitPrice
+    let discounted = PyPricing.apply_discount(base, 10)
+    let fee = tier_fee(tier)
+    require fee >= 0 and fee <= 500 else "INVALID_FEE"
+    let boxes = WasmPack.calc_boxes(units, cap)
+    ord = Order(id: orderId, units: units, discountPct: 10, total: discounted + fee, boxes: boxes, status: Reserved)
+
+  contract ConfirmOrder(orderId: UUID, cap: Quantity):
+    guarantee: Atomic, ExactlyOnce
+    idempotency: orderId
+    require cap >= 1 and cap <= 1000 else "INVALID_CAP"
+    ord = Db.get(Order, orderId) else "ORDER_NOT_FOUND"
+    ord.status = Confirmed
+    ord.boxes = WasmPack.calc_boxes(ord.units, cap)
+
+  contract CancelOrder(orderId: UUID):
+    guarantee: Atomic, ExactlyOnce
+    idempotency: orderId
+    ord = Db.get(Order, orderId) else "ORDER_NOT_FOUND"
+    ord.status = Cancelled
+
+  seam OrderIngress(defaultCap: Quantity) binds OrderEvent:
+    on stitch (ev):
+      match ev:
+        Reserve(orderId, units, unitPrice, cap):
+          invoke ReserveOrder(orderId: orderId, units: units, unitPrice: unitPrice, cap: cap, tier: Standard(0))
+        Cancel(orderId):
+          invoke CancelOrder(orderId: orderId)
+
+  workflow FulfillOrder(orderId: UUID, units: Quantity, unitPrice: Quantity, cap: Quantity, tier: ShippingTier):
+    reserve: invoke ReserveOrder(orderId: orderId, units: units, unitPrice: unitPrice, cap: cap, tier: tier) compensate CancelOrder(orderId: orderId)
+    confirm: invoke ConfirmOrder(orderId: orderId, cap: cap)
+
+  view OrderBoard binds ReserveOrder:
+    input units:
+      label: "Units"
+    action submit:
+      label: "Reserve Order"

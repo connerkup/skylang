@@ -1,0 +1,602 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+# Allow running from a source checkout without install.
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "src"))
+
+from skylang import __version__
+from skylang.loom.compile import compile_path, write_artifacts  # noqa: E402
+from skylang.loom.parser import parse_file  # noqa: E402
+
+
+def _cmd_compile(args: argparse.Namespace) -> int:
+    result = compile_path(
+        args.source,
+        h_max=args.h_max,
+        out_dir=args.out,
+        run_surfaces=not args.no_surfaces,
+    )
+    write_artifacts(result, args.out)
+    if args.json:
+        print(json.dumps(result.as_dict(), indent=2))
+    else:
+        hints = result.dof
+        print(
+            f"structural_hints H={hints.H} band={hints.band} "
+            f"halted={result.halted}"
+        )
+        if result.surfaces is not None:
+            n = len(result.surfaces.runs)
+            print(f"surfaces={n} lxmap→{args.out / 'bindings.lxmap.json'}")
+        if "bytecode" in result.emissions:
+            print(f"bytecode (.lxb) → {args.out / 'emit_bytecode.lxb'}")
+        if "wasm" in result.emissions:
+            print(f"wasm (.wasm) → {args.out / 'emit_wasm.wasm'}")
+        print(f"artifacts → {args.out}")
+        if result.halted:
+            for finding in hints.findings:
+                print(f"  hint[{finding.kind}] {finding.module}: {finding.detail}")
+            for diagnostic in result.diagnostics:
+                print(
+                    f"  {diagnostic.get('stage')}:{diagnostic.get('code')} "
+                    f"{diagnostic.get('message')}"
+                )
+            if result.surfaces is not None:
+                for err in result.surfaces.errors:
+                    print(f"  surface: {err}")
+            return 2
+    return 1 if result.halted else 0
+
+
+def _sole_system(program, override: str | None) -> str | None:
+    if override is not None:
+        return override
+    if len(program.systems) != 1:
+        print("error: --system required for multi-system programs", file=sys.stderr)
+        return None
+    return program.systems[0].name
+
+
+def _sha256(path: Path) -> str:
+    return "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _cmd_diff(args: argparse.Namespace) -> int:
+    old_program = parse_file(args.old) if args.old else None
+    if getattr(args, "lock", None) is not None:
+        from skylang.project import diff_against_lock
+
+        rep = diff_against_lock(args.lock)
+        print(json.dumps(rep.as_dict(), indent=2))
+        if rep.compile_halted or not rep.migration_safe:
+            return 2
+        return 0
+    if args.old is None or args.new is None:
+        print("error: provide either <old> <new> or --lock <project_dir>", file=sys.stderr)
+        return 2
+    new_program = parse_file(args.new)
+    from skylang.loom.worlds import (
+        compare_contract_worlds,
+        compare_programs,
+        pairwise_document,
+        profile_named,
+    )
+
+    profile = profile_named(args.profile)
+    if args.contract:
+        system = _sole_system(old_program, args.system)
+        if system is None:
+            return 2
+        results = {
+            f"{system}/{args.contract}": compare_contract_worlds(
+                old_program,
+                new_program,
+                system=system,
+                contract=args.contract,
+                profile=profile,
+            )
+        }
+    else:
+        results = compare_programs(old_program, new_program, profile=profile)
+    document = pairwise_document(results)
+    print(json.dumps(document.to_dict(), indent=2))
+    if any(not result.adjudicable for result in results.values()):
+        return 2
+    return 0
+
+
+def _cmd_merge(args: argparse.Namespace) -> int:
+    base_program = parse_file(args.base)
+    ours_program = parse_file(args.ours)
+    theirs_program = parse_file(args.theirs)
+    from skylang.loom.worlds import (
+        MergeVerdict,
+        merge_contract_worlds,
+        profile_named,
+        three_way_document,
+    )
+
+    profile = profile_named(args.profile)
+    system = _sole_system(base_program, args.system)
+    if system is None:
+        return 2
+    contract = args.contract
+    if contract is None:
+        contracts = sorted(
+            {
+                c.name
+                for s in base_program.systems
+                if s.name == system
+                for c in s.contracts
+            }
+        )
+        if len(contracts) != 1:
+            print(
+                "error: --contract required when the base system declares "
+                f"{len(contracts)} contracts",
+                file=sys.stderr,
+            )
+            return 2
+        contract = contracts[0]
+    result = merge_contract_worlds(
+        base_program,
+        ours_program,
+        theirs_program,
+        system=system,
+        contract=contract,
+        profile=profile,
+    )
+    document = three_way_document(
+        result,
+        digests={
+            "base": _sha256(args.base),
+            "ours": _sha256(args.ours),
+            "theirs": _sha256(args.theirs),
+        },
+    )
+    print(json.dumps(document.to_dict(), indent=2))
+    if result.verdict == MergeVerdict.NON_ADJUDICABLE:
+        return 2
+    if result.verdict == MergeVerdict.EXCLUSIVE:
+        return 1
+    return 0
+
+
+def _cmd_check(args: argparse.Namespace) -> int:
+    no_z3 = bool(getattr(args, "no_z3", False))
+    require_e3 = bool(getattr(args, "require_e3", False))
+    from skylang.project import compile_project, load_project
+
+    res, loaded = compile_project(args.target, run_surfaces=False, no_z3=no_z3, require_e3=require_e3)
+    rep = None
+    if loaded is not None and not no_z3:
+        from skylang.project import diff_against_lock
+
+        rep = diff_against_lock(args.target)
+    ref_rep = None
+    if getattr(args, "refines", None) is not None and loaded is not None:
+        from skylang.loom.worlds.refinement import verify_refinement
+
+        try:
+            spec_prog = load_project(args.refines).program
+        except Exception:
+            spec_prog = parse_file(args.refines)
+        ref_rep = verify_refinement(spec_prog, loaded.program)
+
+    if args.json:
+        payload = res.as_dict()
+        if rep is not None:
+            payload["lock_diff"] = rep.as_dict()
+        if ref_rep is not None:
+            payload["refinement"] = ref_rep.as_dict()
+        print(json.dumps(payload, indent=2))
+    else:
+        v = res.verify
+        tiers_count: dict[str, int] = {}
+        for t in v.proof_tiers.values():
+            tiers_count[t] = tiers_count.get(t, 0) + 1
+        tier_str = " ".join(f"{k}={cnt}" for k, cnt in sorted(tiers_count.items()))
+        print(
+            f"halted={res.halted} obligations={len(v.obligations)} "
+            f"cache_hits={v.cache_hits} cache_misses={v.cache_misses} solve_ms={v.solve_ms}"
+            + (f" tiers=[{tier_str}]" if tier_str else "")
+        )
+        for d in res.diagnostics:
+            print(f"  {d.get('stage')}:{d.get('code')} {d.get('message')}")
+        if rep is not None and rep.has_lock:
+            print(f"lock_rev={rep.lock_revision} migration_safe={rep.migration_safe}")
+        if ref_rep is not None:
+            print(f"refinement spec={ref_rep.spec_system} impl={ref_rep.impl_system} passed={ref_rep.passed}")
+            for f in ref_rep.failures:
+                print(f"  {f.code} [{f.scope}]: {f.message}", file=sys.stderr)
+    if res.halted or (ref_rep is not None and not ref_rep.passed):
+        return 2
+    return 0
+
+
+def _cmd_collapse(args: argparse.Namespace) -> int:
+    from skylang.loom.worlds.collapse import build_collapse_plan, collapse_program
+    from skylang.project import load_project
+
+    try:
+        prog = load_project(args.target).program
+    except Exception:
+        prog = parse_file(args.target)
+
+    if args.plan:
+        plan = build_collapse_plan(prog, max_worlds=args.max_worlds)
+        if args.json:
+            print(json.dumps(plan.as_dict(), indent=2))
+        else:
+            print(f"spec={plan.spec_system} dof={plan.dof_spec} has_empty={plan.has_empty} open_scopes={len(plan.open_scopes)}")
+        return 2 if plan.has_empty else 0
+
+    choices = None
+    mode = "defaults"
+    if args.choices is not None:
+        choices = json.loads(args.choices.read_text(encoding="utf-8"))
+        mode = "choices"
+    res = collapse_program(prog, mode=mode, choices=choices, impl_name=args.impl)
+    if args.out is not None and res.ok:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(res.source_lx, encoding="utf-8")
+    if args.json:
+        print(json.dumps(res.as_dict(), indent=2))
+    else:
+        print(f"ok={res.ok} spec={res.spec_system} impl={res.impl_system} refinement_passed={res.refinement_passed}")
+        for fail in res.refinement_failures:
+            print(f"  {fail.get('code')} [{fail.get('scope')}]: {fail.get('message')}", file=sys.stderr)
+    return 0 if res.ok else 2
+
+
+def _find_native_binary(name: str) -> Path | None:
+    import os
+    import shutil
+
+    ext = ".exe" if os.name == "nt" else ""
+    for profile in ("release", "debug"):
+        cand = ROOT / "rust" / "target" / profile / f"{name}{ext}"
+        if cand.is_file():
+            return cand
+    found = shutil.which(name)
+    return Path(found) if found else None
+
+
+def _source_contract_ir(target: Path) -> dict | None:
+    from skylang.loom.ir.contract_ir import contract_ir
+    from skylang.project import load_project
+
+    try:
+        prog = load_project(target).program
+    except Exception:
+        prog = parse_file(target)
+    return contract_ir(prog)
+
+
+def _cmd_verify_cert(args: argparse.Namespace) -> int:
+    expected_ir = None
+    if getattr(args, "source", None) is not None:
+        expected_ir = _source_contract_ir(args.source)
+        if expected_ir is None:
+            print(f"--source {args.source} declares no system to bind the certificate to", file=sys.stderr)
+            return 2
+    if getattr(args, "native", False):
+        import subprocess
+
+        bin_path = _find_native_binary("skylang-verify")
+        if bin_path is None:
+            print("native binary 'skylang-verify' not found; build with `cargo build --release --manifest-path rust/Cargo.toml`", file=sys.stderr)
+            return 2
+        cmd = [str(bin_path), str(args.cert)]
+        if args.strict_no_oracle:
+            cmd.append("--strict-no-oracle")
+        if args.json:
+            cmd.append("--json")
+        if expected_ir is not None:
+            import tempfile
+
+            with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as fh:
+                json.dump(expected_ir, fh)
+            cmd += ["--ir", fh.name]
+        try:
+            return subprocess.run(cmd, check=False).returncode
+        finally:
+            if expected_ir is not None:
+                Path(fh.name).unlink(missing_ok=True)
+
+    from skylang.kernel_e3.certificate import verify_proof_certificate
+
+    cert_data = json.loads(args.cert.read_text(encoding="utf-8"))
+    res = verify_proof_certificate(
+        cert_data, require_no_oracle=bool(args.strict_no_oracle), expected_ir=expected_ir
+    )
+    if args.json:
+        print(json.dumps(res.as_dict(), indent=2))
+    else:
+        print(
+            f"ok={res.ok} checked={res.checked_count} oracle={res.oracle_count} reason={res.reason}"
+        )
+    return 0 if res.ok else 1
+
+
+def _cmd_worlds(args: argparse.Namespace) -> int:
+    from skylang.loom.worlds.enumerate import enumerate_system_worlds
+    from skylang.project import load_project
+
+    try:
+        prog = load_project(args.target).program
+    except Exception:
+        prog = parse_file(args.target)
+    rep = enumerate_system_worlds(prog, max_worlds=args.max_worlds)
+    if args.json:
+        print(json.dumps(rep.as_dict(), indent=2))
+    else:
+        print(f"system={rep.system} max_worlds={rep.max_worlds} has_empty={rep.has_empty}")
+        for sc in rep.scopes:
+            print(
+                f"  [{sc.kind}] {sc.scope}: status={sc.status} witnesses={sc.witness_count} "
+                f"dof={sc.declared_dof} outcomes={sc.declared_outcomes} free={sc.free_dimensions}"
+            )
+    return 2 if rep.has_empty else 0
+
+
+def _cmd_lock(args: argparse.Namespace) -> int:
+    from skylang.project import ProjectError, write_lockfile
+
+    try:
+        lp = write_lockfile(args.target)
+    except ProjectError as exc:
+        print(f"error[{exc.code}]: {exc}", file=sys.stderr)
+        return 2
+    print(f"wrote {lp}")
+    return 0
+
+
+def _cmd_migrate(args: argparse.Namespace) -> int:
+    from skylang.project import diff_against_lock, resolve_entry_path, write_lockfile
+
+    entry = resolve_entry_path(args.target)
+    rep = diff_against_lock(entry)
+    if args.json:
+        print(json.dumps(rep.as_dict(), indent=2))
+    if rep.compile_halted or not rep.migration_safe:
+        if not args.json:
+            for d in rep.migration_diagnostics:
+                print(f"  {d.get('code')}: {d.get('message')} cex={d.get('counterexample')}", file=sys.stderr)
+        return 2
+    if not rep.migration_sql:
+        if not args.json:
+            print("no schema migration needed")
+        return 0
+    mig_dir = entry.parent / "migrations"
+    mig_dir.mkdir(parents=True, exist_ok=True)
+    mig_path = mig_dir / rep.migration_name
+    mig_path.write_text(rep.migration_sql, encoding="utf-8")
+    if not args.json:
+        print(f"wrote {mig_path}")
+    if args.apply:
+        lp = write_lockfile(entry, applied_migration=rep.migration_name)
+        if not args.json:
+            print(f"updated {lp}")
+    return 0
+
+
+def _cmd_lsp(args: argparse.Namespace) -> int:
+    if getattr(args, "native", False):
+        import subprocess
+
+        bin_path = _find_native_binary("skylang-native")
+        if bin_path is None:
+            print(
+                "native binary 'skylang-native' not found; build with `cargo build --release --manifest-path rust/Cargo.toml`",
+                file=sys.stderr,
+            )
+            return 2
+        proc = subprocess.run([str(bin_path), "lsp"], check=False)
+        return proc.returncode
+
+    from skylang.lsp.server import run_stdio_server
+
+    return run_stdio_server(use_z3=not getattr(args, "no_z3", False))
+
+
+def _cmd_studio(args: argparse.Namespace) -> int:
+    import os
+    from skylang.studio_server import serve_studio
+
+    target = args.target
+    if target is None:
+        default_tower = ROOT / "examples" / "grid_control_tower"
+        target = default_tower if default_tower.is_dir() else Path(".")
+    db_url = args.db_url or os.environ.get("LX_DATABASE_URL")
+    return serve_studio(
+        target,
+        host=args.host,
+        port=args.port,
+        db_url=db_url,
+        open_browser=not args.no_open,
+    )
+
+
+def _cmd_build(args: argparse.Namespace) -> int:
+    from skylang.build import build_project
+
+    rep = build_project(args.target, args.out)
+    if args.json:
+        print(json.dumps(rep.as_dict(), indent=2))
+    else:
+        if rep.halted:
+            for d in rep.diagnostics:
+                print(
+                    f"  {d.get('stage')}:{d.get('code')} {d.get('message')}",
+                    file=sys.stderr,
+                )
+        else:
+            print(f"built {rep.system} -> {rep.out_dir} ({len(rep.files)} files)")
+    return 2 if rep.halted else 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="skylang", description="SkyLang compiler, proof cache, lockfile, and workbench"
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    sub = parser.add_subparsers(dest="command")
+
+    compile_parser = sub.add_parser("compile", help="Compile a .lx program")
+    compile_parser.add_argument("source", type=Path, help="Path to .lx source")
+    compile_parser.add_argument(
+        "--out", type=Path, default=Path("out"), help="Artifact directory"
+    )
+    compile_parser.add_argument(
+        "--h-max",
+        type=int,
+        default=8,
+        help="Structural-hint threshold (informational; does not gate emission)",
+    )
+    compile_parser.add_argument("--json", action="store_true", help="Print compile report JSON")
+    compile_parser.add_argument(
+        "--no-surfaces",
+        action="store_true",
+        help="Skip foreign surface parse/bind/project",
+    )
+    compile_parser.set_defaults(func=_cmd_compile)
+
+    # `diff` is the preferred name; `compare` is kept as a back-compat alias.
+    for name, help_text in (
+        ("diff", "WorldDiff: compare logical worlds between two .lx revisions"),
+        ("compare", "Alias of diff (back-compat)"),
+    ):
+        diff_parser = sub.add_parser(name, help=help_text)
+        diff_parser.add_argument("old", type=Path, nargs="?", help="Previous .lx source")
+        diff_parser.add_argument("new", type=Path, nargs="?", help="Revised .lx source")
+        diff_parser.add_argument("--lock", type=Path, help="Compare project directory against skylang.lock.json")
+        diff_parser.add_argument(
+            "--profile",
+            default="contract_baseline",
+            help="Observation profile name",
+        )
+        diff_parser.add_argument("--system", help="System name (default: sole system)")
+        diff_parser.add_argument("--contract", help="Compare a single contract")
+        diff_parser.set_defaults(func=_cmd_diff)
+
+    merge_parser = sub.add_parser(
+        "merge", help="Three-way world composition (base/ours/theirs)"
+    )
+    merge_parser.add_argument("base", type=Path, help="Common ancestor .lx source")
+    merge_parser.add_argument("ours", type=Path, help="Our revision .lx source")
+    merge_parser.add_argument("theirs", type=Path, help="Their revision .lx source")
+    merge_parser.add_argument(
+        "--profile",
+        default="contract_baseline",
+        help="Observation profile name",
+    )
+    merge_parser.add_argument("--system", help="System name (default: sole system)")
+    merge_parser.add_argument(
+        "--contract", help="Contract name (default: sole contract of the system)"
+    )
+    merge_parser.set_defaults(func=_cmd_merge)
+
+    check_parser = sub.add_parser("check", help="Compile multi-file project with proof cache & lock check")
+    check_parser.add_argument("target", type=Path, nargs="?", default=Path("."), help="Project dir or .lx entry")
+    check_parser.add_argument("--refines", type=Path, default=None, help="Verify realization refines a higher-DoF spec .lx or project")
+    check_parser.add_argument("--no-z3", action="store_true", help="Run E3 constructive kernel only without importing Z3")
+    check_parser.add_argument("--require-e3", action="store_true", help="Fail closed if any obligation relies on proved_by_z3_oracle")
+    check_parser.add_argument("--json", action="store_true", help="Print JSON report")
+    check_parser.set_defaults(func=_cmd_check)
+
+    cert_parser = sub.add_parser("verify-cert", help="Independently verify a proof_cert.json without Z3")
+    cert_parser.add_argument("cert", type=Path, help="Path to proof_cert.json")
+    cert_parser.add_argument("--strict-no-oracle", action="store_true", help="Reject certificates containing z3_oracle entries")
+    cert_parser.add_argument("--native", action="store_true", help="Delegate verification to the zero-dependency Rust skylang-verify binary")
+    cert_parser.add_argument("--json", action="store_true", help="Print JSON result")
+    cert_parser.add_argument("--source", type=Path, help="Project dir or .lx entry the certificate must be bound to (its contract IR)")
+    cert_parser.set_defaults(func=_cmd_verify_cert)
+
+    worlds_parser = sub.add_parser("worlds", help="Enumerate Z3 AllSAT logical worlds and free dimensions")
+    worlds_parser.add_argument("target", type=Path, nargs="?", default=Path("."), help="Project dir or .lx entry")
+    worlds_parser.add_argument("--max-worlds", type=int, default=8, help="Max witnesses to enumerate per scope (default: 8)")
+    worlds_parser.add_argument("--json", action="store_true", help="Print JSON world enumeration report")
+    worlds_parser.set_defaults(func=_cmd_worlds)
+
+    collapse_parser = sub.add_parser("collapse", help="Deterministically collapse open-DoF spec into a verified refinement")
+    collapse_parser.add_argument("target", type=Path, nargs="?", default=Path("."), help="Project dir or .lx entry")
+    collapse_parser.add_argument("--plan", action="store_true", help="Emit collapse plan JSON of open dimensions and defaults")
+    collapse_parser.add_argument("--defaults", action="store_true", help="Collapse using progressive defaults (default)")
+    collapse_parser.add_argument("--choices", type=Path, default=None, help="JSON file of pin/abstract choices")
+    collapse_parser.add_argument("--impl", default=None, help="Target realization system name")
+    collapse_parser.add_argument("--out", type=Path, default=None, help="Write realized .lx source to path when verified")
+    collapse_parser.add_argument("--max-worlds", type=int, default=8, help="Max witnesses for plan enumeration")
+    collapse_parser.add_argument("--json", action="store_true", help="Print JSON report")
+    collapse_parser.set_defaults(func=_cmd_collapse)
+
+    lock_parser = sub.add_parser("lock", help="Write or update skylang.lock.json")
+    lock_parser.add_argument("target", type=Path, nargs="?", default=Path("."), help="Project dir or .lx entry")
+    lock_parser.set_defaults(func=_cmd_lock)
+
+    mig_parser = sub.add_parser("migrate", help="Generate Z3-verified numbered SQL migration against lockfile")
+    mig_parser.add_argument("target", type=Path, nargs="?", default=Path("."), help="Project dir or .lx entry")
+    mig_parser.add_argument("--apply", action="store_true", help="Advance skylang.lock.json after writing migration")
+    mig_parser.add_argument("--json", action="store_true", help="Print JSON diff report")
+    mig_parser.set_defaults(func=_cmd_migrate)
+
+    studio_parser = sub.add_parser("studio", help="Launch local disk-synced SkyLang Studio workbench")
+    studio_parser.add_argument("target", type=Path, nargs="?", default=None, help="Project dir or .lx entry")
+    studio_parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    studio_parser.add_argument("--port", type=int, default=4173, help="Bind port (default: 4173)")
+    studio_parser.add_argument("--db-url", help="PostgreSQL connection URL (optional; defaults to in-memory runtime)")
+    studio_parser.add_argument("--no-open", action="store_true", help="Do not open browser automatically")
+    studio_parser.set_defaults(func=_cmd_studio)
+
+    build_parser = sub.add_parser(
+        "build", help="Compile & emit deployable Node/Express + PG16 server, migrations, Wasm & typed SDK"
+    )
+    build_parser.add_argument("target", type=Path, nargs="?", default=Path("."), help="Project dir or .lx entry")
+    build_parser.add_argument("--out", type=Path, default=Path("dist"), help="Output build directory")
+    build_parser.add_argument("--json", action="store_true", help="Print build manifest JSON")
+    build_parser.set_defaults(func=_cmd_build)
+
+    lsp_parser = sub.add_parser("lsp", help="Run JSON-RPC 2.0 Language Server over stdio")
+    lsp_parser.add_argument("--no-z3", action="store_true", help="Run E3 constructive kernel only without importing Z3")
+    lsp_parser.add_argument("--native", action="store_true", help="Delegate to the zero-dependency Rust skylang-native LSP server")
+    lsp_parser.set_defaults(func=_cmd_lsp)
+
+    # Back-compat: `skylang path.lx` behaves like compile.
+    if argv is None:
+        argv = sys.argv[1:]
+    if argv and not argv[0].startswith("-") and argv[0] not in {
+        "compile",
+        "compare",
+        "diff",
+        "merge",
+        "check",
+        "verify-cert",
+        "worlds",
+        "collapse",
+        "lock",
+        "migrate",
+        "studio",
+        "build",
+        "lsp",
+        "-h",
+        "--help",
+    }:
+        if Path(argv[0]).suffix == ".lx" or "/" in argv[0] or argv[0].endswith(".lx"):
+            argv = ["compile", *argv]
+
+    args = parser.parse_args(argv)
+    if not hasattr(args, "func"):
+        parser.print_help()
+        return 2
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

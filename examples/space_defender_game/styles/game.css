@@ -1,0 +1,83 @@
+/* Language X Retro Arcade Space Defender Stylesheet */
+@import url('https://fonts.googleapis.com/css2?family=Press+Start+2P&family=Inter:wght@400;600;700&display=swap');
+
+:root {
+  --bg-space: #030712;
+  --neon-cyan: #38bdf8;
+  --neon-magenta: #f43f5e;
+  --neon-green: #10b981;
+  --neon-yellow: #facc15;
+  --glass-border: rgba(255, 255, 255, 0.15);
+}
+
+body {
+  font-family: 'Inter', sans-serif;
+  background: var(--bg-space);
+  color: #f8fafc;
+  margin: 0;
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+
+/* @lx:owned GameCanvasRoot */
+.arcadeContainer {
+  background: rgba(15, 23, 42, 0.85);
+  backdrop-filter: blur(16px);
+  border: 1px solid var(--glass-border);
+  border-radius: 20px;
+  padding: 2rem;
+  box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.8), 0 0 40px rgba(56, 189, 248, 0.25);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1.25rem;
+  max-width: 840px;
+  width: 100%;
+}
+
+.arcadeContainer h2 {
+  font-family: 'Press Start 2P', monospace;
+  font-size: 1.25rem;
+  color: var(--neon-cyan);
+  text-shadow: 0 0 10px rgba(56, 189, 248, 0.6);
+  margin: 0;
+  text-transform: uppercase;
+}
+
+#gameCanvas {
+  background: #020617;
+  border: 2px solid var(--glass-border);
+  border-radius: 12px;
+  box-shadow: inset 0 0 30px rgba(0, 0, 0, 0.9), 0 0 20px rgba(56, 189, 248, 0.15);
+  cursor: crosshair;
+}
+
+.hudOverlay {
+  display: flex;
+  justify-content: space-between;
+  width: 100%;
+  max-width: 800px;
+  font-family: 'Press Start 2P', monospace;
+  font-size: 0.75rem;
+}
+
+.hudItem {
+  background: rgba(2, 6, 23, 0.8);
+  padding: 0.75rem 1.25rem;
+  border-radius: 10px;
+  border: 1px solid var(--glass-border);
+}
+
+.hudHealth { color: var(--neon-green); }
+.hudScore { color: var(--neon-yellow); }
+
+.controlsInfo {
+  font-size: 0.85rem;
+  color: #94a3b8;
+  text-align: center;
+}
+/* @lx:end */

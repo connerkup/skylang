@@ -1,0 +1,31 @@
+{
+  "subject": "medusa",
+  "one_gap_per_loop": true,
+  "priority": [
+    "reservation_line_link",
+    "backorder_flag",
+    "inventory_item_indirection",
+    "location_model",
+    "soft_delete",
+    "metadata_json"
+  ],
+  "hold": [
+    "order_module",
+    "cart_surface_area"
+  ],
+  "hold_reason": "Expressiveness gaps remaining: order/cart structure (records/lists). money_bignumber closed via Currency+Quantity. Max-unlock next: records/lists — docs/GOLDEN_SUBJECT_V0.1.md.",
+  "verify": {
+    "scout_check": true,
+    "pytest": [
+      "tests/test_golden_medusa_g2.py",
+      "tests/test_golden_scout_harness.py",
+      "tests/test_golden_medusa_g4_seal.py",
+      "tests/test_golden_autofab.py"
+    ]
+  },
+  "sdk": {
+    "runtime": "local",
+    "model": "composer-2.5",
+    "pattern": "Agent.prompt"
+  }
+}

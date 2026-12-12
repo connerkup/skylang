@@ -1,0 +1,112 @@
+system SpaceDefenderGame {
+  entity Player {
+    id: UUID
+    x: Int
+    y: Int
+    score: Int
+    health: Int
+
+    invariant NonNegativeHealth: health >= 0
+    invariant MaxHealthCap: health <= 100
+    invariant NonNegativeScore: score >= 0
+  }
+
+  entity Enemy {
+    id: UUID
+    x: Int
+    y: Int
+    hp: Int
+
+    invariant NonNegativeHp: hp >= 0
+  }
+
+  entity Bullet {
+    id: UUID
+    x: Int
+    y: Int
+    speed: Int
+
+    invariant ValidSpeed: speed > 0
+  }
+
+  store GameStore: Relational<Player, Enemy, Bullet>
+  stream GameEvents: EventQueue<Player>
+
+  surface WebGame: Html {
+    path: "pages/game.html"
+    mode: ImportExport
+    authority: Shared
+  }
+
+  surface GameStyles: CSS {
+    path: "styles/game.css"
+    mode: ImportExport
+    authority: Shared
+  }
+
+  surface GameEngine: Js {
+    path: "scripts/engine.js"
+    mode: ImportExport
+    authority: Shared
+  }
+
+  contract FireBullet(playerX: Int, playerY: Int) {
+    guarantee: Atomic
+    idempotency: playerX
+
+    onExecute {
+      newBullet = Bullet(
+        id: UUID.generate(),
+        x: playerX,
+        y: playerY - 10,
+        speed: 12
+      )
+      GameStore.save(newBullet)
+      GameEvents.emit(newBullet)
+    }
+  }
+
+  contract DamagePlayer(damageAmount: Int) {
+    guarantee: Atomic
+
+    onExecute {
+      ensure damageAmount > 0 else reject("INVALID_DAMAGE")
+      player = GameStore.get(Player, 1) else reject("PLAYER_NOT_FOUND")
+
+      ensure player.health >= damageAmount else reject("PLAYER_DESTROYED")
+      player.health -= damageAmount
+      GameStore.save(player)
+    }
+  }
+
+  seam UpdateGameLoop(deltaTime: Int) {
+    onRun {
+      while deltaTime > 0 {
+        deltaTime -= 1
+      }
+    }
+  }
+
+  view GameCanvasRoot binds GameCanvasInputs {
+    layout: gameCanvasContainer
+    style: GameStyles.classes.arcadeContainer
+
+    input PlayerControlX {
+      label: "Player Position X"
+      type: Int
+    }
+
+    action FireButton {
+      label: "Fire Laser"
+      onTap: execute(FireBullet)
+    }
+
+    onError(PLAYER_DESTROYED) {
+      display: "GAME OVER: Player ship destroyed!"
+    }
+
+    onError(INVALID_DAMAGE) {
+      display: "Invalid damage specification."
+    }
+  }
+}

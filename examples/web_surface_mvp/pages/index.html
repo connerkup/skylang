@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Web Surface MVP</title>
+  <link rel="stylesheet" href="../styles/global.css" />
+  <script src="../scripts/app.js" defer></script>
+</head>
+<body>
+  <!-- craftsman shell — preserved across projection -->
+  <header id="siteHeader">
+    <p>Language X web surface</p>
+  </header>
+<!-- @lx:owned CheckoutCard -->
+<section id="checkoutRoot" data-lx-id="checkoutRoot" data-lx-view="CheckoutCard" class="cardPrimary">
+  <h2>CheckoutCard</h2>
+  <label data-lx-input="QuantitySelector">
+    <span>QuantitySelector</span>
+    <input type="number" name="QuantitySelector" min="1" max="10" step="1" />
+  </label>
+  <button type="button" data-lx-action="SubmitButton">Complete Purchase</button>
+  <p data-lx-error="INSUFFICIENT_STOCK" hidden>Item is currently out of stock.</p>
+</section>
+<!-- @lx:end -->
+</body>
+</html>

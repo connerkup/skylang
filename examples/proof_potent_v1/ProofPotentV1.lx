@@ -1,0 +1,46 @@
+fabrics TypeScript
+
+// Proof-potent emit V1 sealed fixture — SQL + outbox + TypeScript runtime.
+// No UI / surface blocks. See docs/PROOF_POTENT_EMIT_V0.1.md.
+system ProofPotentV1 {
+  entity Item {
+    id: UUID
+    stock: Int
+
+    invariant NonNegativeStock: stock >= 0
+  }
+
+  entity Shipment {
+    id: UUID
+    itemId: UUID
+    qty: Int
+
+    invariant PositiveQty: qty > 0
+  }
+
+  store Db: Relational<Item, Shipment>
+  stream Shipments: EventQueue<Shipment>
+
+  contract Reserve(requestId: UUID, itemId: UUID, qty: Int) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: requestId
+
+    onExecute {
+      item = Db.get(Item, itemId) else reject("ITEM_NOT_FOUND")
+
+      ensure qty > 0 else reject("INVALID_QTY")
+      ensure qty <= 1000 else reject("QTY_TOO_LARGE")
+      ensure item.stock >= qty else reject("INSUFFICIENT_STOCK")
+
+      item.stock -= qty
+      ship = Shipment(
+        id: UUID.generate(),
+        itemId: itemId,
+        qty: qty
+      )
+
+      Db.save(item, ship)
+      Shipments.emit(ship)
+    }
+  }
+}

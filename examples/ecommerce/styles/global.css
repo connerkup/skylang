@@ -1,0 +1,34 @@
+/* Craftsman + Language X shared CSS surface
+ * Classes under @lx:owned may be projected by the compiler.
+ * Everything else is craftsman-owned and fingerprint-protected.
+ */
+
+:root {
+  --lx-ink: #0f172a;
+  --lx-paper: #f8fafc;
+  --lx-accent: #38bdf8;
+}
+
+/* @lx:owned CheckoutCard */
+.cardPrimary {
+  background: var(--lx-ink);
+  color: var(--lx-paper);
+  border-radius: 12px;
+  padding: 1.25rem;
+  box-shadow: 0 10px 30px rgba(15, 23, 42, 0.25);
+}
+/* @lx:end */
+
+.btnSuccess {
+  background: var(--lx-accent);
+  color: var(--lx-ink);
+  border: 0;
+  border-radius: 999px;
+  padding: 0.65rem 1.25rem;
+  font-weight: 600;
+}
+
+/* craftsman-owned — compiler must not rewrite */
+.legacyHack {
+  outline: 1px dashed #ef4444;
+}

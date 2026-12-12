@@ -1,0 +1,19 @@
+system Probe {
+  entity Item {
+    id: UUID
+    stock: Int
+    invariant NonNegativeStock: stock >= 0
+  }
+  store Db: Relational<Item>
+  contract Adjust(requestId: UUID, itemId: UUID, qty: Int) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: requestId
+    onExecute {
+      item = Db.get(Item, itemId) else reject("MISSING")
+      ensure qty >= 0 else reject("BAD_QTY")
+      ensure item.stock >= qty else reject("FULL")
+      item.stock -= qty
+      Db.save(item)
+    }
+  }
+}

@@ -1,0 +1,109 @@
+system RealWorldTaskApp {
+  entity Task {
+    id: UUID
+    title: String
+    priority: Int
+    completed: Bool
+
+    invariant ValidPriority: priority >= 1
+    invariant MaxPriority: priority <= 5
+  }
+
+  entity Project {
+    id: UUID
+    name: String
+    taskCount: Int
+
+    invariant NonNegativeTaskCount: taskCount >= 0
+  }
+
+  store AppStore: Relational<Task, Project>
+  stream TaskNotifications: EventQueue<Task>
+
+  surface Web: Html {
+    path: "pages/index.html"
+    mode: ImportExport
+    authority: Shared
+  }
+
+  surface WebStyles: CSS {
+    path: "styles/app.css"
+    mode: ImportExport
+    authority: Shared
+  }
+
+  surface WebClient: Js {
+    path: "scripts/client.js"
+    mode: ImportExport
+    authority: Shared
+  }
+
+  contract CreateTask(requestId: UUID, title: String, priority: Int) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: requestId
+
+    onExecute {
+      ensure priority >= 1 else reject("INVALID_PRIORITY_LOW")
+      ensure priority <= 5 else reject("INVALID_PRIORITY_HIGH")
+
+      newTask = Task(
+        id: UUID.generate(),
+        title: title,
+        priority: priority,
+        completed: false
+      )
+      AppStore.save(newTask)
+      TaskNotifications.emit(newTask)
+    }
+  }
+
+  contract ToggleTask(requestId: UUID, taskId: UUID) {
+    guarantee: Atomic
+    idempotency: requestId
+
+    onExecute {
+      task = AppStore.get(Task, taskId) else reject("TASK_NOT_FOUND")
+      task.completed = 1
+      AppStore.save(task)
+    }
+  }
+
+  view TaskBoard binds TaskBoardInputs {
+    layout: taskBoardRoot
+    style: WebStyles.classes.boardCard
+
+    input TaskTitleInput {
+      label: "Task Title"
+      type: String
+    }
+
+    input PrioritySelector {
+      label: "Priority (1-5)"
+      type: Int
+      min: 1
+      max: 5
+    }
+
+    action AddTaskButton {
+      label: "Add Task"
+      onTap: execute(CreateTask)
+    }
+
+    action ToggleTaskButton {
+      label: "Toggle Completion"
+      onTap: execute(ToggleTask)
+    }
+
+    onError(INVALID_PRIORITY_LOW) {
+      display: "Priority must be at least 1."
+    }
+
+    onError(INVALID_PRIORITY_HIGH) {
+      display: "Priority cannot exceed 5."
+    }
+
+    onError(TASK_NOT_FOUND) {
+      display: "Target task was not found."
+    }
+  }
+}

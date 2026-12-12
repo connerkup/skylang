@@ -1,0 +1,39 @@
+system FulfillmentV1 {
+  entity CustomerAccount {
+    id: UUID
+    creditLimit: Currency(USD)
+    exposure: Currency(USD)
+
+    invariant NonNegativeExposure: exposure >= 0.00
+    invariant NonNegativeLimit: creditLimit >= 0.00
+  }
+}
+
+system FulfillmentV2 {
+  entity CustomerAccount {
+    id: UUID
+    creditLimit: Currency(USD)
+    exposure: Currency(USD)
+    creditHold: Bool
+    suspendedAt: Optional<Timestamp>
+
+    invariant NonNegativeExposure: exposure >= 0.00
+    invariant MinimumFacility: creditLimit >= 100.00
+    invariant SuspendedAtConsistent: suspendedAt.isNone || suspendedAt.isSome
+  }
+
+  entity AuditLog {
+    id: UUID
+    recordedAt: Timestamp
+  }
+}
+
+transition UpgradeCreditLedger(from: FulfillmentV1, to: FulfillmentV2) {
+  onMigrate {
+    for each CustomerAccount a {
+      a.creditLimit = a.creditLimit + 100.00
+      a.creditHold = false
+      a.suspendedAt = none
+    }
+  }
+}

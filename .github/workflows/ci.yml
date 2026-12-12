@@ -1,0 +1,228 @@
+name: SkyLang CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  rust-native:
+    name: Rust Zero-Dep E3 Verifier & Differential Parity
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Set up Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Install Python package
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Cargo test, release + wasm32 build, Academy build & differential parity
+        run: |
+          cargo test --manifest-path rust/Cargo.toml --workspace
+          cargo build --release --manifest-path rust/Cargo.toml --workspace
+          cargo build --release --target wasm32-unknown-unknown --manifest-path rust/Cargo.toml -p skylang-wasm
+          npm --prefix academy ci
+          npm --prefix academy run typecheck
+          npm --prefix academy run build
+          pytest -v tests/test_v11_rust_e3_verifier.py tests/test_v11_rust_native_core.py tests/test_v12_wasm_browser_compiler.py tests/test_v12_academy_curriculum.py tests/test_v13_frontend_parity.py tests/test_v13_proof_parity.py tests/test_e3_contract_ir_parity.py tests/test_e3_v2_source_binding.py
+
+  loom-and-compiler:
+    name: Loom Compiler, Z3 Proofs, WorldDiff & Showcase
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install package
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Fast Plane B, Z3, WorldDiff, Golden Medusa, Clay/Z, Honesty & Showcase suite
+        run: |
+          pytest -q \
+            tests/test_grammar_parser.py \
+            tests/test_craftsman_ergonomics.py \
+            tests/test_transition_verification.py \
+            tests/test_numeric_tower.py \
+            tests/test_semantic_integrity.py \
+            tests/test_smt_verifier.py \
+            tests/test_logical_worlds.py \
+            tests/test_worlddiff_corpus.py \
+            tests/test_proof_potent_emit_v1.py \
+            tests/test_proof_potent_emit_v2.py \
+            tests/test_boundary_resolution.py \
+            tests/test_boundary_verification.py \
+            tests/test_boundary_emission.py \
+            tests/test_unsupported_stores_banned.py \
+            tests/test_guarantee_names.py \
+            tests/test_golden_medusa_g2.py \
+            tests/test_golden_medusa_g4_seal.py \
+            tests/test_golden_scout_harness.py \
+            tests/test_golden_autofab.py \
+            tests/test_laser_forge_showcase.py \
+            tests/test_envelope.py \
+            tests/test_end_to_end_projection.py \
+            tests/test_realworld_app_projection.py \
+            tests/test_surfaces_css_v0_2.py \
+            tests/test_mvp_pipeline.py \
+            tests/test_lifecycle_and_relations.py \
+            tests/test_dof_vacuity_and_refinements.py \
+            tests/test_dof_collapse_and_refinement.py \
+            tests/test_polyglot_fabrics.py \
+            tests/test_live_seams_and_stitches.py \
+            tests/test_pythonic_loom_and_adts.py \
+            tests/test_v06_wasm_workflows_ui.py \
+            tests/test_v07_polyglot_fabrics.py \
+            tests/test_v07_multiworld_dof_outcomes.py \
+            tests/test_v08_durable_workflows.py \
+            tests/test_v08_pythonic_loops_and_reactive_ui.py \
+            tests/test_web_app_emitter.py \
+            tests/test_space_defender_game.py \
+            tests/test_language_z.py \
+            tests/test_z_lowering_and_patches.py \
+            tests/test_craftsman_boundary.py \
+            tests/test_patch_engine.py \
+            tests/test_patch_verification.py \
+            tests/test_aot_compiler.py \
+            tests/test_bytecode_compiler.py \
+            tests/test_wasm_compiler.py \
+            tests/test_clay_fn.py \
+            tests/test_language_y_parser.py \
+            tests/test_lx_to_ly_lowering.py \
+            tests/test_y_to_z_emitters.py \
+            tests/test_red_team_stack.py \
+            tests/test_wedge_native_aot.py \
+            tests/test_y0_parse_expr.py \
+            tests/test_y0_codegen_seed.py \
+            tests/test_tcb_mvp_spec.py \
+            tests/test_tcb_mvp_ladder.py \
+            tests/test_mouth_e_z3_tcb_locked.py \
+            tests/test_auditor_m4_z3_trace.py \
+            tests/test_project_lockfile_cache.py \
+            tests/test_v09_e3_kernel.py \
+            tests/test_e3_v2_budgets.py \
+            tests/test_e3_fail_closed_unmodelled.py \
+            tests/test_pythonic_if_else_fidelity.py \
+            tests/test_v09_studio_and_showcase.py \
+            tests/test_v10_deep_e3_certificates.py \
+            tests/test_v10_deterministic_collapse.py \
+            tests/test_v10_lsp_server.py \
+            tests/test_v13_e3_equality_goal.py
+
+      - name: Run 5-act Laser Forge flagship showcase
+        run: |
+          python examples/laser_forge/run_showcase.py
+
+  typescript-and-behavioral:
+    name: TypeScript Typecheck & Node Behavioral Suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Set up Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: tooling/tscheck/package-lock.json
+
+      - name: Install Python & Node dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+          npm --prefix tooling/tscheck ci
+          npm --prefix studio ci
+          npm --prefix editors/vscode ci
+
+      - name: Build Studio UI, typecheck & compile VS Code extension
+        run: |
+          npm --prefix studio run typecheck
+          npm --prefix studio run build
+          npm --prefix editors/vscode run compile
+
+      - name: TypeScript compiler checks, Studio API & transactional Node runtime tests
+        run: |
+          pytest -v tests/test_typescript_typecheck.py tests/test_behavioral_execution.py tests/test_envelope.py tests/test_forge_wasm_joint.py tests/test_forge_turing_wasm.py tests/test_composite_wasm_abi.py tests/test_build_server_sdk.py tests/test_relational_auth_core.py tests/test_grid_control_tower.py tests/test_studio_server.py tests/test_polyglot_fabrics.py tests/test_live_seams_and_stitches.py tests/test_pythonic_loom_and_adts.py tests/test_v06_wasm_workflows_ui.py tests/test_v07_polyglot_fabrics.py tests/test_v07_multiworld_dof_outcomes.py tests/test_v08_durable_workflows.py tests/test_v08_pythonic_loops_and_reactive_ui.py tests/test_v10_production_fabrics.py tests/test_v10_scalable_runtime.py tests/test_v10_conformance_and_adversarial.py
+
+  postgres-integration:
+    name: Live PostgreSQL 16 Integration & Verified Migrations
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: lx
+          POSTGRES_PASSWORD: lx
+          POSTGRES_DB: lx
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U lx -d lx"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Set up Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: tooling/tscheck/package-lock.json
+
+      - name: Install Python & Node dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+          npm --prefix tooling/tscheck ci
+
+      - name: Execute emitted artifacts & SQL migrations against PostgreSQL 16
+        env:
+          LX_DATABASE_URL: postgresql://lx:lx@127.0.0.1:5432/lx
+        run: |
+          pytest -v tests/test_postgres_integration.py tests/test_postgres_laser_forge.py tests/test_postgres_grid_control_tower.py tests/test_postgres_build.py tests/test_v08_durable_workflows.py tests/test_v10_scalable_runtime.py

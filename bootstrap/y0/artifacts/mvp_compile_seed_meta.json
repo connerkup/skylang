@@ -1,0 +1,13 @@
+{
+  "kind": "b3-lite-mvp-compile-seed",
+  "source": "bootstrap/y0/y0_elf_gen.ly + sealed g2_call2_insn_words.json",
+  "host_arch": "aarch64",
+  "bytes": 3145848,
+  "subject_slot": 200000,
+  "word_count": 59,
+  "words_sha256": "7a2b4916dbce2d344b26d61e93e88a7b6bba64ebdf5e8cb9ebefd8475fc4881a",
+  "entry_fid": 2,
+  "eval": 42,
+  "s1_eq_s0": false,
+  "honesty": "Host parse_clay + aot_compiler built this ELF once. Native main runs compile_bytecode_to_elf on sealed G2 Call2 words and streams the eval-42 product ELF to stdout. Not S1==S0 / not full B3 / not Lark retirement."
+}

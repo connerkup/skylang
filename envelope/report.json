@@ -1,0 +1,1077 @@
+{
+  "schema": "language_x.envelope.v0.1",
+  "goal": "enumerate the vocabulary envelope over three axes: decidability, proof transfer, and recon frequency",
+  "sources": {
+    "python": {
+      "version": "3.11.7",
+      "statement_kinds": 27,
+      "expression_kinds": 27,
+      "statements": [
+        "AnnAssign",
+        "Assert",
+        "Assign",
+        "AsyncFor",
+        "AsyncFunctionDef",
+        "AsyncWith",
+        "AugAssign",
+        "Break",
+        "ClassDef",
+        "Continue",
+        "Delete",
+        "Expr",
+        "For",
+        "FunctionDef",
+        "Global",
+        "If",
+        "Import",
+        "ImportFrom",
+        "Match",
+        "Nonlocal",
+        "Pass",
+        "Raise",
+        "Return",
+        "Try",
+        "TryStar",
+        "While",
+        "With"
+      ],
+      "expressions": [
+        "Attribute",
+        "Await",
+        "BinOp",
+        "BoolOp",
+        "Call",
+        "Compare",
+        "Constant",
+        "Dict",
+        "DictComp",
+        "FormattedValue",
+        "GeneratorExp",
+        "IfExp",
+        "JoinedStr",
+        "Lambda",
+        "List",
+        "ListComp",
+        "Name",
+        "NamedExpr",
+        "Set",
+        "SetComp",
+        "Slice",
+        "Starred",
+        "Subscript",
+        "Tuple",
+        "UnaryOp",
+        "Yield",
+        "YieldFrom"
+      ]
+    },
+    "typescript": {
+      "version": "5.9.3",
+      "total": 396,
+      "available": true
+    },
+    "recon": {
+      "present": true,
+      "path": "recon\\report.json"
+    }
+  },
+  "legend": {
+    "decidability": {
+      "quantifier_free": "Stays in quantifier-free linear arithmetic and equality",
+      "finite_domain": "Decidable because the numeric tower is bounded",
+      "case_split": "Adds proof paths but no new theory",
+      "requires_arrays": "Needs the theory of arrays or sets",
+      "requires_quantifiers": "Needs explicit quantification",
+      "requires_induction": "Needs loop invariants; undecidable in general",
+      "requires_interleaving": "Needs a concurrent semantics, not one sequential transition",
+      "requires_external_spec": "Modelable only against a supplied specification of the far side",
+      "deliberately_unmodeled": "Excluded by policy rather than by any limit of modelling"
+    },
+    "transfer": {
+      "exact": "Target semantics equal the proof model",
+      "restricted": "Target is narrower, so the proof is restricted to the region where they agree",
+      "absent": "Target cannot express the construct",
+      "unproven": "Language X does not admit the construct, so no transfer is claimed"
+    },
+    "targets": [
+      "python",
+      "typescript",
+      "sql"
+    ],
+    "outside_model_class": [
+      "deliberately_unmodeled",
+      "requires_external_spec",
+      "requires_interleaving"
+    ]
+  },
+  "coverage": {
+    "required_kinds": 54,
+    "assigned_kinds": 54,
+    "complete": true,
+    "unassigned": [],
+    "unknown_node_names": [],
+    "absent_in_this_interpreter": [
+      "Interpolation",
+      "TemplateStr",
+      "TypeAlias"
+    ],
+    "shared_kinds": {}
+  },
+  "liftability_ceiling": {
+    "available": false,
+    "reason": "~/.cache/lx-recon/candidates.jsonl not present"
+  },
+  "counts": {
+    "constructs": 29,
+    "admitted": 13,
+    "candidates": 16
+  },
+  "constructs": [
+    {
+      "id": "binding",
+      "summary": "Introduce a named value from a store lookup or a construction",
+      "admitted": true,
+      "decidability": "quantifier_free",
+      "decidability_note": "Stays in quantifier-free linear arithmetic and equality",
+      "transfer": {
+        "python": "exact",
+        "typescript": "exact",
+        "sql": "exact"
+      },
+      "python_nodes": [
+        "AnnAssign",
+        "Assign",
+        "Name"
+      ],
+      "ts_kinds": [
+        "Identifier",
+        "VariableDeclaration",
+        "VariableStatement"
+      ],
+      "ts_kinds_unrecognised": [],
+      "sql_surface": [
+        "SELECT",
+        "FROM",
+        "WHERE"
+      ],
+      "recon_class": null,
+      "recon_frequency": null,
+      "recon_sole_blocker_for": null,
+      "notes": ""
+    },
+    {
+      "id": "field_access",
+      "summary": "Read a declared field of a bound entity",
+      "admitted": true,
+      "decidability": "quantifier_free",
+      "decidability_note": "Stays in quantifier-free linear arithmetic and equality",
+      "transfer": {
+        "python": "exact",
+        "typescript": "exact",
+        "sql": "exact"
+      },
+      "python_nodes": [
+        "Attribute"
+      ],
+      "ts_kinds": [
+        "PropertyAccessExpression"
+      ],
+      "ts_kinds_unrecognised": [],
+      "sql_surface": [
+        "column reference"
+      ],
+      "recon_class": null,
+      "recon_frequency": null,
+      "recon_sole_blocker_for": null,
+      "notes": ""
+    },
+    {
+      "id": "arithmetic",
+      "summary": "Bounded integer and scaled-currency arithmetic",
+      "admitted": true,
+      "decidability": "finite_domain",
+      "decidability_note": "Decidable because the numeric tower is bounded",
+      "transfer": {
+        "python": "exact",
+        "typescript": "restricted",
+        "sql": "restricted"
+      },
+      "python_nodes": [
+        "BinOp",
+        "Constant",
+        "UnaryOp"
+      ],
+      "ts_kinds": [
+        "BinaryExpression",
+        "NumericLiteral",
+        "PrefixUnaryExpression"
+      ],
+      "ts_kinds_unrecognised": [],
+      "sql_surface": [
+        "arithmetic operators",
+        "NUMERIC",
+        "INT"
+      ],
+      "recon_class": null,
+      "recon_frequency": null,
+      "recon_sole_blocker_for": null,
+      "notes": "Transfer is restricted rather than exact: division is admitted only for non-negative operands with a strictly positive divisor, the region where Z3's flooring division, Postgres truncation and Math.trunc agree. Currency division is rejected outright because it needs a rounding mode. Money is carried in minor units so that TypeScript never multiplies through float64."
+    },
+    {
+      "id": "comparison",
+      "summary": "Ordering and equality over same-scale operands",
+      "admitted": true,
+      "decidability": "quantifier_free",
+      "decidability_note": "Stays in quantifier-free linear arithmetic and equality",
+      "transfer": {
+        "python": "exact",
+        "typescript": "exact",
+        "sql": "exact"
+      },
+      "python_nodes": [
+        "Compare"
+      ],
+      "ts_kinds": [
+        "BinaryExpression"
+      ],
+      "ts_kinds_unrecognised": [],
+      "sql_surface": [
+        "comparison predicates"
+      ],
+      "recon_class": null,
+      "recon_frequency": null,
+      "recon_sole_blocker_for": null,
+      "notes": "Cross-scale comparison is rejected so that an integer literal can never be silently read as minor units. Literal zero is the one exception, being the same value at every scale."
+    },
+    {
+      "id": "boolean_connective",
+      "summary": "Conjunction, disjunction and negation of conditions",
+      "admitted": true,
+      "decidability": "quantifier_free",
+      "decidability_note": "Stays in quantifier-free linear arithmetic and equality",
+      "transfer": {
+        "python": "exact",
+        "typescript": "exact",
+        "sql": "exact"
+      },
+      "python_nodes": [
+        "BoolOp"
+      ],
+      "ts_kinds": [
+        "BinaryExpression"
+      ],
+      "ts_kinds_unrecognised": [],
+      "sql_surface": [
+        "AND",
+        "OR",
+        "NOT"
+      ],
+      "recon_class": null,
+      "recon_frequency": null,
+      "recon_sole_blocker_for": null,
+      "notes": ""
+    },
+    {
+      "id": "guarded_exit",
+      "summary": "Precondition that rejects the whole transition when it fails",
+      "admitted": true,
+      "decidability": "case_split",
+      "decidability_note": "Adds proof paths but no new theory",
+      "transfer": {
+        "python": "exact",
+        "typescript": "exact",
+        "sql": "exact"
+      },
+      "python_nodes": [
+        "Assert"
+      ],
+      "ts_kinds": [
+        "IfStatement",
+        "ThrowStatement"
+      ],
+      "ts_kinds_unrecognised": [],
+      "sql_surface": [
+        "CHECK"
+      ],
+      "recon_class": null,
+      "recon_frequency": null,
+      "recon_sole_blocker_for": null,
+      "notes": "This is the degenerate selection that keeps Language X total: a guard can only exit, never choose between continuations."
+    },
+    {
+      "id": "field_mutation",
+      "summary": "In-memory mutation of a bound entity field",
+      "admitted": true,
+      "decidability": "finite_domain",
+      "decidability_note": "Decidable because the numeric tower is bounded",
+      "transfer": {
+        "python": "exact",
+        "typescript": "exact",
+        "sql": "exact"
+      },
+      "python_nodes": [
+        "AugAssign"
+      ],
+      "ts_kinds": [
+        "BinaryExpression"
+      ],
+      "ts_kinds_unrecognised": [],
+      "sql_surface": [
+        "UPDATE SET"
+      ],
+      "recon_class": null,
+      "recon_frequency": null,
+      "recon_sole_blocker_for": null,
+      "notes": ""
+    },
+    {
+      "id": "durable_write",
+      "summary": "Persist mutated or constructed bindings inside the transaction",
+      "admitted": true,
+      "decidability": "quantifier_free",
+      "decidability_note": "Stays in quantifier-free linear arithmetic and equality",
+      "transfer": {
+        "python": "exact",
+        "typescript": "exact",
+        "sql": "exact"
+      },
+      "python_nodes": [
+        "Call",
+        "Expr"
+      ],
+      "ts_kinds": [
+        "AwaitExpression",
+        "CallExpression"
+      ],
+      "ts_kinds_unrecognised": [],
+      "sql_surface": [
+        "INSERT",
+        "UPDATE",
+        "BEGIN",
+        "COMMIT"
+      ],
+      "recon_class": null,
+      "recon_frequency": null,
+      "recon_sole_blocker_for": null,
+      "notes": ""
+    },
+    {
+      "id": "effect_emit",
+      "summary": "Enqueue exactly-once durable effects through the outbox",
+      "admitted": true,
+      "decidability": "quantifier_free",
+      "decidability_note": "Stays in quantifier-free linear arithmetic and equality",
+      "transfer": {
+        "python": "exact",
+        "typescript": "exact",
+        "sql": "exact"
+      },
+      "python_nodes": [],
+      "ts_kinds": [],
+      "ts_kinds_unrecognised": [],
+      "sql_surface": [
+        "INSERT"
+      ],
+      "recon_class": null,
+      "recon_frequency": null,
+      "recon_sole_blocker_for": null,
+      "notes": ""
+    },
+    {
+      "id": "branching_divergent",
+      "summary": "Select between continuations that both proceed",
+      "admitted": true,
+      "decidability": "case_split",
+      "decidability_note": "Adds proof paths but no new theory",
+      "transfer": {
+        "python": "exact",
+        "typescript": "exact",
+        "sql": "absent"
+      },
+      "python_nodes": [
+        "If",
+        "IfExp",
+        "Match",
+        "match_case"
+      ],
+      "ts_kinds": [
+        "CaseBlock",
+        "ConditionalExpression",
+        "IfStatement",
+        "SwitchStatement"
+      ],
+      "ts_kinds_unrecognised": [],
+      "sql_surface": [
+        "CASE"
+      ],
+      "recon_class": "branching_divergent",
+      "recon_frequency": 253,
+      "recon_sole_blocker_for": null,
+      "notes": "Admitted via `if / else` blocks inside contracts with Z3 path-guarded SSA merging (`ite_sym`) and branch-scoped side-condition premises."
+    },
+    {
+      "id": "optional_null",
+      "summary": "Values that may be absent, and tests for absence",
+      "admitted": true,
+      "decidability": "case_split",
+      "decidability_note": "Adds proof paths but no new theory",
+      "transfer": {
+        "python": "exact",
+        "typescript": "exact",
+        "sql": "restricted"
+      },
+      "python_nodes": [],
+      "ts_kinds": [
+        "NonNullExpression",
+        "QuestionQuestionToken"
+      ],
+      "ts_kinds_unrecognised": [],
+      "sql_surface": [
+        "NULL",
+        "IS NULL",
+        "COALESCE"
+      ],
+      "recon_class": "optional_null",
+      "recon_frequency": 212,
+      "recon_sole_blocker_for": null,
+      "notes": "Admitted via `Optional<T>`, `none`, `some(x)`, `.isSome`, `.isNone`, `unwrapOr(opt, d)`, and fail-closed `.unwrap` (`optional_unwrap` proof obligation). Maps to nullable SQL columns with explicit IS NULL / IS NOT NULL / COALESCE predicates and TS `T | null`."
+    },
+    {
+      "id": "set_query",
+      "summary": "Query, filter or project a collection of entities",
+      "admitted": false,
+      "decidability": "requires_arrays",
+      "decidability_note": "Needs the theory of arrays or sets",
+      "transfer": {
+        "python": "unproven",
+        "typescript": "unproven",
+        "sql": "unproven"
+      },
+      "python_nodes": [
+        "DictComp",
+        "ListComp",
+        "SetComp",
+        "Slice",
+        "Subscript",
+        "comprehension"
+      ],
+      "ts_kinds": [
+        "ArrayLiteralExpression",
+        "ElementAccessExpression"
+      ],
+      "ts_kinds_unrecognised": [],
+      "sql_surface": [
+        "SELECT",
+        "WHERE",
+        "IN",
+        "EXISTS"
+      ],
+      "recon_class": "set_query",
+      "recon_frequency": 174,
+      "recon_sole_blocker_for": null,
+      "notes": "Second most frequent blocker in the recon but expensive here: it leaves the quantifier-free fragment for arrays or quantifiers."
+    },
+    {
+      "id": "aggregate_join",
+      "summary": "Aggregate or relate multiple entity sets",
+      "admitted": false,
+      "decidability": "requires_quantifiers",
+      "decidability_note": "Needs explicit quantification",
+      "transfer": {
+        "python": "unproven",
+        "typescript": "unproven",
+        "sql": "unproven"
+      },
+      "python_nodes": [],
+      "ts_kinds": [],
+      "ts_kinds_unrecognised": [],
+      "sql_surface": [
+        "GROUP BY",
+        "JOIN",
+        "window functions",
+        "SUM",
+        "COUNT"
+      ],
+      "recon_class": "aggregate_join",
+      "recon_frequency": 27,
+      "recon_sole_blocker_for": null,
+      "notes": ""
+    },
+    {
+      "id": "bounded_fold",
+      "summary": "Fold or map over a collection whose extent comes from its declaration",
+      "admitted": true,
+      "decidability": "requires_arrays",
+      "decidability_note": "Needs the theory of arrays or sets",
+      "transfer": {
+        "python": "exact",
+        "typescript": "exact",
+        "sql": "restricted"
+      },
+      "python_nodes": [
+        "For"
+      ],
+      "ts_kinds": [
+        "ForInStatement",
+        "ForOfStatement"
+      ],
+      "ts_kinds_unrecognised": [],
+      "sql_surface": [
+        "set-at-a-time evaluation, which needs no loop form"
+      ],
+      "recon_class": "bounded_fold",
+      "recon_frequency": null,
+      "recon_sole_blocker_for": null,
+      "notes": "Admitted for statically bounded `List<T, N>` (`1 <= N <= 32`) via `for item in list` unrolling in Z3, preserving totality without requiring loop invariants or induction.\n\nPreserves totality, so the doctrine leaves it open where general repetition is permanently shut. Split out from a single `iteration` class that priced it as though it were a `while` loop: of the 143 candidates the recon marked as iteration, 112 use `for` only and 2 involve `while` at all, so nearly all of the apparent cost of totality was this construct being misfiled.\n\nAdmissible only over a collection with a declared maximum cardinality. That bound is what makes the fold unrollable, which keeps the path count static and keeps this out of `requires_induction` -- the same move the numeric tower made when bounding integers restored decidability. Without a declared bound, proving anything about the accumulator needs an inductive invariant and the construct collapses back into the class below.\n\nThe corpus does not supply such bounds: real code folds over unbounded query results. So lifting those candidates requires the craftsman to declare a cardinality, and the coverage this unlocks is contingent on that rather than free."
+    },
+    {
+      "id": "unbounded_iteration",
+      "summary": "Repetition whose extent comes from control flow rather than a declaration",
+      "admitted": false,
+      "decidability": "requires_induction",
+      "decidability_note": "Needs loop invariants; undecidable in general",
+      "transfer": {
+        "python": "unproven",
+        "typescript": "unproven",
+        "sql": "unproven"
+      },
+      "python_nodes": [
+        "Break",
+        "Continue",
+        "While"
+      ],
+      "ts_kinds": [
+        "BreakStatement",
+        "ContinueStatement",
+        "DoStatement",
+        "ForStatement",
+        "WhileStatement"
+      ],
+      "ts_kinds_unrecognised": [],
+      "sql_surface": [
+        "recursive CTE",
+        "PL/pgSQL LOOP"
+      ],
+      "recon_class": "unbounded_iteration",
+      "recon_frequency": null,
+      "recon_sole_blocker_for": null,
+      "notes": "The cliff, and the only construct that forfeits both guarantees at once: `requires_induction` breaks decidable adjudication and unbounded repetition breaks totality. Permanently inadmissible in the closed core.\n\nThat qualifier is deliberate. This class merges a `while` bounded by a declared variant, which terminates and is mechanically checkable, with one driven by an arbitrary outside event, which does not. Only the latter resists proof for the reason above. docs/GUARANTEE_BOUNDARY_V0.1.md records an unenforced design stance for scoping the guarantee to regions; until something there is implemented, every form here stays inadmissible.\n\n`Break` and `Continue` live here rather than with `bounded_fold` even though a `for` loop containing them still terminates, because they make the extent depend on control flow, which is exactly the property the doctrine requires a fold not to have. C-style `ForStatement` is here for the same reason: its extent comes from an arbitrary condition, unlike `for...of` over a collection.\n\nMeasured cost of the totality stance: 2 of 386 recon candidates."
+    },
+    {
+      "id": "exception_control",
+      "summary": "Use raised exceptions as ordinary control flow",
+      "admitted": false,
+      "decidability": "case_split",
+      "decidability_note": "Adds proof paths but no new theory",
+      "transfer": {
+        "python": "unproven",
+        "typescript": "unproven",
+        "sql": "unproven"
+      },
+      "python_nodes": [
+        "ExceptHandler",
+        "Raise",
+        "Try",
+        "TryStar"
+      ],
+      "ts_kinds": [
+        "CatchClause",
+        "TryStatement"
+      ],
+      "ts_kinds_unrecognised": [],
+      "sql_surface": [
+        "EXCEPTION"
+      ],
+      "recon_class": "exception_control",
+      "recon_frequency": 108,
+      "recon_sole_blocker_for": null,
+      "notes": "Distinct from guarded exit: catching and continuing is a branch, whereas Language X guards can only abort the transition."
+    },
+    {
+      "id": "async_concurrency",
+      "summary": "Suspend on and interleave concurrent operations",
+      "admitted": false,
+      "decidability": "requires_interleaving",
+      "decidability_note": "Needs a concurrent semantics, not one sequential transition",
+      "transfer": {
+        "python": "unproven",
+        "typescript": "unproven",
+        "sql": "unproven"
+      },
+      "python_nodes": [
+        "AsyncFor",
+        "AsyncFunctionDef",
+        "AsyncWith",
+        "Await"
+      ],
+      "ts_kinds": [
+        "AwaitExpression"
+      ],
+      "ts_kinds_unrecognised": [],
+      "sql_surface": [],
+      "recon_class": "async_concurrency",
+      "recon_frequency": 60,
+      "recon_sole_blocker_for": null,
+      "notes": "The largest independent barrier in the recon: sole blocker for 25 candidates, more than any other class. Concurrency is thoroughly modelable -- interleaving semantics, Owicki-Gries, linearisability and TLA+ all do it -- but not in a model of one sequential transition, and the decision problem is only tractable for finite state. Note the emitted TypeScript is already async; what is inadmissible is concurrency observable inside a contract."
+    },
+    {
+      "id": "string_manip",
+      "summary": "Build or transform string values",
+      "admitted": false,
+      "decidability": "requires_quantifiers",
+      "decidability_note": "Needs explicit quantification",
+      "transfer": {
+        "python": "unproven",
+        "typescript": "unproven",
+        "sql": "unproven"
+      },
+      "python_nodes": [
+        "FormattedValue",
+        "Interpolation",
+        "JoinedStr",
+        "TemplateStr"
+      ],
+      "ts_kinds": [
+        "TemplateExpression",
+        "TemplateSpan"
+      ],
+      "ts_kinds_unrecognised": [],
+      "sql_surface": [
+        "||",
+        "concat"
+      ],
+      "recon_class": "string_manip",
+      "recon_frequency": 68,
+      "recon_sole_blocker_for": null,
+      "notes": "Z3's string theory is incomplete beyond equality and disequality."
+    },
+    {
+      "id": "raw_sql",
+      "summary": "Escape into target-language query text",
+      "admitted": false,
+      "decidability": "deliberately_unmodeled",
+      "decidability_note": "Excluded by policy rather than by any limit of modelling",
+      "transfer": {
+        "python": "unproven",
+        "typescript": "unproven",
+        "sql": "unproven"
+      },
+      "python_nodes": [],
+      "ts_kinds": [],
+      "ts_kinds_unrecognised": [],
+      "sql_surface": [
+        "arbitrary"
+      ],
+      "recon_class": "raw_sql",
+      "recon_frequency": 39,
+      "recon_sole_blocker_for": null,
+      "notes": "Excluded by policy, not by difficulty: SQL has formal semantics and tools like Cosette decide equivalence over real fragments. Modelling it would defeat the purpose, since an escape hatch is what a craftsman reaches for when asserting authority outside the model. Treat its frequency as suspect rather than as demand for this construct: 19 of its 39 recon candidates are also blocked by set_query or aggregate_join, so much of it is set-query demand in disguise, and it is the sole blocker for only 5."
+    },
+    {
+      "id": "locking",
+      "summary": "Acquire explicit locks beyond the implicit row lock",
+      "admitted": false,
+      "decidability": "requires_interleaving",
+      "decidability_note": "Needs a concurrent semantics, not one sequential transition",
+      "transfer": {
+        "python": "unproven",
+        "typescript": "unproven",
+        "sql": "unproven"
+      },
+      "python_nodes": [],
+      "ts_kinds": [],
+      "ts_kinds_unrecognised": [],
+      "sql_surface": [
+        "SELECT FOR UPDATE",
+        "LOCK TABLE",
+        "advisory locks"
+      ],
+      "recon_class": "locking",
+      "recon_frequency": 36,
+      "recon_sole_blocker_for": null,
+      "notes": "Locks are a well-studied subject of verification, not an opaque one, but reasoning about them means reasoning about interleavings. Language X already depends on lock semantics -- the emitted router takes a row lock -- so this is a gap between what the emission relies on and what the proof model represents, and the exactly-once guarantee currently rests on execution tests rather than a proof."
+    },
+    {
+      "id": "time",
+      "summary": "Read the clock",
+      "admitted": true,
+      "decidability": "finite_domain",
+      "decidability_note": "Decidable because the numeric tower is bounded",
+      "transfer": {
+        "python": "exact",
+        "typescript": "exact",
+        "sql": "restricted"
+      },
+      "python_nodes": [],
+      "ts_kinds": [],
+      "ts_kinds_unrecognised": [],
+      "sql_surface": [
+        "now()",
+        "CURRENT_TIMESTAMP"
+      ],
+      "recon_class": "time",
+      "recon_frequency": 30,
+      "recon_sole_blocker_for": null,
+      "notes": "Admitted for single-transaction `Clock.now()` and bounded `Timestamp` (epoch ms `0..253_402_300_799_999`), modelled as one constant `tx_now` per contract transaction and lowered to JS epoch-ms `number` and PostgreSQL `TIMESTAMPTZ`. Elapsed cross-transaction timing remains outside the single-transition model."
+    },
+    {
+      "id": "external_io",
+      "summary": "Call across a process or network boundary",
+      "admitted": false,
+      "decidability": "requires_external_spec",
+      "decidability_note": "Modelable only against a supplied specification of the far side",
+      "transfer": {
+        "python": "unproven",
+        "typescript": "unproven",
+        "sql": "unproven"
+      },
+      "python_nodes": [],
+      "ts_kinds": [],
+      "ts_kinds_unrecognised": [],
+      "sql_surface": [],
+      "recon_class": "external_io",
+      "recon_frequency": 28,
+      "recon_sole_blocker_for": null,
+      "notes": "The only construct here with a principled impossibility, and it is an information limit rather than a modelling one: nothing can be proved about a black box. Given a specification of the far side it becomes an uninterpreted function with a pre- and postcondition, which is how modular verification has always treated callees. So the barrier is a missing specification, not a missing model."
+    },
+    {
+      "id": "bulk_ops",
+      "summary": "Write many rows in one statement",
+      "admitted": false,
+      "decidability": "requires_quantifiers",
+      "decidability_note": "Needs explicit quantification",
+      "transfer": {
+        "python": "unproven",
+        "typescript": "unproven",
+        "sql": "unproven"
+      },
+      "python_nodes": [],
+      "ts_kinds": [],
+      "ts_kinds_unrecognised": [],
+      "sql_surface": [
+        "INSERT ... SELECT",
+        "UPDATE ... FROM"
+      ],
+      "recon_class": "bulk_ops",
+      "recon_frequency": 61,
+      "recon_sole_blocker_for": null,
+      "notes": ""
+    },
+    {
+      "id": "abstraction",
+      "summary": "Define and call user functions, methods and classes",
+      "admitted": false,
+      "decidability": "requires_quantifiers",
+      "decidability_note": "Needs explicit quantification",
+      "transfer": {
+        "python": "unproven",
+        "typescript": "unproven",
+        "sql": "unproven"
+      },
+      "python_nodes": [
+        "ClassDef",
+        "FunctionDef",
+        "Lambda",
+        "Return",
+        "arg",
+        "arguments",
+        "keyword"
+      ],
+      "ts_kinds": [
+        "ArrowFunction",
+        "ClassDeclaration",
+        "FunctionDeclaration"
+      ],
+      "ts_kinds_unrecognised": [],
+      "sql_surface": [
+        "CREATE FUNCTION"
+      ],
+      "recon_class": null,
+      "recon_frequency": null,
+      "recon_sole_blocker_for": null,
+      "notes": "Not measured by the recon because it treated each mutator as a closed unit. Contracts are Language X's only abstraction today."
+    },
+    {
+      "id": "generator",
+      "summary": "Produce values lazily",
+      "admitted": false,
+      "decidability": "requires_induction",
+      "decidability_note": "Needs loop invariants; undecidable in general",
+      "transfer": {
+        "python": "unproven",
+        "typescript": "unproven",
+        "sql": "unproven"
+      },
+      "python_nodes": [
+        "GeneratorExp",
+        "Yield",
+        "YieldFrom"
+      ],
+      "ts_kinds": [
+        "YieldExpression"
+      ],
+      "ts_kinds_unrecognised": [],
+      "sql_surface": [],
+      "recon_class": null,
+      "recon_frequency": null,
+      "recon_sole_blocker_for": null,
+      "notes": ""
+    },
+    {
+      "id": "mutable_container",
+      "summary": "Build in-memory collections",
+      "admitted": false,
+      "decidability": "requires_arrays",
+      "decidability_note": "Needs the theory of arrays or sets",
+      "transfer": {
+        "python": "unproven",
+        "typescript": "unproven",
+        "sql": "unproven"
+      },
+      "python_nodes": [
+        "Dict",
+        "List",
+        "Set",
+        "Starred",
+        "Tuple"
+      ],
+      "ts_kinds": [
+        "ArrayLiteralExpression",
+        "ObjectLiteralExpression",
+        "SpreadElement"
+      ],
+      "ts_kinds_unrecognised": [],
+      "sql_surface": [
+        "ARRAY",
+        "ROW"
+      ],
+      "recon_class": null,
+      "recon_frequency": null,
+      "recon_sole_blocker_for": null,
+      "notes": ""
+    },
+    {
+      "id": "deletion",
+      "summary": "Remove a binding or a durable row",
+      "admitted": false,
+      "decidability": "quantifier_free",
+      "decidability_note": "Stays in quantifier-free linear arithmetic and equality",
+      "transfer": {
+        "python": "unproven",
+        "typescript": "unproven",
+        "sql": "unproven"
+      },
+      "python_nodes": [
+        "Delete"
+      ],
+      "ts_kinds": [
+        "DeleteExpression"
+      ],
+      "ts_kinds_unrecognised": [],
+      "sql_surface": [
+        "DELETE"
+      ],
+      "recon_class": null,
+      "recon_frequency": null,
+      "recon_sole_blocker_for": null,
+      "notes": "Cheap to decide, but deleting durable state interacts with the invariant model in ways the world algebra does not yet cover."
+    },
+    {
+      "id": "module_structure",
+      "summary": "Imports, aliases and scope declarations",
+      "admitted": false,
+      "decidability": "quantifier_free",
+      "decidability_note": "Stays in quantifier-free linear arithmetic and equality",
+      "transfer": {
+        "python": "unproven",
+        "typescript": "unproven",
+        "sql": "unproven"
+      },
+      "python_nodes": [
+        "Global",
+        "Import",
+        "ImportFrom",
+        "Nonlocal",
+        "TypeAlias",
+        "alias"
+      ],
+      "ts_kinds": [
+        "ExportDeclaration",
+        "ImportDeclaration",
+        "ModuleDeclaration"
+      ],
+      "ts_kinds_unrecognised": [],
+      "sql_surface": [],
+      "recon_class": null,
+      "recon_frequency": null,
+      "recon_sole_blocker_for": null,
+      "notes": "Organisational rather than semantic. A system block is Language X's only unit of modularity today."
+    },
+    {
+      "id": "statement_noop",
+      "summary": "Statements with no effect on durable state",
+      "admitted": false,
+      "decidability": "quantifier_free",
+      "decidability_note": "Stays in quantifier-free linear arithmetic and equality",
+      "transfer": {
+        "python": "unproven",
+        "typescript": "unproven",
+        "sql": "unproven"
+      },
+      "python_nodes": [
+        "NamedExpr",
+        "Pass",
+        "With"
+      ],
+      "ts_kinds": [
+        "Block",
+        "EmptyStatement",
+        "ExpressionStatement"
+      ],
+      "ts_kinds_unrecognised": [],
+      "sql_surface": [],
+      "recon_class": null,
+      "recon_frequency": null,
+      "recon_sole_blocker_for": null,
+      "notes": "`with` appears here because Language X owns the transaction boundary itself rather than exposing a context manager."
+    }
+  ],
+  "candidate_order_by_decidability_cost": [
+    {
+      "id": "deletion",
+      "decidability": "quantifier_free",
+      "recon_frequency": null
+    },
+    {
+      "id": "module_structure",
+      "decidability": "quantifier_free",
+      "recon_frequency": null
+    },
+    {
+      "id": "statement_noop",
+      "decidability": "quantifier_free",
+      "recon_frequency": null
+    },
+    {
+      "id": "exception_control",
+      "decidability": "case_split",
+      "recon_frequency": 108
+    },
+    {
+      "id": "set_query",
+      "decidability": "requires_arrays",
+      "recon_frequency": 174
+    },
+    {
+      "id": "mutable_container",
+      "decidability": "requires_arrays",
+      "recon_frequency": null
+    },
+    {
+      "id": "string_manip",
+      "decidability": "requires_quantifiers",
+      "recon_frequency": 68
+    },
+    {
+      "id": "bulk_ops",
+      "decidability": "requires_quantifiers",
+      "recon_frequency": 61
+    },
+    {
+      "id": "aggregate_join",
+      "decidability": "requires_quantifiers",
+      "recon_frequency": 27
+    },
+    {
+      "id": "abstraction",
+      "decidability": "requires_quantifiers",
+      "recon_frequency": null
+    },
+    {
+      "id": "unbounded_iteration",
+      "decidability": "requires_induction",
+      "recon_frequency": null
+    },
+    {
+      "id": "generator",
+      "decidability": "requires_induction",
+      "recon_frequency": null
+    },
+    {
+      "id": "async_concurrency",
+      "decidability": "requires_interleaving",
+      "recon_frequency": 60
+    },
+    {
+      "id": "locking",
+      "decidability": "requires_interleaving",
+      "recon_frequency": 36
+    },
+    {
+      "id": "external_io",
+      "decidability": "requires_external_spec",
+      "recon_frequency": 28
+    },
+    {
+      "id": "raw_sql",
+      "decidability": "deliberately_unmodeled",
+      "recon_frequency": 39
+    }
+  ],
+  "candidate_order_by_recon_frequency": [
+    {
+      "id": "set_query",
+      "recon_frequency": 174,
+      "decidability": "requires_arrays"
+    },
+    {
+      "id": "exception_control",
+      "recon_frequency": 108,
+      "decidability": "case_split"
+    },
+    {
+      "id": "string_manip",
+      "recon_frequency": 68,
+      "decidability": "requires_quantifiers"
+    },
+    {
+      "id": "bulk_ops",
+      "recon_frequency": 61,
+      "decidability": "requires_quantifiers"
+    },
+    {
+      "id": "async_concurrency",
+      "recon_frequency": 60,
+      "decidability": "requires_interleaving"
+    },
+    {
+      "id": "raw_sql",
+      "recon_frequency": 39,
+      "decidability": "deliberately_unmodeled"
+    },
+    {
+      "id": "locking",
+      "recon_frequency": 36,
+      "decidability": "requires_interleaving"
+    },
+    {
+      "id": "external_io",
+      "recon_frequency": 28,
+      "decidability": "requires_external_spec"
+    },
+    {
+      "id": "aggregate_join",
+      "recon_frequency": 27,
+      "decidability": "requires_quantifiers"
+    }
+  ],
+  "limits": [
+    "Coverage is exhaustive over Python's ASDL only; TypeScript and SQL surfaces are mapped but not exhaustively enumerated.",
+    "Node counts are specific to the interpreter that generated this report, since Python's ASDL grows between releases. Coverage is rechecked live on whichever interpreter runs the harness.",
+    "Decidability classes are assigned by analysis, not measured by running the solver on each construct.",
+    "Recon frequency carries all the sampling limits stated in docs/RECON_V0.1.md and is the weakest of the three axes.",
+    "A construct marked admitted is admitted for the statement forms Language X has today, not for every use the target languages allow.",
+    "No decidability class asserts that a construct has no logical model. Modelability is a property of a construct paired with a model class, so the expensive classes state which model would be needed, not that none exists.",
+    "The liftability ceiling needs the recon candidate cache, which is not committed. Without it that section reports unavailable and the rest of the report is unaffected."
+  ]
+}

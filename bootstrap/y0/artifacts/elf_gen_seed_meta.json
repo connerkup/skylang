@@ -1,0 +1,11 @@
+{
+  "kind": "mouth-a-seed-elf-gen",
+  "source": "bootstrap/y0/y0_elf_gen.ly",
+  "host_arch": "aarch64",
+  "bytes": 3145848,
+  "subject_slot": 200000,
+  "subject_insn_count": 4,
+  "s1_eq_s0": false,
+  "compiles_lxb_without_host": false,
+  "honesty": "Host parse_clay + compile_to_bytecode + aot_compiler.py built this ELF. Native main runs compile_bytecode_to_elf on the A-n1d subject planted at elf_gen_subject_slot() and streams the eval-42 ELF to stdout. Not H-ret3 true / not AOT-image fixed point / not TCB MVP."
+}

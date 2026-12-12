@@ -1,0 +1,37 @@
+{
+  "subject": "medusa",
+  "repo": "https://github.com/medusajs/medusa",
+  "tag": "v2.18.0",
+  "commit": "b574ef20cbd58bc6a3361a3da969070e6ca97846",
+  "license": "MIT (OSS core; exclude Enterprise packages)",
+  "loom": "examples/golden_medusa/golden.lx",
+  "oracle_dir": "examples/golden_medusa/oracle",
+  "oracle_files": [
+    "inventory/inventory-level.ts",
+    "inventory/reservation-item.ts",
+    "inventory/inventory-item.ts",
+    "cart/line-item.ts",
+    "product/product-variant.ts",
+    "stock-location/stock-location.ts",
+    "order/order.ts",
+    "order/line-item.ts"
+  ],
+  "upstream_oracle_paths": {
+    "inventory/inventory-level.ts": "packages/modules/inventory/src/models/inventory-level.ts",
+    "inventory/reservation-item.ts": "packages/modules/inventory/src/models/reservation-item.ts",
+    "inventory/inventory-item.ts": "packages/modules/inventory/src/models/inventory-item.ts",
+    "cart/line-item.ts": "packages/modules/cart/src/models/line-item.ts",
+    "product/product-variant.ts": "packages/modules/product/src/models/product-variant.ts",
+    "stock-location/stock-location.ts": "packages/modules/stock-location/src/models/stock-location.ts",
+    "order/order.ts": "packages/modules/order/src/models/order.ts",
+    "order/line-item.ts": "packages/modules/order/src/models/line-item.ts"
+  },
+  "diff_posture": "schema-model-excerpts",
+  "diff_does_not_include": [
+    "workflows/services",
+    "HTTP/API routes",
+    "module tests as oracle",
+    "admin/storefront",
+    "live runtime behavior"
+  ]
+}

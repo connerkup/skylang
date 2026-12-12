@@ -1,0 +1,18 @@
+{
+  "schema": "language_x.corpus.v0.1",
+  "kind": "pair",
+  "profile": "contract_baseline",
+  "system": "Probe",
+  "contract": "Adjust",
+  "note": "Flipping the mutation direction is genuine semantic disjointness: no input admits the same post-state under both revisions.",
+  "expect": {
+    "adjudicable": true,
+    "relation": "disjoint",
+    "signature_delta": {
+      "added": [],
+      "removed": [],
+      "reject_added": [],
+      "reject_removed": []
+    }
+  }
+}

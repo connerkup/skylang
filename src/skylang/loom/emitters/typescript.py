@@ -1,0 +1,1935 @@
+from __future__ import annotations
+
+import base64
+from decimal import Decimal
+import json
+
+from skylang.clay.backend.wasm_compiler import compile_forge_module
+
+from skylang.loom.ast.nodes import (
+    ADTDecl,
+    AssignmentStatement,
+    BinaryExpr,
+    CallExpr,
+    ConstructorPattern,
+    ConstructStatement,
+    EmitStatement,
+    EnsureStatement,
+    FieldExpr,
+    ForStatement,
+    IfStatement,
+    LetStatement,
+    LiteralExpr,
+    LookupStatement,
+    MatchExpr,
+    NameExpr,
+    OutcomeStatement,
+    PrincipalDecl,
+    QueryDecl,
+    RecordDecl,
+    ReturnStatement,
+    SaveStatement,
+    SetStatement,
+    Statement,
+    System,
+    UnaryExpr,
+    VarPattern,
+    WhileStatement,
+    WildcardPattern,
+    StitchDecl,
+    SeamDecl,
+    InvokeStatement,
+    SeamWhileStatement,
+    SeamIfStatement,
+    SeamMatchStatement,
+    SeamAssignStatement,
+    SeamEnsureStatement,
+    Expression,
+    WhereStatement,
+)
+from skylang.loom.ir.transition import (
+    Transition,
+    TransitionProgram,
+    _unwrap_list,
+    _unwrap_map,
+    _unwrap_optional,
+    lower_system,
+)
+from skylang.loom.emitters.sql import _col
+from skylang.loom.semantics.numeric import TIMESTAMP_MAX, to_minor_units
+
+
+def _table(entity: str) -> str:
+    return entity.lower() + "s"
+
+
+def _router_name(contract_name: str) -> str:
+    return contract_name[:1].lower() + contract_name[1:] + "Router"
+
+
+def _ts_expr(
+    expr,
+    entity_bindings: set[str] | None = None,
+    enum_names: set[str] | None = None,
+    name_map: dict[str, str] | None = None,
+    fabric_names: set[str] | None = None,
+    adts: dict[str, ADTDecl] | None = None,
+) -> str:
+    bindings = entity_bindings or set()
+    enums = enum_names or set()
+    if isinstance(expr, NameExpr):
+        if name_map and expr.name in name_map:
+            return name_map[expr.name]
+        if expr.name in enums and expr.name not in bindings:
+            return repr(expr.name)
+        return expr.name
+    if isinstance(expr, LiteralExpr):
+        # bool is a subclass of int in Python — check bool and None before int.
+        if isinstance(expr.value, bool):
+            return "true" if expr.value else "false"
+        if expr.value is None:
+            return "null"
+        if isinstance(expr.value, str):
+            return repr(expr.value)
+        if isinstance(expr.value, Decimal):
+            # Money lives in minor units in memory, so the literal must too.
+            return str(to_minor_units(expr.value))
+        return str(expr.value)
+    if isinstance(expr, UnaryExpr):
+        return f"(!{_ts_expr(expr.operand, bindings, enums, name_map, fabric_names, adts)})"
+    if isinstance(expr, FieldExpr):
+        if expr.field == "isSome":
+            inner = _ts_expr(expr.target, bindings, enums, name_map, fabric_names, adts)
+            return f"({inner} !== null && {inner} !== undefined)"
+        if expr.field == "isNone":
+            inner = _ts_expr(expr.target, bindings, enums, name_map, fabric_names, adts)
+            return f"({inner} === null || {inner} === undefined)"
+        if expr.field == "unwrap":
+            return f"unwrapOptional({_ts_expr(expr.target, bindings, enums, name_map, fabric_names, adts)})"
+        if isinstance(expr.target, NameExpr) and expr.target.name in bindings:
+            return f"{expr.target.name}.{_col(expr.field)}"
+        return f"{_ts_expr(expr.target, bindings, enums, name_map, fabric_names, adts)}.{expr.field}"
+    if isinstance(expr, BinaryExpr):
+        op = {"==": "===", "!=": "!=="}.get(expr.op, expr.op)
+        rendered = (
+            f"({_ts_expr(expr.left, bindings, enums, name_map, fabric_names, adts)} {op} "
+            f"{_ts_expr(expr.right, bindings, enums, name_map, fabric_names, adts)})"
+        )
+        if expr.op == "/":
+            # Postgres integer division truncates toward zero; bare JS division
+            # yields a float. The proof requires non-negative operands, where
+            # truncation and flooring agree.
+            return f"Math.trunc{rendered}"
+        return rendered
+    if isinstance(expr, MatchExpr):
+        subj_js = _ts_expr(expr.expr, bindings, enums, name_map, fabric_names, adts)
+        cases: list[str] = []
+        for arm in expr.arms:
+            if isinstance(arm.pattern, WildcardPattern):
+                body_js = _ts_expr(arm.body, bindings, enums, name_map, fabric_names, adts)
+                cases.append(f"default: return {body_js};")
+            elif isinstance(arm.pattern, ConstructorPattern):
+                vname = arm.pattern.name
+                arm_map = dict(name_map or {})
+                if adts:
+                    for adt in adts.values():
+                        vdef = next((v for v in adt.variants if v.name == vname), None)
+                        if vdef is not None:
+                            for p_arg, fld in zip(arm.pattern.args, vdef.fields):
+                                if isinstance(p_arg, VarPattern):
+                                    arm_map[p_arg.name] = f"_m.{fld.name}"
+                            break
+                body_js = _ts_expr(arm.body, bindings, enums, arm_map, fabric_names, adts)
+                cases.append(f'case "{vname}": return {body_js};')
+        return f'((_m: any) => {{ switch (_m.tag) {{ {" ".join(cases)} }} }})({subj_js})'
+    if isinstance(expr, CallExpr):
+        if expr.function == "UUID.generate":
+            return "randomUUID()"
+        if expr.function == "Clock.now":
+            return "txNow"
+        if expr.function == "str.len" and len(expr.args) == 1:
+            return f"({_ts_expr(expr.args[0], bindings, enums, name_map, fabric_names, adts)}).length"
+        if expr.function == "str.contains" and len(expr.args) == 2:
+            return (
+                f"({_ts_expr(expr.args[0], bindings, enums, name_map, fabric_names, adts)})"
+                f".includes({_ts_expr(expr.args[1], bindings, enums, name_map, fabric_names, adts)})"
+            )
+        if expr.function in {"Duration.seconds", "Duration.minutes", "Duration.hours", "Duration.days"} and len(expr.args) == 1:
+            mult = {"Duration.seconds": 1000, "Duration.minutes": 60000, "Duration.hours": 3600000, "Duration.days": 86400000}[expr.function]
+            return f"(({_ts_expr(expr.args[0], bindings, enums, name_map, fabric_names, adts)}) * {mult})"
+        if expr.function == "some" and len(expr.args) == 1:
+            return _ts_expr(expr.args[0], bindings, enums, name_map, fabric_names, adts)
+        if expr.function == "unwrapOr" and len(expr.args) == 2:
+            return (
+                f"({_ts_expr(expr.args[0], bindings, enums, name_map, fabric_names, adts)} ?? "
+                f"{_ts_expr(expr.args[1], bindings, enums, name_map, fabric_names, adts)})"
+            )
+        if adts:
+            for adt in adts.values():
+                vdef = next((v for v in adt.variants if v.name == expr.function), None)
+                if vdef is not None:
+                    f_parts = [f'tag: "{vdef.name}"'] + [
+                        f"{fld.name}: {_ts_expr(arg, bindings, enums, name_map, fabric_names, adts)}"
+                        for fld, arg in zip(vdef.fields, expr.args)
+                    ]
+                    return f"({{ {', '.join(f_parts)} }})"
+        if "." in expr.function:
+            mod_name, _fn_part = expr.function.split(".", 1)
+            prefix = "_fabric_" if (fabric_names and mod_name in fabric_names) else "_forge_"
+            fn_ident = prefix + expr.function.replace(".", "_")
+            rendered_args = ", ".join(
+                _ts_expr(a, bindings, enums, name_map, fabric_names, adts) for a in expr.args
+            )
+            return f"{fn_ident}({rendered_args})"
+    raise ValueError(f"unsupported TypeScript expression {type(expr).__name__}")
+
+
+def _constructor_value(
+    expr,
+    lookups: dict[str, LookupStatement],
+    value_names: set[str],
+    entity_bindings: set[str] | None = None,
+    fabric_names: set[str] | None = None,
+    adts: dict[str, ADTDecl] | None = None,
+) -> str:
+    # Use in-memory values from forUpdate() rows; do not invent SQL subqueries.
+    del lookups  # retained for call-site compatibility
+    if isinstance(expr, NameExpr) and expr.name not in value_names:
+        return repr(expr.name)
+    return _ts_expr(expr, entity_bindings, fabric_names=fabric_names, adts=adts)
+
+
+def _emit_save(
+    operation: SaveStatement,
+    selected: Transition,
+    lookups: dict[str, LookupStatement],
+    constructs: dict[str, ConstructStatement],
+    pending_mutations: dict[str, list[AssignmentStatement]],
+    money_columns: dict[str, list[str]],
+    quantity_columns: dict[str, list[str]] | None = None,
+    timestamp_columns: dict[str, list[str]] | None = None,
+    json_columns: dict[str, list[str]] | None = None,
+) -> list[str]:
+    quantity_columns = quantity_columns or {}
+    timestamp_columns = timestamp_columns or {}
+    json_columns = json_columns or {}
+    entity_bindings = set(selected.bindings)
+    lines: list[str] = []
+    for value in operation.values:
+        if not isinstance(value, NameExpr):
+            raise ValueError("save requires named bindings")
+        binding = value.name
+        entity = selected.bindings[binding]
+        money = money_columns.get(entity, [])
+        quantity = quantity_columns.get(entity, [])
+        timestamps = timestamp_columns.get(entity, [])
+        jsons = json_columns.get(entity, [])
+        if binding in constructs:
+            payload = binding
+            restore = ""
+            if money:
+                payload = f"writeMoney({payload}, {_ts_columns(money)})"
+                restore += f"\n    readMoney({binding}, {_ts_columns(money)});"
+            if quantity:
+                payload = f"writeQuantity({payload}, {_ts_columns(quantity)})"
+                restore += f"\n    readQuantity({binding}, {_ts_columns(quantity)});"
+            if timestamps:
+                payload = f"writeTimestamp({payload}, {_ts_columns(timestamps)})"
+                restore += f"\n    readTimestamp({binding}, {_ts_columns(timestamps)});"
+            if jsons:
+                payload = f"writeJson({payload}, {_ts_columns(jsons)})"
+                restore += f"\n    readJson({binding}, {_ts_columns(jsons)});"
+            lines.append(
+                f'    const [{binding}Row] = await trx("{_table(entity)}")'
+                f'.insert({payload}).returning("*");\n'
+                f"    Object.assign({binding}, {binding}Row);{restore}"
+            )
+        elif binding in lookups:
+            lookup = lookups[binding]
+            mutations = pending_mutations.get(binding, [])
+            if not mutations:
+                continue
+            columns = []
+            seen: list[str] = []
+            for mutation in mutations:
+                column = _col(mutation.target.field)
+                if column in seen:
+                    continue
+                seen.append(column)
+                columns.append(f"{column}: {binding}.{column}")
+            changes = "{ " + ", ".join(columns) + " }"
+            updated_money = [column for column in seen if column in money]
+            if updated_money:
+                changes = f"writeMoney({changes}, {_ts_columns(updated_money)})"
+            updated_qty = [column for column in seen if column in quantity]
+            if updated_qty:
+                changes = f"writeQuantity({changes}, {_ts_columns(updated_qty)})"
+            updated_ts = [column for column in seen if column in timestamps]
+            if updated_ts:
+                changes = f"writeTimestamp({changes}, {_ts_columns(updated_ts)})"
+            updated_json = [column for column in seen if column in jsons]
+            if updated_json:
+                changes = f"writeJson({changes}, {_ts_columns(updated_json)})"
+            lines.append(
+                f'    await trx("{_table(entity)}").where({{ id: {_ts_expr(lookup.key, entity_bindings)} }})'
+                f".update({changes});"
+            )
+            pending_mutations[binding] = []
+        else:
+            raise ValueError(f"cannot save unknown binding {binding}")
+    return lines
+
+
+TS_MODULE_PREAMBLE = '''import { createHash, randomUUID } from "node:crypto";
+import { Router } from "express";
+import { db } from "./infrastructure";
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const EMAIL_RE = /^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/;
+
+export class HttpError extends Error {
+  constructor(public status: number, public code: string) { super(code); }
+}
+
+function unwrapOptional<T>(value: T | null | undefined): T {
+  if (value === null || value === undefined) throw new HttpError(500, "OPTIONAL_UNWRAP");
+  return value;
+}
+
+function canonical(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
+  if (value && typeof value === "object") {
+    const object = value as Record<string, unknown>;
+    return `{${Object.keys(object).sort().map(k => `${JSON.stringify(k)}:${canonical(object[k])}`).join(",")}}`;
+  }
+  return JSON.stringify(value) ?? "null";
+}
+
+function stableEventId(key: string, effect: string): string {
+  const hex = createHash("sha256").update(`language-x:${key}:${effect}`).digest("hex");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-5${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+}
+
+// Money is carried in memory as an exact integer count of minor units, matching
+// the proof model. Postgres NUMERIC arrives as a decimal string; routing it
+// through float64 would break the exactness the proofs were discharged under,
+// so every conversion below is integer arithmetic and a non-string reading
+// fails closed rather than silently rounding.
+const MINOR_UNITS_PER_UNIT = 100;
+
+function toMinorUnits(value: unknown): number {
+  if (typeof value !== "string") throw new HttpError(500, "MONEY_REPRESENTATION");
+  const text = value.trim();
+  const negative = text.startsWith("-");
+  const [whole, fraction = ""] = (negative ? text.slice(1) : text).split(".");
+  const minor = Number(whole) * MINOR_UNITS_PER_UNIT + Number((fraction + "00").slice(0, 2));
+  if (!Number.isSafeInteger(minor)) throw new HttpError(500, "MONEY_REPRESENTATION");
+  return negative ? -minor : minor;
+}
+
+function fromMinorUnits(minor: number): string {
+  const absolute = Math.abs(minor);
+  const whole = Math.floor(absolute / MINOR_UNITS_PER_UNIT);
+  const fraction = String(absolute % MINOR_UNITS_PER_UNIT).padStart(2, "0");
+  return `${minor < 0 ? "-" : ""}${whole}.${fraction}`;
+}
+
+function readMoney<T>(row: T, columns: readonly string[]): void {
+  const record = row as unknown as Record<string, unknown>;
+  for (const column of columns) {
+    if (record[column] !== null && record[column] !== undefined) {
+      record[column] = toMinorUnits(record[column]);
+    }
+  }
+}
+
+function writeMoney<T>(row: T, columns: readonly string[]): Record<string, unknown> {
+  const copy: Record<string, unknown> = { ...(row as unknown as Record<string, unknown>) };
+  for (const column of columns) {
+    if (typeof copy[column] === "number") copy[column] = fromMinorUnits(copy[column] as number);
+  }
+  return copy;
+}
+
+// Quantity is an exact dimensionless count (Number.MAX_SAFE_INTEGER domain).
+// Postgres NUMERIC arrives as a decimal string; same fail-closed string path
+// as money, without a fractional scale.
+function toQuantity(value: unknown): number {
+  if (typeof value !== "string") throw new HttpError(500, "QUANTITY_REPRESENTATION");
+  const text = value.trim();
+  if (!/^-?\\d+$/.test(text)) throw new HttpError(500, "QUANTITY_REPRESENTATION");
+  const n = Number(text);
+  if (!Number.isSafeInteger(n)) throw new HttpError(500, "QUANTITY_REPRESENTATION");
+  return n;
+}
+
+function readQuantity<T>(row: T, columns: readonly string[]): void {
+  const record = row as unknown as Record<string, unknown>;
+  for (const column of columns) {
+    if (record[column] !== null && record[column] !== undefined) {
+      record[column] = toQuantity(record[column]);
+    }
+  }
+}
+
+function writeQuantity<T>(row: T, columns: readonly string[]): Record<string, unknown> {
+  const copy: Record<string, unknown> = { ...(row as unknown as Record<string, unknown>) };
+  for (const column of columns) {
+    if (typeof copy[column] === "number") {
+      if (!Number.isSafeInteger(copy[column] as number)) {
+        throw new HttpError(500, "QUANTITY_REPRESENTATION");
+      }
+      copy[column] = String(copy[column] as number);
+    }
+  }
+  return copy;
+}
+
+function toTimestamp(value: unknown): number {
+  if (value instanceof Date) {
+    const ms = value.getTime();
+    if (!Number.isSafeInteger(ms) || ms < 0) throw new HttpError(500, "TIMESTAMP_REPRESENTATION");
+    return ms;
+  }
+  if (typeof value === "number") {
+    if (!Number.isSafeInteger(value) || value < 0) throw new HttpError(500, "TIMESTAMP_REPRESENTATION");
+    return value;
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    const ms = /^-?\\d+$/.test(trimmed) ? Number(trimmed) : Date.parse(trimmed);
+    if (!Number.isSafeInteger(ms) || ms < 0) throw new HttpError(500, "TIMESTAMP_REPRESENTATION");
+    return ms;
+  }
+  throw new HttpError(500, "TIMESTAMP_REPRESENTATION");
+}
+
+function readTimestamp<T>(row: T, columns: readonly string[]): void {
+  const record = row as unknown as Record<string, unknown>;
+  for (const column of columns) {
+    if (record[column] !== null && record[column] !== undefined) {
+      record[column] = toTimestamp(record[column]);
+    }
+  }
+}
+
+function writeTimestamp<T>(row: T, columns: readonly string[]): Record<string, unknown> {
+  const copy: Record<string, unknown> = { ...(row as unknown as Record<string, unknown>) };
+  for (const column of columns) {
+    if (typeof copy[column] === "number") {
+      copy[column] = new Date(copy[column] as number).toISOString();
+    }
+  }
+  return copy;
+}
+
+function readJson<T>(row: T, columns: readonly string[]): void {
+  const record = row as unknown as Record<string, unknown>;
+  for (const column of columns) {
+    if (typeof record[column] === "string") {
+      record[column] = JSON.parse(record[column] as string);
+    }
+  }
+}
+
+function writeJson<T>(row: T, columns: readonly string[]): Record<string, unknown> {
+  const copy: Record<string, unknown> = { ...(row as unknown as Record<string, unknown>) };
+  for (const column of columns) {
+    if (copy[column] !== null && copy[column] !== undefined && typeof copy[column] !== "string") {
+      copy[column] = JSON.stringify(copy[column]);
+    }
+  }
+  return copy;
+}
+'''
+
+
+def _ts_columns(columns: list[str]) -> str:
+    return "[" + ", ".join(f'"{column}"' for column in columns) + "]"
+
+
+def _uses_clock_now(ops: list[Statement]) -> bool:
+    def check_expr(e) -> bool:
+        if isinstance(e, CallExpr):
+            if e.function == "Clock.now":
+                return True
+            return any(check_expr(a) for a in e.args)
+        if isinstance(e, BinaryExpr):
+            return check_expr(e.left) or check_expr(e.right)
+        if isinstance(e, UnaryExpr):
+            return check_expr(e.operand)
+        if isinstance(e, FieldExpr):
+            return check_expr(e.target)
+        return False
+
+    for op in ops:
+        for attr in ("key", "condition", "value", "iterable"):
+            v = getattr(op, attr, None)
+            if v is not None and not isinstance(v, str) and check_expr(v):
+                return True
+        if isinstance(op, ConstructStatement):
+            if any(check_expr(v) for v in op.fields.values()):
+                return True
+        if isinstance(op, IfStatement):
+            if _uses_clock_now(op.then_body) or _uses_clock_now(op.else_body):
+                return True
+        if isinstance(op, (ForStatement, WhileStatement)):
+            if _uses_clock_now(op.body):
+                return True
+    return False
+
+
+def _scalar_validation(
+    expr_js: str,
+    type_name: str,
+    reject_code: str,
+    refinements: dict | None = None,
+) -> list[str]:
+    if refinements and type_name in refinements:
+        ref = refinements[type_name]
+        checks = _scalar_validation(expr_js, ref.base_type, reject_code, refinements)
+        if ref.predicate is not None:
+            cond_js = _ts_expr(ref.predicate, set(), set(), name_map={"self": expr_js})
+            checks.append(
+                f'  if (!({cond_js})) throw new HttpError(400, "{reject_code}");'
+            )
+        return checks
+    if type_name == "UUID" or (type_name.startswith("Ref<") and type_name.endswith(">")):
+        return [f'  if (typeof {expr_js} !== "string" || !UUID_RE.test({expr_js})) throw new HttpError(400, "{reject_code}");']
+    if type_name == "Email":
+        return [f'  if (typeof {expr_js} !== "string" || !EMAIL_RE.test({expr_js})) throw new HttpError(400, "{reject_code}");']
+    if type_name == "String":
+        return [f'  if (typeof {expr_js} !== "string") throw new HttpError(400, "{reject_code}");']
+    if type_name == "Bool":
+        return [f'  if (typeof {expr_js} !== "boolean") throw new HttpError(400, "{reject_code}");']
+    if type_name == "Int":
+        return [f'  if (typeof {expr_js} !== "number" || !Number.isInteger({expr_js})) throw new HttpError(400, "{reject_code}");']
+    if type_name in {"Quantity", "Currency"}:
+        return [f'  if (typeof {expr_js} !== "number" || !Number.isSafeInteger({expr_js})) throw new HttpError(400, "{reject_code}");']
+    if type_name == "Timestamp":
+        return [f'  if (typeof {expr_js} !== "number" || !Number.isSafeInteger({expr_js}) || {expr_js} < 0 || {expr_js} > {TIMESTAMP_MAX}) throw new HttpError(400, "{reject_code}");']
+    map_info = _unwrap_map(type_name)
+    if map_info is not None:
+        _kt, _vt, bound = map_info
+        return [
+            f'  if (!{expr_js} || typeof {expr_js} !== "object" || Array.isArray({expr_js}) || Object.keys({expr_js}).length > {bound}) throw new HttpError(400, "{reject_code}");'
+        ]
+    return []
+
+
+def _emit_record_decl(record: RecordDecl, refinements: dict | None = None) -> str:
+    props = "; ".join(f"{fld.name}: {_ts_type(fld.type_name, refinements)}" for fld in record.fields)
+    return f"export interface {record.name} {{ {props}; }}\n"
+
+
+def _emit_principal_decl(principal: PrincipalDecl, refinements: dict | None = None) -> str:
+    props = "; ".join(f"{fld.name}: {_ts_type(fld.type_name, refinements)}" for fld in principal.fields)
+    return f"export interface {principal.name} {{ {props}; }}\n"
+
+
+def _emit_where_filters(pred: Expression, row_var: str, entity_bindings: set[str], value_names: set[str]) -> list[str]:
+    clauses: list[Expression] = []
+
+    def flatten_and(e: Expression) -> None:
+        if isinstance(e, BinaryExpr) and e.op == "&&":
+            flatten_and(e.left)
+            flatten_and(e.right)
+        else:
+            clauses.append(e)
+
+    flatten_and(pred)
+    lines: list[str] = []
+    for clause in clauses:
+        if isinstance(clause, FieldExpr) and isinstance(clause.target, FieldExpr):
+            if isinstance(clause.target.target, NameExpr) and clause.target.target.name == row_var:
+                col = _col(clause.target.field)
+                if clause.field == "isNone":
+                    lines.append(f'.whereNull("{col}")')
+                    continue
+                if clause.field == "isSome":
+                    lines.append(f'.whereNotNull("{col}")')
+                    continue
+        if isinstance(clause, BinaryExpr) and clause.op in {"==", "!=", "<", "<=", ">", ">="}:
+            left_is_row = (
+                isinstance(clause.left, FieldExpr)
+                and isinstance(clause.left.target, NameExpr)
+                and clause.left.target.name == row_var
+            )
+            right_is_row = (
+                isinstance(clause.right, FieldExpr)
+                and isinstance(clause.right.target, NameExpr)
+                and clause.right.target.name == row_var
+            )
+            if left_is_row:
+                col = _col(clause.left.field)
+                rhs_js = _constructor_value(clause.right, {}, value_names, entity_bindings)
+                if clause.op == "==" and rhs_js == "null":
+                    lines.append(f'.whereNull("{col}")')
+                    continue
+                if clause.op == "!=" and rhs_js == "null":
+                    lines.append(f'.whereNotNull("{col}")')
+                    continue
+                sql_op = {"==": "=", "!=": "<>"}.get(clause.op, clause.op)
+                lines.append(f'.where("{col}", "{sql_op}", {rhs_js})')
+                continue
+            if right_is_row and clause.op in {"==", "!="}:
+                col = _col(clause.right.field)
+                lhs_js = _constructor_value(clause.left, {}, value_names, entity_bindings)
+                sql_op = "=" if clause.op == "==" else "<>"
+                lines.append(f'.where("{col}", "{sql_op}", {lhs_js})')
+                continue
+        raise ValueError(f"unsupported Db.where predicate clause {type(clause).__name__}")
+    return lines
+
+
+def _emit_router_body(
+    system: System,
+    contract_name: str = "Checkout",
+    transitions: TransitionProgram | None = None,
+    *,
+    is_query: bool = False,
+) -> str:
+    if is_query:
+        contract = next((q for q in getattr(system, "queries", []) if q.name == contract_name), None)
+        if contract is None:
+            raise ValueError(f"query {contract_name} not found")
+        selected = (
+            next(
+                (q for q in getattr(transitions, "queries", []) if q.contract == contract_name and q.system == system.name),
+                None,
+            )
+            if transitions is not None
+            else None
+        )
+        if selected is None:
+            from skylang.loom.ir.transition import lower_queries
+            selected = next(q for q in lower_queries(system) if q.contract == contract_name)
+    else:
+        contract = next((c for c in system.contracts if c.name == contract_name), None)
+        if contract is None:
+            raise ValueError(f"contract {contract_name} not found")
+        selected = (
+            transitions.for_contract(contract_name, system=system.name)
+            if transitions is not None
+            else next(item for item in lower_system(system) if item.contract == contract_name)
+        )
+    records = {record.name: record for record in getattr(system, "records", [])}
+    principals = {p.name: p for p in getattr(system, "principals", [])}
+    refinements = {r.name: r for r in getattr(system, "refinements", [])}
+    entities_map = {e.name: e for e in system.entities}
+    record_names = set(records)
+    adts = {a.name: a for a in getattr(system, "adts", [])}
+    adt_names = set(adts)
+    fabric_names = {fd.name for fd in getattr(system, "fabric_decls", []) if fd.lang != "forge"}
+    entity_bindings = set(selected.bindings)
+    enum_names: set[str] = {
+        v
+        for e in system.entities
+        for f in e.fields
+        if f.type_name == "Enum"
+        for v in f.type_args
+    } | {
+        v
+        for p in getattr(system, "principals", [])
+        for f in p.fields
+        if f.type_name == "Enum"
+        for v in f.type_args
+    }
+    lookups = {
+        op.binding: op
+        for op in selected.operations
+        if isinstance(op, LookupStatement)
+    }
+    constructs = {
+        op.binding: op
+        for op in selected.operations
+        if isinstance(op, ConstructStatement)
+    }
+    idempotency = selected.idempotency_param
+    exactly_once = (not is_query) and ("ExactlyOnce" in selected.guarantees)
+    if exactly_once and not idempotency:
+        raise ValueError("TypeScript ExactlyOnce emission requires idempotency key")
+
+    router = _router_name(contract.name)
+    execute_fn = f"{router}Execute"
+    input_iface = f"{contract.name}Input"
+
+    iface_fields = []
+    extract_lines = []
+    validations = []
+    for param in contract.params:
+        reject = f"INVALID_{param.name.upper()}"
+        opt_inner = _unwrap_optional(param.type_name)
+        list_info = _unwrap_list(param.type_name)
+        if opt_inner is not None:
+            iface_fields.append(f"  {param.name}?: {_ts_type(opt_inner, refinements)} | null;")
+            extract_lines.append(f"  const {param.name} = input.{param.name} ?? null;")
+            for check_line in _scalar_validation(param.name, opt_inner, reject, refinements):
+                validations.append(f"  if ({param.name} !== null) {{\n  {check_line}\n  }}")
+        elif list_info is not None:
+            elem_t, bound = list_info
+            iface_fields.append(f"  {param.name}: {_ts_type(param.type_name, refinements)};")
+            extract_lines.append(f"  const {param.name} = input.{param.name};")
+            validations.append(
+                f'  if (!Array.isArray({param.name}) || {param.name}.length > {bound}) '
+                f'throw new HttpError(400, "{reject}");'
+            )
+            if elem_t in records:
+                rec = records[elem_t]
+                validations.append(f"  for (const _item of {param.name}) {{")
+                validations.append(f'    if (!_item || typeof _item !== "object") throw new HttpError(400, "{reject}");')
+                for fld in rec.fields:
+                    for check_line in _scalar_validation(f"_item.{fld.name}", fld.type_name, reject, refinements):
+                        validations.append("  " + check_line)
+                validations.append("  }")
+            else:
+                validations.append(f"  for (const _item of {param.name}) {{")
+                for check_line in _scalar_validation("_item", elem_t, reject, refinements):
+                    validations.append("  " + check_line)
+                validations.append("  }")
+        elif param.type_name in principals:
+            pr = principals[param.type_name]
+            iface_fields.append(f"  {param.name}: {param.type_name};")
+            extract_lines.append(f"  const {param.name} = input.{param.name};")
+            validations.append(
+                f'  if (!{param.name} || typeof {param.name} !== "object") throw new HttpError(400, "{reject}");'
+            )
+            for fld in pr.fields:
+                validations.extend(
+                    _scalar_validation(f"{param.name}.{fld.name}", fld.type_name, reject, refinements)
+                )
+                if fld.type_name == "Enum" and fld.type_args:
+                    allowed = ", ".join(repr(v) for v in fld.type_args)
+                    validations.append(
+                        f'  if (![{allowed}].includes({param.name}.{fld.name})) throw new HttpError(400, "{reject}");'
+                    )
+        else:
+            iface_fields.append(f"  {param.name}: {_ts_type(param.type_name, refinements)};")
+            extract_lines.append(f"  const {param.name} = input.{param.name};")
+            validations.extend(_scalar_validation(param.name, param.type_name, reject, refinements))
+
+    params = ", ".join(param.name for param in contract.params)
+
+    def _columns_of(kind_set: set[str], include_list: bool = False, include_rec: bool = False) -> dict[str, list[str]]:
+        out: dict[str, list[str]] = {}
+        for entity in system.entities:
+            cols: list[str] = []
+            for declared in entity.fields:
+                t = _unwrap_optional(declared.type_name) or declared.type_name
+                if t in kind_set:
+                    cols.append(_col(declared.name))
+                elif include_list and _unwrap_list(declared.type_name) is not None:
+                    cols.append(_col(declared.name))
+                elif include_rec and (declared.type_name in record_names or declared.type_name in adt_names or _unwrap_map(declared.type_name) is not None):
+                    cols.append(_col(declared.name))
+            out[entity.name] = cols
+        return out
+
+    money_columns = _columns_of({"Currency"})
+    quantity_columns = _columns_of({"Quantity"})
+    timestamp_columns = _columns_of({"Timestamp"})
+    json_columns = _columns_of(set(), include_list=True, include_rec=True)
+
+    pending_mutations: dict[str, list[AssignmentStatement]] = {}
+    operation_lines: list[str] = []
+    if _uses_clock_now(selected.operations):
+        operation_lines.append("    const txNow = Date.now();")
+    result_binding = next(iter(constructs), None)
+    def _render(e) -> str:
+        return _ts_expr(e, entity_bindings, enum_names)
+    value_names = set(selected.params) | set(selected.bindings)
+    entity_list_types: dict[str, str] = {}
+
+    if not is_query and len(selected.lock_order) > 1:
+        lock_summary = ", ".join(f"{t}({b})" for t, b, _k in selected.lock_order)
+        operation_lines.append(f"    // Canonical lock order: [{lock_summary}]")
+
+    # Emit independent top-level lookups in canonical deadlock-free order when multiple exist
+    emitted_early_lookups: set[str] = set()
+    if not is_query and len(selected.lock_order) > 1:
+        top_lookup_by_binding = {
+            op.binding: op
+            for op in selected.operations
+            if isinstance(op, LookupStatement)
+        }
+        for _tbl, bname, _ksrc in selected.lock_order:
+            op = top_lookup_by_binding.get(bname)
+            if op is None:
+                continue
+            emitted_early_lookups.add(bname)
+            operation_lines.extend(
+                [
+                    f'    const {op.binding} = await trx("{_table(op.entity)}").where({{ id: {_ts_expr(op.key, entity_bindings, enum_names)} }}).forUpdate().first();',
+                    f'    if (!{op.binding}) throw new HttpError(404, "{op.reject_code}");',
+                ]
+            )
+            for fn_name, cmap in (
+                ("readMoney", money_columns),
+                ("readQuantity", quantity_columns),
+                ("readTimestamp", timestamp_columns),
+                ("readJson", json_columns),
+            ):
+                cols = cmap.get(op.entity, [])
+                if cols:
+                    operation_lines.append(
+                        f"    {fn_name}({op.binding}, {_ts_columns(cols)});"
+                    )
+
+    def emit_ops(ops: list[Statement], indent: int = 4) -> None:
+        nonlocal result_binding
+        pad = " " * indent
+        for operation in ops:
+            if isinstance(operation, LookupStatement):
+                if operation.binding in emitted_early_lookups:
+                    continue
+                lock_suffix = "" if is_query else ".forUpdate()"
+                operation_lines.extend(
+                    [
+                        f'{pad}const {operation.binding} = await trx("{_table(operation.entity)}").where({{ id: {_ts_expr(operation.key, entity_bindings, enum_names)} }}){lock_suffix}.first();',
+                        f'{pad}if (!{operation.binding}) throw new HttpError(404, "{operation.reject_code}");',
+                    ]
+                )
+                for fn_name, cmap in (
+                    ("readMoney", money_columns),
+                    ("readQuantity", quantity_columns),
+                    ("readTimestamp", timestamp_columns),
+                    ("readJson", json_columns),
+                ):
+                    cols = cmap.get(operation.entity, [])
+                    if cols:
+                        operation_lines.append(
+                            f"{pad}{fn_name}({operation.binding}, {_ts_columns(cols)});"
+                        )
+            elif isinstance(operation, WhereStatement):
+                filters = "".join(
+                    _emit_where_filters(
+                        operation.predicate,
+                        operation.row_var,
+                        entity_bindings,
+                        value_names,
+                    )
+                )
+                operation_lines.append(
+                    f'{pad}const {operation.binding} = await trx("{_table(operation.entity)}"){filters}.limit({operation.limit});'
+                )
+                ent_cols_ops: list[str] = []
+                for fn_name, cmap in (
+                    ("readMoney", money_columns),
+                    ("readQuantity", quantity_columns),
+                    ("readTimestamp", timestamp_columns),
+                    ("readJson", json_columns),
+                ):
+                    cols = cmap.get(operation.entity, [])
+                    if cols:
+                        ent_cols_ops.append(f"{fn_name}(_row, {_ts_columns(cols)});")
+                if ent_cols_ops:
+                    operation_lines.append(f"{pad}for (const _row of {operation.binding}) {{")
+                    for line in ent_cols_ops:
+                        operation_lines.append(f"{pad}  {line}")
+                    operation_lines.append(f"{pad}}}")
+                value_names.add(operation.binding)
+                entity_list_types[operation.binding] = operation.entity
+            elif isinstance(operation, ReturnStatement):
+                result_binding = f"_ret_{contract.name}"
+                operation_lines.append(
+                    f"{pad}const {result_binding} = {_ts_expr(operation.value, entity_bindings, enum_names, fabric_names=fabric_names, adts=adts)};"
+                )
+            elif isinstance(operation, EnsureStatement):
+                operation_lines.append(
+                    f'{pad}if (!({_ts_expr(operation.condition, entity_bindings, enum_names, fabric_names=fabric_names, adts=adts)})) throw new HttpError(400, "{operation.reject_code}");'
+                )
+            elif isinstance(operation, LetStatement):
+                type_ann = (
+                    f": {_ts_type(operation.type_ref)}"
+                    if operation.type_ref is not None
+                    else ""
+                )
+                operation_lines.append(
+                    f"{pad}let {operation.binding}{type_ann} = {_ts_expr(operation.value, entity_bindings, enum_names, fabric_names=fabric_names, adts=adts)};"
+                )
+                value_names.add(operation.binding)
+            elif isinstance(operation, SetStatement):
+                operation_lines.append(
+                    f"{pad}{operation.target} {operation.op} {_ts_expr(operation.value, entity_bindings, enum_names, fabric_names=fabric_names, adts=adts)};"
+                )
+            elif isinstance(operation, AssignmentStatement):
+                binding = operation.target.target
+                if not isinstance(binding, NameExpr):
+                    raise ValueError("non-name mutation target")
+                if binding.name not in lookups:
+                    raise ValueError(
+                        f"mutation target {binding.name} has no preceding lookup"
+                    )
+                pending_mutations.setdefault(binding.name, []).append(operation)
+                if operation.op == "-=":
+                    operation_lines.append(
+                        f"{pad}{binding.name}.{_col(operation.target.field)} -= {_ts_expr(operation.value, entity_bindings, enum_names, fabric_names=fabric_names, adts=adts)};"
+                    )
+                elif operation.op == "+=":
+                    operation_lines.append(
+                        f"{pad}{binding.name}.{_col(operation.target.field)} += {_ts_expr(operation.value, entity_bindings, enum_names, fabric_names=fabric_names, adts=adts)};"
+                    )
+                else:
+                    operation_lines.append(
+                        f"{pad}{binding.name}.{_col(operation.target.field)} = {_ts_expr(operation.value, entity_bindings, enum_names, fabric_names=fabric_names, adts=adts)};"
+                    )
+            elif isinstance(operation, IfStatement):
+                operation_lines.append(
+                    f"{pad}if ({_ts_expr(operation.condition, entity_bindings, enum_names, fabric_names=fabric_names, adts=adts)}) {{"
+                )
+                emit_ops(operation.then_body, indent + 2)
+                if operation.else_body:
+                    operation_lines.append(f"{pad}}} else {{")
+                    emit_ops(operation.else_body, indent + 2)
+                operation_lines.append(f"{pad}}}")
+            elif isinstance(operation, ForStatement):
+                value_names.add(operation.binding)
+                added_entity_binding = False
+                if (
+                    isinstance(operation.iterable, NameExpr)
+                    and operation.iterable.name in entity_list_types
+                    and operation.binding not in entity_bindings
+                ):
+                    entity_bindings.add(operation.binding)
+                    added_entity_binding = True
+                operation_lines.append(
+                    f"{pad}for (const {operation.binding} of {_ts_expr(operation.iterable, entity_bindings, enum_names, fabric_names=fabric_names, adts=adts)}) {{"
+                )
+                emit_ops(operation.body, indent + 2)
+                operation_lines.append(f"{pad}}}")
+                if added_entity_binding:
+                    entity_bindings.discard(operation.binding)
+            elif isinstance(operation, WhileStatement):
+                cond_ts = _ts_expr(
+                    operation.condition,
+                    entity_bindings,
+                    enum_names,
+                    fabric_names=fabric_names,
+                    adts=adts,
+                )
+                operation_lines.append(f"{pad}while ({cond_ts}) {{")
+                emit_ops(operation.body, indent + 2)
+                operation_lines.append(f"{pad}}}")
+            elif isinstance(operation, ConstructStatement):
+                values = ",\n".join(
+                    f"{pad}  {_col(name)}: {_constructor_value(value, lookups, value_names, entity_bindings, fabric_names, adts)}"
+                    for name, value in operation.fields.items()
+                )
+                operation_lines.append(
+                    f"{pad}const {operation.binding} = {{\n{values}\n{pad}}};"
+                )
+            elif isinstance(operation, SaveStatement):
+                operation_lines.extend(
+                    _emit_save(
+                        operation,
+                        selected,
+                        lookups,
+                        constructs,
+                        pending_mutations,
+                        money_columns,
+                        quantity_columns,
+                        timestamp_columns,
+                        json_columns,
+                    )
+                )
+            elif isinstance(operation, OutcomeStatement):
+                operation_lines.append(f'{pad}_lxOutcome = {json.dumps(operation.name)};')
+            elif isinstance(operation, EmitStatement):
+                if not exactly_once or not idempotency:
+                    raise ValueError(
+                        "durable emit requires ExactlyOnce with an explicit idempotency key"
+                    )
+                effect = operation.stream
+                operation_lines.append(
+                    f'''{pad}await trx("lx_outbox").insert({{
+{pad}  event_id: stableEventId({idempotency}, "{effect}"),
+{pad}  contract_name: "{contract.name}",
+{pad}  idempotency_key: {idempotency},
+{pad}  effect_name: "{effect}",
+{pad}  payload: JSON.stringify({{ eventId: stableEventId({idempotency}, "{effect}"), data: {_ts_expr(operation.value, entity_bindings, enum_names)} }})
+{pad}}});'''
+                )
+
+    emit_ops(selected.operations)
+
+    leftover = [name for name, ops in pending_mutations.items() if ops]
+    if leftover:
+        raise ValueError(
+            f"unsaved mutations for bindings: {', '.join(sorted(leftover))}"
+        )
+
+    declared_outcomes = list(getattr(contract, "outcomes", []))
+    if declared_outcomes:
+        operation_lines.insert(0, f"    let _lxOutcome: string = {json.dumps(declared_outcomes[0])};")
+        body_expr = f"{{ ok: true, outcome: _lxOutcome, result: {result_binding if result_binding is not None else 'null'} }}"
+    else:
+        body_expr = result_binding if result_binding is not None else "null"
+    if exactly_once:
+        operation_lines.append(
+            f'''    const result = {{ status: 200, body: {body_expr} }};
+    await trx("lx_contract_executions")
+      .where({{ contract_name: "{contract.name}", idempotency_key: {idempotency} }})
+      .update({{ response: JSON.stringify(result.body), http_status: result.status, completed_at: trx.fn.now() }});
+    return result;'''
+        )
+        claim_block = f'''      const [claim] = await trx("lx_contract_executions").insert({{
+        contract_name: "{contract.name}",
+        idempotency_key: {idempotency},
+        request_hash: requestHash
+      }}).onConflict(["contract_name", "idempotency_key"]).ignore().returning("*");
+      if (!claim) {{
+        const prior = await trx("lx_contract_executions")
+          .where({{ contract_name: "{contract.name}", idempotency_key: {idempotency} }})
+          .forUpdate().first();
+        if (!prior) throw new HttpError(409, "IDEMPOTENCY_CLAIM_LOST");
+        if (prior.request_hash !== requestHash) throw new HttpError(409, "IDEMPOTENCY_KEY_REUSED");
+        // A committed claim with no completion means the earlier attempt died
+        // before commit, so its effects rolled back and re-execution is safe.
+        if (prior.completed_at !== null) return {{ status: prior.http_status, body: prior.response }};
+      }}
+'''
+        hash_line = f'  const requestHash = createHash("sha256").update(canonical({{ {params} }})).digest("hex");\n'
+    else:
+        operation_lines.append(
+            f"    return {{ status: 200, body: {body_expr} }};"
+        )
+        claim_block = ""
+        hash_line = ""
+
+    operations = "\n".join(operation_lines)
+    extracts = "\n".join(extract_lines)
+    checks = "\n".join(validations)
+    iface_body = "\n".join(iface_fields)
+    route_method = "get" if is_query else "post"
+    if params:
+        p_param = selected.principal_param[0] if selected.principal_param else "actor"
+        actor_fallback = (
+            '\n  const _hdrActor = req.headers["x-skylang-actor"];'
+            '\n  const _parsedActor = typeof _hdrActor === "string" ? JSON.parse(_hdrActor) : undefined;'
+            if is_query
+            else ""
+        )
+        input_src = (
+            f'{{ ...((req.query ?? {{}}) as Record<string, unknown>), ...((req.body ?? {{}}) as Record<string, unknown>), ...(req.body?.{p_param} || req.body?.actor || _parsedActor ? {{ {p_param}: req.body?.{p_param} ?? req.body?.actor ?? _parsedActor }} : {{}}) }}'
+            if is_query
+            else f"{{ {params} }}"
+        )
+        route_handler = f'''export const {router} = Router();
+
+{router}.{route_method}("/{contract.name.lower()}", async (req, res) => {{{actor_fallback}
+  {"" if is_query else f"const {{ {params} }} = req.body ?? {{}};"}
+  try {{
+    const result = await {execute_fn}({input_src} as {input_iface});
+    return res.status(result.status).json(result.body);
+  }} catch (err) {{
+    if (err instanceof HttpError) return res.status(err.status).json({{ error: err.code }});
+    return res.status(500).json({{ error: "TRANSACTION_FAILURE" }});
+  }}
+}});
+'''
+    else:
+        route_handler = f'''export const {router} = Router();
+
+{router}.{route_method}("/{contract.name.lower()}", async (req, res) => {{
+  try {{
+    const result = await {execute_fn}((req.body ?? {{}}) as {input_iface});
+    return res.status(result.status).json(result.body);
+  }} catch (err) {{
+    if (err instanceof HttpError) return res.status(err.status).json({{ error: err.code }});
+    return res.status(500).json({{ error: "TRANSACTION_FAILURE" }});
+  }}
+}});
+'''
+
+    return f'''export interface {input_iface} {{
+{iface_body}
+}}
+
+export async function {execute_fn}(input: {input_iface}): Promise<{{ status: number; body: any }}> {{
+{extracts}
+{checks}
+{hash_line}  return await db.transaction(async (trx) => {{
+{claim_block}{operations}
+  }});
+}}
+
+{route_handler}'''
+
+
+def _ts_type(type_name: str, refinements: dict | None = None) -> str:
+    if refinements and type_name in refinements:
+        return _ts_type(refinements[type_name].base_type, refinements)
+    opt_inner = _unwrap_optional(type_name)
+    if opt_inner is not None:
+        return f"{_ts_type(opt_inner, refinements)} | null"
+    list_info = _unwrap_list(type_name)
+    if list_info is not None:
+        elem_t, _bound = list_info
+        return f"Array<{_ts_type(elem_t, refinements)}>"
+    map_info = _unwrap_map(type_name)
+    if map_info is not None:
+        _kt, vt, _bound = map_info
+        return f"Record<string, {_ts_type(vt, refinements)}>"
+    if type_name.startswith("Ref<") and type_name.endswith(">"):
+        return "string"
+    if type_name in {"Int", "Quantity", "Currency", "Timestamp"}:
+        return "number"
+    if type_name == "Bool":
+        return "boolean"
+    if type_name in {"UUID", "String", "Email", "Enum"}:
+        return "string"
+    return type_name
+
+
+def _emit_stitch_decl(stitch: StitchDecl) -> str:
+    lines = []
+    lines.append(f"export type {stitch.name} =")
+    for item in stitch.items:
+        props = []
+        for param in item.params:
+            props.append(f"{param.name}: {_ts_type(param.type_name)}")
+        props_str = "; ".join(props)
+        if props_str:
+            lines.append(f'  | {{ type: "{item.name}"; {props_str} }}')
+        else:
+            lines.append(f'  | {{ type: "{item.name}" }}')
+    lines.append(";")
+    return "\n".join(lines)
+
+
+def _ts_seam_expr(
+    expr,
+    member_vars: set[str],
+    local_vars: set[str] | None = None,
+    fabric_names: set[str] | None = None,
+    adts: dict | None = None,
+) -> str:
+    locals_set = local_vars or set()
+    if isinstance(expr, NameExpr):
+        if expr.name in locals_set:
+            return expr.name
+        if expr.name in member_vars:
+            return f"this.{expr.name}"
+        return expr.name
+    if isinstance(expr, LiteralExpr):
+        if isinstance(expr.value, bool):
+            return "true" if expr.value else "false"
+        if expr.value is None:
+            return "null"
+        if isinstance(expr.value, str):
+            return repr(expr.value)
+        if isinstance(expr.value, Decimal):
+            return str(to_minor_units(expr.value))
+        return str(expr.value)
+    if isinstance(expr, UnaryExpr):
+        return f"(!{_ts_seam_expr(expr.operand, member_vars, locals_set, fabric_names, adts)})"
+    if isinstance(expr, FieldExpr):
+        if isinstance(expr.target, NameExpr) and expr.target.name in locals_set:
+            return f"{expr.target.name}.{expr.field}"
+        return f"{_ts_seam_expr(expr.target, member_vars, locals_set, fabric_names, adts)}.{_col(expr.field)}"
+    if isinstance(expr, BinaryExpr):
+        left_str = _ts_seam_expr(expr.left, member_vars, locals_set, fabric_names, adts)
+        right_str = _ts_seam_expr(expr.right, member_vars, locals_set, fabric_names, adts)
+        op = {"==": "===", "!=": "!=="}.get(expr.op, expr.op)
+        rendered = f"({left_str} {op} {right_str})"
+        if expr.op == "/":
+            return f"Math.trunc{rendered}"
+        return rendered
+    if isinstance(expr, CallExpr):
+        if expr.function == "UUID.generate":
+            return "randomUUID()"
+        if adts:
+            for adt in adts.values():
+                vdef = next((v for v in adt.variants if v.name == expr.function), None)
+                if vdef is not None:
+                    f_parts = [f'tag: "{vdef.name}"'] + [
+                        f"{fld.name}: {_ts_seam_expr(arg, member_vars, locals_set, fabric_names, adts)}"
+                        for fld, arg in zip(vdef.fields, expr.args)
+                    ]
+                    return f"({{ {', '.join(f_parts)} }})"
+        if "." in expr.function:
+            mod_name, _fn_part = expr.function.split(".", 1)
+            prefix = "_fabric_" if (fabric_names and mod_name in fabric_names) else "_forge_"
+            fn_ident = prefix + expr.function.replace(".", "_")
+            args_str = ", ".join(
+                _ts_seam_expr(a, member_vars, locals_set, fabric_names, adts) for a in expr.args
+            )
+            return f"{fn_ident}({args_str})"
+    raise ValueError(f"unsupported seam expression {type(expr).__name__}")
+
+
+def _ts_seam_stmt(
+    stmt,
+    member_vars: set[str],
+    indent: int = 4,
+    *,
+    local_vars: set[str] | None = None,
+    fabric_names: set[str] | None = None,
+    bound_stitch: StitchDecl | None = None,
+    adts: dict | None = None,
+) -> str:
+    spacing = " " * indent
+    locals_set = set(local_vars or set())
+    if isinstance(stmt, SeamEnsureStatement):
+        cond_str = _ts_seam_expr(stmt.condition, member_vars, locals_set, fabric_names, adts)
+        return f'{spacing}if (!({cond_str})) throw new HttpError(400, "{stmt.reject_code}");'
+    if isinstance(stmt, LetStatement):
+        val_str = _ts_seam_expr(stmt.value, member_vars, locals_set, fabric_names, adts)
+        locals_set.add(stmt.binding)
+        if local_vars is not None:
+            local_vars.add(stmt.binding)
+        return f"{spacing}let {stmt.binding} = {val_str};"
+    if isinstance(stmt, SetStatement):
+        val_str = _ts_seam_expr(stmt.value, member_vars, locals_set, fabric_names, adts)
+        target_prefix = "this." if (stmt.target in member_vars and stmt.target not in locals_set) else ""
+        return f"{spacing}{target_prefix}{stmt.target} {stmt.op} {val_str};"
+    if isinstance(stmt, SeamWhileStatement):
+        cond_str = _ts_seam_expr(stmt.condition, member_vars, locals_set, fabric_names, adts)
+        body_lines = [
+            _ts_seam_stmt(s, member_vars, indent + 4, local_vars=set(locals_set), fabric_names=fabric_names, bound_stitch=bound_stitch, adts=adts)
+            for s in stmt.body
+        ]
+        body_str = "\n".join(body_lines)
+        return f"{spacing}while ({cond_str}) {{\n{body_str}\n{spacing}}}"
+    if isinstance(stmt, SeamIfStatement):
+        cond_str = _ts_seam_expr(stmt.condition, member_vars, locals_set, fabric_names, adts)
+        then_lines = [
+            _ts_seam_stmt(s, member_vars, indent + 4, local_vars=set(locals_set), fabric_names=fabric_names, bound_stitch=bound_stitch, adts=adts)
+            for s in stmt.then_body
+        ]
+        out = f"{spacing}if ({cond_str}) {{\n" + "\n".join(then_lines) + f"\n{spacing}}}"
+        if stmt.else_body:
+            else_lines = [
+                _ts_seam_stmt(s, member_vars, indent + 4, local_vars=set(locals_set), fabric_names=fabric_names, bound_stitch=bound_stitch, adts=adts)
+                for s in stmt.else_body
+            ]
+            out += " else {\n" + "\n".join(else_lines) + f"\n{spacing}}}"
+        return out
+    if isinstance(stmt, SeamMatchStatement):
+        subj_str = _ts_seam_expr(stmt.subject, member_vars, locals_set, fabric_names, adts)
+        stitch_items = {it.name: it for it in bound_stitch.items} if bound_stitch is not None else {}
+        lines = [f"{spacing}switch ({subj_str}.type) {{"]
+        has_wildcard = False
+        for arm in stmt.arms:
+            if arm.pattern_kind == "wildcard":
+                has_wildcard = True
+                arm_locals = set(locals_set)
+                arm_body = "\n".join(
+                    _ts_seam_stmt(s, member_vars, indent + 4, local_vars=arm_locals, fabric_names=fabric_names, bound_stitch=bound_stitch, adts=adts)
+                    for s in arm.body
+                )
+                lines.append(f"{spacing}  default: {{\n{arm_body}\n{spacing}    break;\n{spacing}  }}")
+            else:
+                vname = arm.name or ""
+                arm_locals = set(locals_set)
+                bind_lines: list[str] = []
+                item_def = stitch_items.get(vname)
+                if item_def is not None:
+                    for bname, pdef in zip(arm.bindings, item_def.params):
+                        arm_locals.add(bname)
+                        bind_lines.append(f"{spacing}    const {bname} = {subj_str}.{pdef.name};")
+                arm_body_lines = bind_lines + [
+                    _ts_seam_stmt(s, member_vars, indent + 4, local_vars=arm_locals, fabric_names=fabric_names, bound_stitch=bound_stitch, adts=adts)
+                    for s in arm.body
+                ]
+                arm_body = "\n".join(arm_body_lines)
+                lines.append(f'{spacing}  case "{vname}": {{\n{arm_body}\n{spacing}    break;\n{spacing}  }}')
+        if not has_wildcard:
+            lines.append(
+                f'{spacing}  default: {{\n{spacing}    const _exhaustive: never = {subj_str};\n'
+                f'{spacing}    throw new HttpError(400, "UNKNOWN_STITCH_EVENT");\n{spacing}  }}'
+            )
+        lines.append(f"{spacing}}}")
+        return "\n".join(lines)
+    if isinstance(stmt, SeamAssignStatement):
+        val_str = _ts_seam_expr(stmt.value, member_vars, locals_set, fabric_names, adts)
+        target_prefix = "this." if (stmt.target in member_vars and stmt.target not in locals_set) else ""
+        return f"{spacing}{target_prefix}{stmt.target} {stmt.op} {val_str};"
+    if isinstance(stmt, InvokeStatement):
+        args_list = []
+        for name, value in stmt.args.items():
+            args_list.append(f"{name}: {_ts_seam_expr(value, member_vars, locals_set, fabric_names, adts)}")
+        args_str = ", ".join(args_list)
+        return f"{spacing}await {_router_name(stmt.contract)}Execute({{ {args_str} }});"
+    raise ValueError(f"unsupported seam statement {type(stmt).__name__}")
+
+
+def _emit_seam_decl(
+    seam: SeamDecl,
+    *,
+    stitches: dict[str, StitchDecl] | None = None,
+    fabric_names: set[str] | None = None,
+    adts: dict | None = None,
+) -> str:
+    member_vars = {param.name for param in seam.params}
+    constructor_params = []
+    for param in seam.params:
+        constructor_params.append(f"public {param.name}: {_ts_type(param.type_name)}")
+    constructor_str = ", ".join(constructor_params)
+
+    bound_stitch = stitches.get(seam.binds) if (stitches and seam.binds) else None
+    run_locals: set[str] = set()
+    body_lines = [
+        _ts_seam_stmt(stmt, member_vars, local_vars=run_locals, fabric_names=fabric_names, bound_stitch=bound_stitch, adts=adts)
+        for stmt in seam.body
+    ]
+    body_str = "\n".join(body_lines)
+
+    binds_str = f" // binds {seam.binds}" if seam.binds else ""
+    extra_methods = ""
+    runner_cls = ""
+
+    if seam.binds:
+        stitch_type = seam.binds
+        stitch_param = getattr(seam, "stitch_param", None) or "event"
+        stitch_body = getattr(seam, "on_stitch_body", []) or []
+        dispatch_locals = {stitch_param}
+        dispatch_lines = [
+            _ts_seam_stmt(
+                stmt,
+                member_vars,
+                local_vars=dispatch_locals,
+                fabric_names=fabric_names,
+                bound_stitch=bound_stitch,
+                adts=adts,
+            )
+            for stmt in stitch_body
+        ]
+        dispatch_body = "\n".join(dispatch_lines) if dispatch_lines else "    await this.run();"
+        extra_methods = f'''
+  public async dispatch({stitch_param}: {stitch_type}): Promise<void> {{
+{dispatch_body}
+  }}'''
+        runner_cls = f'''
+export class {seam.name}Runner {{
+  private listeners: Array<(event: {stitch_type}) => void> = [];
+  public readonly seam: {seam.name};
+
+  constructor({constructor_str}) {{
+    this.seam = new {seam.name}({", ".join(p.name for p in seam.params)});
+  }}
+
+  public subscribe(listener: (event: {stitch_type}) => void): () => void {{
+    this.listeners.push(listener);
+    return () => {{
+      this.listeners = this.listeners.filter((fn) => fn !== listener);
+    }};
+  }}
+
+  public async send(event: {stitch_type}): Promise<void> {{
+    await this.seam.dispatch(event);
+    for (const listener of this.listeners) listener(event);
+  }}
+}}
+'''
+
+    return f'''export class {seam.name} {{{binds_str}
+  constructor({constructor_str}) {{}}
+
+  public async run(): Promise<void> {{
+{body_str}
+  }}{extra_methods}
+}}
+{runner_cls}'''
+
+
+def _emit_forge_joints_for_system(system: System) -> list[str]:
+    joints = getattr(system, "forge_joints", [])
+    if not joints:
+        return []
+    records = {rec.name: rec for rec in getattr(system, "records", [])}
+    out: list[str] = [
+        """type _ForgeWasmModule = {
+  exports: Record<string, (...args: bigint[]) => bigint>;
+  memory: WebAssembly.Memory;
+};
+function _loadForgeWasm(b64: string): _ForgeWasmModule {
+  const bytes = Buffer.from(b64, "base64");
+  const mod = new WebAssembly.Module(bytes);
+  const inst = new WebAssembly.Instance(mod);
+  return {
+    exports: inst.exports as unknown as Record<string, (...args: bigint[]) => bigint>,
+    memory: inst.exports.memory as WebAssembly.Memory,
+  };
+}
+function _forgeI64(v: number): bigint {
+  return BigInt(Math.trunc(v));
+}
+function _forgeToI64(v: number | boolean): bigint {
+  return typeof v === "boolean" ? (v ? 1n : 0n) : _forgeI64(v);
+}
+function _forgeBool(v: bigint): boolean {
+  return v !== 0n;
+}
+function _forgeNum(v: bigint): number {
+  const n = Number(v);
+  if (!Number.isSafeInteger(n)) {
+    throw new HttpError(400, "ARITHMETIC_OVERFLOW");
+  }
+  return n;
+}"""
+    ]
+    for joint in joints:
+        z_mod = getattr(joint, "resolved_z_module", None)
+        if z_mod is None:
+            continue
+        wasm_bytes = compile_forge_module(z_mod)
+        b64 = base64.b64encode(wasm_bytes).decode("ascii")
+        mod_var = f"_forge_{joint.name}_mod"
+        out.append(f'const {mod_var} = _loadForgeWasm("{b64}");')
+        for sig in joint.functions:
+            params_ts = ", ".join(f"{p.name}: {_ts_type(p.type_name)}" for p in sig.params)
+            ret_ts = _ts_type(sig.return_type)
+            fn_name = f"_forge_{joint.name}_{sig.name}"
+            has_composite_arg = any(
+                p.type_name in records or _unwrap_list(p.type_name) is not None
+                for p in sig.params
+            )
+            marshal_lines: list[str] = []
+            if has_composite_arg:
+                marshal_lines.append(f"  {mod_var}.exports.reset_heap();")
+            wasm_args: list[str] = []
+            for p in sig.params:
+                if p.type_name in records:
+                    rec = records[p.type_name]
+                    ptr_var = f"_ptr_{p.name}"
+                    view_var = f"_view_{p.name}"
+                    n_fields = len(rec.fields)
+                    marshal_lines.append(
+                        f"  const {ptr_var} = {mod_var}.exports.alloc(BigInt({n_fields * 8}));"
+                    )
+                    marshal_lines.append(
+                        f"  const {view_var} = new BigInt64Array({mod_var}.memory.buffer);"
+                    )
+                    marshal_lines.append(
+                        f"  const _base_{p.name} = Number({ptr_var} >> 3n);"
+                    )
+                    for idx, fld in enumerate(rec.fields):
+                        marshal_lines.append(
+                            f"  {view_var}[_base_{p.name} + {idx}] = _forgeToI64({p.name}.{fld.name});"
+                        )
+                    wasm_args.append(ptr_var)
+                else:
+                    list_info = _unwrap_list(p.type_name)
+                    if list_info is not None:
+                        elem_t, _bound = list_info
+                        ptr_var = f"_ptr_{p.name}"
+                        len_var = f"_len_{p.name}"
+                        view_var = f"_view_{p.name}"
+                        marshal_lines.append(
+                            f"  const {len_var} = BigInt({p.name}.length);"
+                        )
+                        if elem_t in records:
+                            rec = records[elem_t]
+                            stride = len(rec.fields)
+                            marshal_lines.append(
+                                f"  const {ptr_var} = {p.name}.length > 0 ? {mod_var}.exports.alloc(BigInt({p.name}.length * {stride} * 8)) : 0n;"
+                            )
+                            marshal_lines.append(
+                                f"  const {view_var} = new BigInt64Array({mod_var}.memory.buffer);"
+                            )
+                            marshal_lines.append(
+                                f"  for (let _i = 0; _i < {p.name}.length; _i++) {{"
+                            )
+                            marshal_lines.append(
+                                f"    const _base = Number({ptr_var} >> 3n) + _i * {stride};"
+                            )
+                            for idx, fld in enumerate(rec.fields):
+                                marshal_lines.append(
+                                    f"    {view_var}[_base + {idx}] = _forgeToI64({p.name}[_i].{fld.name});"
+                                )
+                            marshal_lines.append("  }")
+                        else:
+                            marshal_lines.append(
+                                f"  const {ptr_var} = {p.name}.length > 0 ? {mod_var}.exports.alloc(BigInt({p.name}.length * 8)) : 0n;"
+                            )
+                            marshal_lines.append(
+                                f"  const {view_var} = new BigInt64Array({mod_var}.memory.buffer);"
+                            )
+                            marshal_lines.append(
+                                f"  for (let _i = 0; _i < {p.name}.length; _i++) {{"
+                            )
+                            marshal_lines.append(
+                                f"    {view_var}[Number({ptr_var} >> 3n) + _i] = _forgeToI64({p.name}[_i]);"
+                            )
+                            marshal_lines.append("  }")
+                        wasm_args.extend([ptr_var, len_var])
+                    else:
+                        wasm_args.append(f"_forgeToI64({p.name})")
+
+            args_bi = ", ".join(wasm_args)
+            unmarshal_lines: list[str] = []
+            if sig.return_type in records:
+                rec = records[sig.return_type]
+                unmarshal_lines.append(
+                    f"  const _retView = new BigInt64Array({mod_var}.memory.buffer);"
+                )
+                unmarshal_lines.append("  const _retBase = Number(raw >> 3n);")
+                field_inits = []
+                for idx, fld in enumerate(rec.fields):
+                    conv = (
+                        f"_forgeBool(_retView[_retBase + {idx}])"
+                        if fld.type_name == "Bool"
+                        else f"_forgeNum(_retView[_retBase + {idx}])"
+                    )
+                    field_inits.append(f"{fld.name}: {conv}")
+                unmarshal_lines.append(
+                    f"  const result: {ret_ts} = {{ {', '.join(field_inits)} }};"
+                )
+            elif sig.return_type == "Bool":
+                unmarshal_lines.append("  const result = _forgeBool(raw);")
+            else:
+                unmarshal_lines.append("  const result = _forgeNum(raw);")
+
+            marshal_body = "\n".join(marshal_lines)
+            if marshal_body:
+                marshal_body += "\n"
+            unmarshal_body = "\n".join(unmarshal_lines)
+
+            if getattr(sig, "is_unbounded", False):
+                env_names = {p.name: p.name for p in sig.params}
+                env_names["result"] = "result"
+                post_checks = []
+                for ens in sig.ensures:
+                    cond_ts = _ts_expr(ens, env_names, set())
+                    post_checks.append(
+                        f'  if (!({cond_ts})) throw new HttpError(500, "FORGE_POSTCONDITION_FAILED");'
+                    )
+                post_body = "\n".join(post_checks)
+                if post_body:
+                    post_body = "\n" + post_body
+                out.append(
+                    f"function {fn_name}({params_ts}): {ret_ts} {{\n"
+                    f"{marshal_body}"
+                    f"  let raw: bigint;\n"
+                    f"  try {{\n"
+                    f"    raw = {mod_var}.exports.{sig.name}({args_bi});\n"
+                    f"  }} catch {{\n"
+                    f'    throw new HttpError(500, "FORGE_FUEL_EXHAUSTED");\n'
+                    f"  }}\n"
+                    f"{unmarshal_body}{post_body}\n"
+                    f"  return result;\n"
+                    f"}}"
+                )
+            else:
+                out.append(
+                    f"function {fn_name}({params_ts}): {ret_ts} {{\n"
+                    f"{marshal_body}"
+                    f"  const raw = {mod_var}.exports.{sig.name}({args_bi});\n"
+                    f"{unmarshal_body}\n"
+                    f"  return result;\n"
+                    f"}}"
+                )
+    return out
+
+
+def _emit_fabrics_for_system(
+    system: System, emitted_helpers: set[str] | None = None
+) -> list[str]:
+    decls = [fd for fd in getattr(system, "fabric_decls", []) if fd.lang != "forge"]
+    if not decls:
+        return []
+    from skylang.fabrics import (
+        FABRIC_POOL_HELPER,
+        NATIVE_BRIDGE_HELPER,
+        PYTHON_BRIDGE_HELPER,
+        get_adapter,
+    )
+
+    records = {rec.name: rec for rec in getattr(system, "records", [])}
+    refinements = {rf.name: rf for rf in getattr(system, "refinements", [])}
+    helpers = emitted_helpers if emitted_helpers is not None else set()
+    out: list[str] = []
+    if "pool" not in helpers:
+        out.append(FABRIC_POOL_HELPER.strip())
+        helpers.add("pool")
+    for fd in decls:
+        if fd.lang == "python" and "python" not in helpers:
+            out.append(PYTHON_BRIDGE_HELPER.strip())
+            helpers.add("python")
+        elif fd.lang in {"native", "cpp", "rust", "go"} and "native" not in helpers:
+            out.append(NATIVE_BRIDGE_HELPER.strip())
+            helpers.add("native")
+        adapter = get_adapter(fd.lang)
+        meta = getattr(fd, "resolved_meta", None)
+        if adapter is not None and meta is not None:
+            bridge = adapter.emit_ts_bridge(fd, meta, records, refinements)
+            if bridge:
+                out.append(bridge)
+    return out
+
+
+def _emit_adt_decl(adt: ADTDecl, refinements: dict | None = None) -> str:
+    lines = [f"export type {adt.name} ="]
+    for v in adt.variants:
+        if v.fields:
+            fstr = "; ".join(f"{f.name}: {_ts_type(f.type_name, refinements)}" for f in v.fields)
+            lines.append(f'  | {{ tag: "{v.name}"; {fstr} }}')
+        else:
+            lines.append(f'  | {{ tag: "{v.name}" }}')
+    lines.append(";")
+    return "\n".join(lines)
+
+
+def _emit_records_for_system(system: System) -> list[str]:
+    refinements = {r.name: r for r in getattr(system, "refinements", [])}
+    out = [_emit_record_decl(rec, refinements) for rec in getattr(system, "records", [])]
+    out.extend(_emit_principal_decl(p, refinements) for p in getattr(system, "principals", []))
+    out.extend(_emit_adt_decl(a, refinements) for a in getattr(system, "adts", []))
+    return out
+
+
+def emit_typescript_router(
+    system: System,
+    contract_name: str = "Checkout",
+    transitions: TransitionProgram | None = None,
+) -> str:
+    """Emit a standalone router module for one contract."""
+    parts = (
+        _emit_records_for_system(system)
+        + _emit_forge_joints_for_system(system)
+        + _emit_fabrics_for_system(system)
+        + [_emit_router_body(system, contract_name, transitions)]
+    )
+    return TS_MODULE_PREAMBLE + "\n" + "\n".join(parts)
+
+
+def emit_typescript_system(
+    system: System, transitions: TransitionProgram | None = None
+) -> str:
+    """Emit one module holding every contract router in a system."""
+    if not (
+        system.contracts
+        or getattr(system, "queries", [])
+        or getattr(system, "workflows", [])
+        or system.stitches
+        or system.seams
+        or getattr(system, "fabric_decls", [])
+        or getattr(system, "records", [])
+        or getattr(system, "principals", [])
+    ):
+        return ""
+    return emit_typescript_program([system], transitions)
+
+
+def _emit_workflow_decl(wf: Any, refinements: dict | None = None, adts: dict | None = None) -> str:
+    fn_name = f"run{wf.name}Workflow"
+    input_iface = f"{wf.name}WorkflowInput"
+    fields_str = "; ".join(f"{p.name}: {_ts_type(p.type_name, refinements)}" for p in wf.params)
+    extract = "\n".join(f"  const {p.name} = input.{p.name};" for p in wf.params)
+    step_lines: list[str] = [
+        "  const runId = opts?.runId || randomUUID();",
+        "  const existingRun = await db('lx_workflow_runs').where({ run_id: runId }).first();",
+        "  if (existingRun && existingRun.status === 'completed') {",
+        "    const cSteps = typeof existingRun.completed_steps === 'string' ? JSON.parse(existingRun.completed_steps) : (existingRun.completed_steps || []);",
+        "    const cOuts = typeof existingRun.outcomes === 'string' ? JSON.parse(existingRun.outcomes) : (existingRun.outcomes || {});",
+        "    return { ok: true, runId, status: 'completed', completedSteps: cSteps, outcomes: cOuts };",
+        "  }",
+        "  if (!existingRun) {",
+        "    await db('lx_workflow_runs').insert({",
+        "      run_id: runId,",
+        f"      workflow_name: {json.dumps(wf.name)},",
+        "      input_json: JSON.stringify(input),",
+        "      status: 'running',",
+        "      completed_steps: JSON.stringify([]),",
+        "      outcomes: JSON.stringify({}),",
+        "    });",
+        "  } else {",
+        "    await db('lx_workflow_runs').where({ run_id: runId }).update({ status: 'running', error_code: null, updated_at: db.fn.now() });",
+        "  }",
+        "  const compensations: Array<{ stepIndex: number; fn: () => Promise<void> }> = [];",
+        "  const completedSteps: string[] = [];",
+        "  const outcomes: Record<string, string> = {};",
+        "  try {",
+    ]
+    for idx, st in enumerate(wf.steps):
+        args_js = ", ".join(
+            f"{k}: {_ts_expr(v, set(), set(), None, None, adts)}" for k, v in st.args.items()
+        )
+        res_var = f"_stepRes_{idx}"
+        ex_var = f"_existingStep_{idx}"
+        out_var = f"_stepOutcome_{idx}"
+        step_lines.extend(
+            [
+                f"    const {ex_var} = await db('lx_workflow_steps').where({{ run_id: runId, step_index: {idx} }}).first();",
+                f"    let {out_var}: string | null = null;",
+                f"    if ({ex_var} && {ex_var}.status === 'completed') {{",
+                f"      {out_var} = {ex_var}.outcome ? String({ex_var}.outcome) : null;",
+                f"      completedSteps.push({repr(st.name)});",
+                f"      if ({out_var}) outcomes[{repr(st.name)}] = {out_var};",
+                "    } else {",
+                f"      const {res_var} = await {_router_name(st.contract)}Execute({{ {args_js} }});",
+                f"      {out_var} = {res_var}?.body?.outcome ? String({res_var}.body.outcome) : null;",
+                f"      if ({ex_var}) {{",
+                f"        await db('lx_workflow_steps').where({{ run_id: runId, step_index: {idx} }}).update({{ status: 'completed', outcome: {out_var}, error_code: null, updated_at: db.fn.now() }});",
+                "      } else {",
+                f"        await db('lx_workflow_steps').insert({{ run_id: runId, step_index: {idx}, step_name: {repr(st.name)}, status: 'completed', outcome: {out_var} }});",
+                "      }",
+                f"      completedSteps.push({repr(st.name)});",
+                f"      if ({out_var}) outcomes[{repr(st.name)}] = {out_var};",
+                "      await db('lx_workflow_runs').where({ run_id: runId }).update({ completed_steps: JSON.stringify(completedSteps), outcomes: JSON.stringify(outcomes), updated_at: db.fn.now() });",
+                "    }",
+            ]
+        )
+        if st.compensate_contract is not None:
+            comp_js = ", ".join(
+                f"{k}: {_ts_expr(v, set(), set(), None, None, adts)}"
+                for k, v in st.compensate_args.items()
+            )
+            step_lines.append(
+                f"    compensations.push({{ stepIndex: {idx}, fn: async () => {{ await {_router_name(st.compensate_contract)}Execute({{ {comp_js} }}); }} }});"
+            )
+        step_lines.append(
+            f"    if (!{ex_var} && opts?.crashAfterStep === {json.dumps(st.name)}) throw new HttpError(503, 'WORKFLOW_CRASH_SIMULATED');"
+        )
+        routes = list(getattr(st, "outcome_routes", []))
+        if routes:
+            r_idx = 1000 + idx
+            rex_var = f"_existingRoute_{idx}"
+            step_lines.extend(
+                [
+                    f"    const {rex_var} = await db('lx_workflow_steps').where({{ run_id: runId, step_index: {r_idx} }}).first();",
+                    f"    if ({rex_var} && {rex_var}.status === 'completed') {{",
+                    f"      if ({out_var}) completedSteps.push({repr(st.name)} + ':' + {out_var});",
+                    "    } else {",
+                    f"      switch ({out_var}) {{",
+                ]
+            )
+            for rt in routes:
+                r_args_js = ", ".join(
+                    f"{k}: {_ts_expr(v, set(), set(), None, None, adts)}" for k, v in rt.args.items()
+                )
+                step_lines.extend(
+                    [
+                        f"        case {json.dumps(rt.outcome)}: {{",
+                        f"          await {_router_name(rt.contract)}Execute({{ {r_args_js} }});",
+                        f"          if ({rex_var}) {{",
+                        f"            await db('lx_workflow_steps').where({{ run_id: runId, step_index: {r_idx} }}).update({{ status: 'completed', outcome: {out_var}, error_code: null, updated_at: db.fn.now() }});",
+                        "          } else {",
+                        f"            await db('lx_workflow_steps').insert({{ run_id: runId, step_index: {r_idx}, step_name: {repr(st.name + ':route')}, status: 'completed', outcome: {out_var} }});",
+                        "          }",
+                        f"          completedSteps.push({repr(st.name + ':' + rt.outcome)});",
+                        "          await db('lx_workflow_runs').where({ run_id: runId }).update({ completed_steps: JSON.stringify(completedSteps), outcomes: JSON.stringify(outcomes), updated_at: db.fn.now() });",
+                        "          break;",
+                        "        }",
+                    ]
+                )
+            step_lines.extend(
+                [
+                    '        default: throw new HttpError(500, "UNHANDLED_OUTCOME");',
+                    "      }",
+                    "    }",
+                ]
+            )
+    step_lines.extend(
+        [
+            "    await db('lx_workflow_runs').where({ run_id: runId }).update({ status: 'completed', completed_steps: JSON.stringify(completedSteps), outcomes: JSON.stringify(outcomes), updated_at: db.fn.now() });",
+            "    return { ok: true, runId, status: 'completed', completedSteps, outcomes };",
+            "  } catch (err: any) {",
+            "    if (err instanceof HttpError && err.code === 'WORKFLOW_CRASH_SIMULATED') {",
+            "      throw err;",
+            "    }",
+            "    await db('lx_workflow_runs').where({ run_id: runId }).update({ status: 'compensating', updated_at: db.fn.now() });",
+            "    for (let i = compensations.length - 1; i >= 0; i--) {",
+            "      await compensations[i].fn();",
+            "      await db('lx_workflow_steps').where({ run_id: runId, step_index: compensations[i].stepIndex }).update({ status: 'compensated', updated_at: db.fn.now() });",
+            "    }",
+            "    const errCode = String(err?.code || err?.message || 'WORKFLOW_FAILED');",
+            "    await db('lx_workflow_runs').where({ run_id: runId }).update({ status: 'compensated', error_code: errCode, updated_at: db.fn.now() });",
+            "    throw err;",
+            "  }",
+        ]
+    )
+    body = "\n".join(step_lines)
+    return (
+        f"export interface {input_iface} {{ {fields_str}; }}\n"
+        f"export async function {fn_name}(input: {input_iface}, opts?: {{ runId?: string; crashAfterStep?: string }}): Promise<{{ ok: boolean; runId: string; status: string; completedSteps: string[]; outcomes: Record<string, string> }}> {{\n"
+        f"{extract}\n{body}\n}}\n"
+    )
+
+
+def _emit_workflow_resume_helper(workflows: list[Any]) -> str:
+    if not workflows:
+        return ""
+    cases = "\n".join(
+        f"      case {json.dumps(wf.name)}: await run{wf.name}Workflow(parsedInput, {{ runId: row.run_id }}); completed++; break;"
+        for wf in workflows
+    )
+    return f"""
+export async function resumePendingWorkflows(
+  limit = 50,
+  opts: {{ workerId?: string; leaseMs?: number }} = {{}}
+): Promise<{{ resumed: number; completed: number; compensated: number }}> {{
+  const workerId = opts.workerId || process.env.WORKER_ID || `w-${{process.pid}}`;
+  const leaseMs = Math.max(1000, Number(opts.leaseMs ?? 30000));
+  let claimed: Array<Record<string, any>> = [];
+  const isPg = Boolean((db as any)?.client?.config?.client) && typeof (db as any).raw === "function";
+  if (isPg) {{
+    claimed = await db.transaction(async (trx: any) => {{
+      const sel = await trx.raw(
+        `SELECT * FROM lx_workflow_runs
+         WHERE status = 'running' AND (locked_until IS NULL OR locked_until < now())
+         ORDER BY created_at ASC
+         LIMIT ?
+         FOR UPDATE SKIP LOCKED`,
+        [limit]
+      );
+      const rows = sel?.rows ?? [];
+      if (!rows.length) return [];
+      const ids = rows.map((r: any) => r.run_id);
+      await trx("lx_workflow_runs")
+        .whereIn("run_id", ids)
+        .update({{
+          locked_by: workerId,
+          locked_until: trx.raw("now() + (? * interval '1 millisecond')", [leaseMs]),
+          updated_at: trx.fn.now(),
+        }});
+      return rows;
+    }});
+  }} else {{
+    const nowMs = Date.now();
+    const candidates = await db("lx_workflow_runs").where({{ status: "running" }}).orderBy("created_at", "asc").limit(limit);
+    for (const row of candidates) {{
+      if (row.locked_until && Number(row.locked_until) > nowMs) continue;
+      await db("lx_workflow_runs").where({{ run_id: row.run_id }}).update({{ locked_by: workerId, locked_until: nowMs + leaseMs }});
+      claimed.push(row);
+    }}
+  }}
+  let resumed = 0;
+  let completed = 0;
+  let compensated = 0;
+  for (const row of claimed) {{
+    resumed++;
+    const parsedInput = typeof row.input_json === "string" ? JSON.parse(row.input_json) : row.input_json;
+    try {{
+      switch (row.workflow_name) {{
+{cases}
+      }}
+    }} catch {{
+      compensated++;
+    }} finally {{
+      try {{
+        await db("lx_workflow_runs").where({{ run_id: row.run_id }}).update({{ locked_by: null, locked_until: null }});
+      }} catch {{}}
+    }}
+  }}
+  return {{ resumed, completed, compensated }};
+}}
+"""
+
+
+def emit_typescript_program(
+    systems: list[System], transitions: TransitionProgram | None = None
+) -> str:
+    """Emit one module for many systems so shared helpers are declared once."""
+    bodies = []
+    seen_routers: dict[str, str] = {}
+    emitted_fabric_helpers: set[str] = set()
+    for system in systems:
+        bodies.extend(_emit_records_for_system(system))
+        bodies.extend(_emit_forge_joints_for_system(system))
+        bodies.extend(_emit_fabrics_for_system(system, emitted_fabric_helpers))
+        stitch_map = {st.name: st for st in system.stitches}
+        sys_fabric_names = {fd.name for fd in getattr(system, "fabric_decls", []) if fd.lang != "forge"}
+        for stitch in system.stitches:
+            bodies.append(_emit_stitch_decl(stitch))
+        sys_adts = {a.name: a for a in getattr(system, "adts", [])}
+        for seam in system.seams:
+            bodies.append(_emit_seam_decl(seam, stitches=stitch_map, fabric_names=sys_fabric_names, adts=sys_adts))
+        for contract in system.contracts:
+            router = _router_name(contract.name)
+            if router in seen_routers:
+                raise ValueError(
+                    f"contract {system.name}.{contract.name} collides with "
+                    f"{seen_routers[router]} on router export {router}"
+                )
+            seen_routers[router] = f"{system.name}.{contract.name}"
+            bodies.append(_emit_router_body(system, contract.name, transitions))
+        for query in getattr(system, "queries", []):
+            router = _router_name(query.name)
+            if router in seen_routers:
+                raise ValueError(
+                    f"query {system.name}.{query.name} collides with "
+                    f"{seen_routers[router]} on router export {router}"
+                )
+            seen_routers[router] = f"{system.name}.{query.name}"
+            bodies.append(_emit_router_body(system, query.name, transitions, is_query=True))
+        sys_refs = {r.name: r for r in getattr(system, "refinements", [])}
+        sys_wfs = list(getattr(system, "workflows", []))
+        for wf in sys_wfs:
+            bodies.append(_emit_workflow_decl(wf, sys_refs, sys_adts))
+        if sys_wfs:
+            bodies.append(_emit_workflow_resume_helper(sys_wfs))
+    if not bodies:
+        return ""
+    return TS_MODULE_PREAMBLE + "\n" + "\n".join(bodies)
+
+
+def emit_outbox_dispatcher(system: System, transitions: TransitionProgram) -> str:
+    streams = sorted(
+        {
+            access.resource
+            for transition in transitions.transitions
+            if transition.system == system.name
+            for access in transition.emits
+        }
+    )
+    if not streams:
+        return ""
+    return '''import { db, eventQueue } from "./infrastructure";
+
+// Delivery is at-least-once: a crash after send and before mark can redeliver.
+// Every consumer must persistently deduplicate by the stable message eventId.
+export async function dispatchOutboxBatch(limit = 100): Promise<number> {
+  const rows = await db.transaction(async (trx) => {
+    const selected = await trx("lx_outbox")
+      .whereNull("dispatched_at")
+      .andWhere(builder => builder.whereNull("dispatching_at")
+        .orWhere("dispatching_at", "<", trx.raw("now() - interval '5 minutes'")))
+      .orderBy("created_at")
+      .forUpdate()
+      .skipLocked()
+      .limit(limit);
+    if (selected.length) {
+      await trx("lx_outbox").whereIn("event_id", selected.map(row => row.event_id))
+        .update({
+          dispatching_at: trx.fn.now(),
+          attempts: trx.raw("attempts + 1")
+        });
+    }
+    return selected;
+  });
+
+  for (const row of rows) {
+    await eventQueue.send({ ...row.payload, eventId: row.event_id });
+    await db("lx_outbox").where({ event_id: row.event_id }).whereNull("dispatched_at")
+      .update({ dispatched_at: db.fn.now(), dispatching_at: null });
+  }
+  return rows.length;
+}
+'''
+
+
+def emit_terraform(system: System) -> str:
+    lines = []
+    for store in system.stores:
+        lines.append(
+            f'''resource "aws_db_instance" "{store.name.lower()}" {{
+  allocated_storage    = 20
+  engine               = "postgres"
+  engine_version       = "15"
+  instance_class       = "db.t4g.micro"
+  db_name              = "{store.name}"
+  skip_final_snapshot  = true
+}}
+'''
+        )
+    for stream in system.streams:
+        lines.append(
+            f'''resource "aws_sqs_queue" "{stream.name.lower()}" {{
+  name                      = "{stream.name}"
+  message_retention_seconds = 86400
+}}
+'''
+        )
+    return "\n".join(lines)

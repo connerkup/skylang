@@ -1,0 +1,502 @@
+//! Zero-dependency native Rust Loom parser, E3 constructive prover, and LSP server.
+
+pub mod ast;
+pub mod constructive;
+pub mod contract_ir;
+pub mod lsp;
+pub mod parser;
+pub mod summary;
+
+#[cfg(test)]
+mod tests {
+    use skylang_e3::certificate::verify_proof_certificate;
+
+    use crate::constructive::verify_program_constructive;
+    use crate::parser::parse_source;
+
+    #[test]
+    fn native_parse_and_constructive_e3_roundtrip() {
+        let src = r#"
+system WalletApp:
+  dof: 1
+  entity Wallet:
+    id: UUID
+    balance: Quantity
+    invariant nonneg: balance >= 0
+  store Db: Relational<Wallet>
+
+  contract Credit(id: UUID, amount: Quantity):
+    guarantee: Atomic
+    require amount >= 1 else "BAD_AMT"
+    require amount <= 1000 else "BIG_AMT"
+    w = Db.get(Wallet, id) else "NF"
+    require w.balance <= 1000000 else "CAP"
+    w.balance = w.balance + amount
+    Db.save(w)
+"#;
+        let prog = parse_source(src).expect("should parse");
+        let rep = verify_program_constructive(&prog);
+        assert!(rep.passed, "expected E3 pass, got {:?}", rep.diagnostics);
+        let cert = rep.proof_certificate.expect("certificate emitted");
+        let ir = crate::contract_ir::contract_ir(&prog);
+        let chk = verify_proof_certificate(&cert, true, ir.as_ref());
+        assert!(chk.ok, "certificate check failed: {}", chk.reason);
+    }
+
+    #[test]
+    fn native_e3_catches_underflow() {
+        let src = r#"
+system WalletApp {
+  dof: 1
+  entity Wallet {
+    id: UUID
+    balance: Quantity
+    invariant nonneg: balance >= 0
+  }
+  store Db: Relational<Wallet>
+
+  contract UnsafeDebit(id: UUID, amount: Quantity) {
+    guarantee: Atomic
+    onExecute {
+      w = Db.get(Wallet, id) else reject("NF")
+      w.balance = w.balance - amount
+      Db.save(w)
+    }
+  }
+}
+"#;
+        let prog = parse_source(src).expect("should parse");
+        let rep = verify_program_constructive(&prog);
+        assert!(!rep.passed, "expected E3 failure for unguarded subtraction");
+        assert!(rep.halted);
+    }
+
+    // v1.3-1b: unknown declarations must not close the enclosing block or pass silently.
+    #[test]
+    fn unsupported_indent_members_fail_closed_without_swallowing_the_system() {
+        let src = r#"
+system Shop:
+  dof: 1
+  seam Pricing(amount: Quantity):
+    binds: Quote
+    guarantee: Idempotent
+
+  stitch Feeds:
+    | Price(amount: Quantity)
+    | Halt
+
+  workflow Fulfil(orderId: UUID):
+    step reserve: Noop(orderId)
+
+  entity Order:
+    id: UUID
+    units: Quantity
+    invariant pos: units >= 1
+
+  store Db: Relational<Order>
+"#;
+        let prog = parse_source(src).expect("should parse");
+        let sys = &prog.systems[0];
+        assert_eq!(sys.entities.len(), 1, "entity after unknown members must still be parsed");
+        assert_eq!(sys.stores.len(), 1);
+        assert_eq!(sys.workflows, vec!["Fulfil".to_string()]);
+        let kinds: Vec<&str> = prog.unsupported.iter().map(|u| u.construct.as_str()).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "system member `seam` is outside the native (Rust/Wasm) subset",
+                "system member `stitch` is outside the native (Rust/Wasm) subset",
+            ]
+        );
+        assert_eq!(prog.unsupported[1].span.line, 8);
+
+        let rep = verify_program_constructive(&prog);
+        assert!(!rep.passed && rep.halted);
+        assert!(rep.proof_certificate.is_none());
+        assert!(rep.diagnostics.iter().all(|d| d.code == "LXE303"));
+        assert_eq!(rep.diagnostics.len(), 2);
+    }
+
+    #[test]
+    fn unsupported_brace_and_top_level_members_fail_closed() {
+        let src = r#"
+system Shop {
+  stream Events: Outbox<Order>
+  entity Order {
+    id: UUID
+    units: Int
+    invariant pos: units >= 0
+  }
+  store Db: Relational<Order>
+}
+fabrics {
+  python: "./py"
+}
+"#;
+        let prog = parse_source(src).expect("should parse");
+        assert_eq!(prog.systems[0].entities.len(), 1);
+        let kinds: Vec<&str> = prog.unsupported.iter().map(|u| u.construct.as_str()).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "system member `stream` is outside the native (Rust/Wasm) subset",
+                "top-level `fabrics` is outside the native (Rust/Wasm) subset",
+            ]
+        );
+        let rep = verify_program_constructive(&prog);
+        assert!(!rep.passed);
+    }
+
+    // v1.3-3: declarations. Type-only declarations are modelled and do not block a pass;
+    // declarations that carry proof obligations are parsed but fail closed (LXE303).
+    const DECLS_BRACE: &str = r#"
+system Shop refines ShopSpec {
+  record Line { units: Int, weight: Int }
+  type Tier = | Standard(fee: Int) | Express(fee: Int, rush: Bool) | Pickup
+  def fee(t: Tier) -> Int { 0 }
+  entity Order {
+    id: UUID
+    owner: ref<Order>
+    units: Int
+    status: Enum(Open, Closed)
+    unique (id, units)
+    index (status)
+    invariant pos: units >= 0
+  }
+  store Db: Relational<Order>
+  contract Touch(id: UUID) {
+    guarantee: Atomic
+    onExecute {
+      o = Db.get(Order, id) else reject("NF")
+      Db.save(o)
+    }
+  }
+}
+"#;
+
+    #[test]
+    fn type_only_declarations_are_modelled_and_still_pass() {
+        let prog = parse_source(DECLS_BRACE).expect("parse");
+        let sys = &prog.systems[0];
+        assert_eq!(sys.refines.as_deref(), Some("ShopSpec"));
+        assert_eq!(sys.records[0].name, "Line");
+        assert_eq!(sys.records[0].fields.len(), 2);
+        let variants: Vec<(&str, usize)> = sys.adts[0].variants.iter().map(|(n, f)| (n.as_str(), f.len())).collect();
+        assert_eq!(variants, vec![("Standard", 1), ("Express", 2), ("Pickup", 0)]);
+        assert_eq!(sys.defs[0].name, "fee");
+        assert_eq!(sys.defs[0].return_type, "Int");
+        let ent = &sys.entities[0];
+        assert_eq!(ent.fields[1].type_name, "Ref<Order>");
+        assert_eq!(ent.uniques, vec![vec!["id".to_string(), "units".to_string()]]);
+        assert_eq!(ent.indexes, vec![vec!["status".to_string()]]);
+        assert!(prog.unsupported.is_empty(), "{:?}", prog.unsupported);
+        let rep = verify_program_constructive(&prog);
+        assert!(rep.passed, "{:?}", rep.diagnostics);
+    }
+
+    #[test]
+    fn obligation_bearing_declarations_parse_but_fail_closed() {
+        let src = r#"
+system Shop:
+  refine Pct: Int where self >= 0 && self <= 50
+
+  type Tier =
+    | Standard(fee: Int)
+    | Express(fee: Int)
+
+  def fee(t: Tier) -> Int:
+    match t { Standard(fee) => fee, Express(fee) => fee }
+
+  entity Order:
+    id: UUID
+    status: Enum(Open, Shipped, Closed)
+    transitions status:
+      Open -> Shipped | Closed
+      Shipped -> Closed
+    invariant ok: true
+
+  store Db: Relational<Order>
+  policy owner_only on Order.status: actor.id == row.id
+  relation same_org on Order(id -> Order):
+    row.id == id.id
+  query Open(limit: Int) -> List<Order, 16>:
+    return Db.where(Order, status == Open, limit: 16)
+
+transition V1toV2(from: Shop, to: Shop):
+  onMigrate:
+    for each Order o:
+      o.status = Open
+"#;
+        let prog = parse_source(src).expect("parse");
+        let sys = &prog.systems[0];
+        assert_eq!(sys.refinements[0].name, "Pct");
+        assert_eq!(sys.adts[0].variants.len(), 2);
+        assert_eq!(sys.defs[0].name, "fee");
+        assert_eq!(sys.entities.len(), 1, "indented members must not swallow the system");
+        let st = &sys.entities[0].transitions[0];
+        assert_eq!(st.field, "status");
+        assert_eq!(
+            st.rules,
+            vec![
+                ("Open".to_string(), vec!["Shipped".to_string(), "Closed".to_string()]),
+                ("Shipped".to_string(), vec!["Closed".to_string()]),
+            ]
+        );
+        assert_eq!(sys.policies[0].field.as_deref(), Some("status"));
+        assert_eq!(sys.relations[0].bindings, vec![("id".to_string(), "Order".to_string())]);
+        assert_eq!(sys.queries, vec!["Open".to_string()]);
+        assert_eq!(prog.transitions, vec!["V1toV2".to_string()]);
+
+        let kinds: Vec<&str> = prog.unsupported.iter().map(|u| u.construct.as_str()).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "relation `same_org` is verified only by the Python compiler",
+                "query `Open` is verified only by the Python compiler",
+                "migration `transition V1toV2` is verified only by the Python compiler",
+            ]
+        );
+        let rep = verify_program_constructive(&prog);
+        assert!(!rep.passed && rep.halted);
+        assert_eq!(rep.diagnostics.len(), 3);
+        assert!(rep.diagnostics.iter().all(|d| d.code == "LXE303"));
+    }
+
+    // v1.3-2: lexer and continuation.
+    #[test]
+    fn decimal_literals_are_exact_and_ranges_are_not_decimals() {
+        use crate::ast::Expr;
+        let src = "system S {\n  entity A {\n    id: UUID\n    price: Currency(USD)\n    xs: List<Int, 1..32>\n    invariant p: price >= 100000.00\n  }\n}\n";
+        let prog = parse_source(src).expect("parse");
+        let ent = &prog.systems[0].entities[0];
+        assert_eq!(ent.fields.len(), 3);
+        assert!(ent.fields[2].type_name.starts_with("List<Int"), "{}", ent.fields[2].type_name);
+        assert!(!ent.fields[2].type_name.contains("1.3"), "`1..32` must not lex as a decimal");
+        match &ent.invariants[0].expr {
+            Expr::Binary(_, op, r) => {
+                assert_eq!(op, ">=");
+                assert!(matches!(&**r, Expr::DecimalLit(d) if d == "100000.00"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn multi_line_params_and_construction_are_one_logical_line() {
+        let src = r#"
+system Shop {
+  entity Order {
+    id: UUID
+    units: Int
+    invariant pos: units >= 0
+  }
+  store Db: Relational<Order>
+  contract Place(
+    orderId: UUID,
+    units: Int
+  ) {
+    guarantee: Atomic
+    onExecute {
+      ensure units >= 1 && units <= 10 else reject("U")
+      o = Order(
+        id: orderId,
+        units: units,
+      )
+      Db.save(o)
+    }
+  }
+}
+"#;
+        let prog = parse_source(src).expect("parse");
+        let con = &prog.systems[0].contracts[0];
+        assert_eq!(con.params.len(), 2);
+        assert!(con.body.iter().any(|s| matches!(s, crate::ast::Stmt::Construct { entity, .. } if entity == "Order")));
+        assert!(con.body.iter().any(|s| matches!(s, crate::ast::Stmt::Save { .. })));
+    }
+
+    #[test]
+    fn unknown_block_statements_skip_balanced_and_defer_to_z3() {
+        let src = r#"
+system Shop {
+  entity Acct {
+    id: UUID
+    total: Int
+    invariant nonneg: total >= 0
+  }
+  store Db: Relational<Acct>
+  contract Sum(id: UUID) {
+    guarantee: Atomic
+    onExecute {
+      a = Db.get(Acct, id) else reject("NF")
+      for line in lines {
+        set a.total += 1
+      }
+      Db.save(a)
+    }
+  }
+  contract After(id: UUID) {
+    guarantee: Atomic
+    onExecute {
+      a = Db.get(Acct, id) else reject("NF")
+      Db.save(a)
+    }
+  }
+}
+"#;
+        let prog = parse_source(src).expect("parse");
+        assert_eq!(prog.systems[0].contracts.len(), 2, "for-body brace must not end the contract");
+        assert!(prog.unsupported.is_empty());
+        let rep = verify_program_constructive(&prog);
+        assert!(!rep.passed, "a skipped `for` must never pass");
+    }
+
+    #[test]
+    fn stray_top_level_closer_terminates() {
+        let prog = parse_source("system S {\n  entity A {\n    id: UUID\n  }\n}\n}\n").expect("parse");
+        assert_eq!(prog.systems.len(), 1);
+        assert!(!prog.unsupported.is_empty());
+        assert!(!verify_program_constructive(&prog).passed);
+    }
+
+    // v1.3-4a: numeric bounds must match the Python numeric tower
+    // (src/skylang/loom/semantics/numeric.py), which matches the emitted SQL/TS types.
+    fn passes(src: &str) -> bool {
+        verify_program_constructive(&parse_source(src).expect("parse")).passed
+    }
+
+    #[test]
+    fn quantity_parameters_may_be_negative() {
+        // Python: Quantity is +/-(2^53-1). Assuming >= 0 would "prove" this unsound credit.
+        let src = r#"
+system W {
+  entity Wallet {
+    id: UUID
+    b: Quantity
+    invariant nonneg: b >= 0
+  }
+  store Db: Relational<Wallet>
+  contract Adjust(id: UUID, amount: Quantity) {
+    guarantee: Atomic
+    onExecute {
+      w = Db.get(Wallet, id) else reject("NF")
+      ensure w.b <= 1000000 else reject("CAP")
+      ensure amount <= 1000 else reject("AMT")
+      w.b = w.b + amount
+      Db.save(w)
+    }
+  }
+}
+"#;
+        // Bounded above only: no overflow either way, so the verdict hinges on whether
+        // Quantity is assumed non-negative.
+        assert!(!passes(src), "a negative Quantity amount can break b >= 0");
+        let guarded = src.replace("ensure amount <= 1000", "ensure amount >= 0 && amount <= 1000");
+        assert!(passes(&guarded), "guarded version must still be certified");
+    }
+
+    #[test]
+    fn int_is_postgres_int4() {
+        // 4 * 1_000_000_000 exceeds INT (2^31 - 1) even though it fits in i64.
+        let src = r#"
+system C {
+  entity Counter {
+    id: UUID
+    x: Int
+    invariant nonneg: x >= 0
+  }
+  store Db: Relational<Counter>
+  contract Scale(id: UUID, a: Int) {
+    guarantee: Atomic
+    onExecute {
+      ensure a >= 0 && a <= 1000000000 else reject("A")
+      c = Db.get(Counter, id) else reject("NF")
+      c.x = a * 4
+      Db.save(c)
+    }
+  }
+}
+"#;
+        assert!(!passes(src), "a * 4 overflows Postgres INT");
+        assert!(passes(&src.replace("a <= 1000000000", "a <= 500000000")));
+    }
+
+    #[test]
+    fn currency_is_numeric_12_2_in_minor_units() {
+        use crate::constructive::type_bounds;
+        let max = 10_i128.pow(12) - 1;
+        assert_eq!(type_bounds("Currency(USD)"), Some((Some(-max), Some(max))));
+        assert_eq!(type_bounds("Quantity"), Some((Some(-(2_i128.pow(53) - 1)), Some(2_i128.pow(53) - 1))));
+        assert_eq!(type_bounds("Int"), Some((Some(-(2_i128.pow(31))), Some(2_i128.pow(31) - 1))));
+        assert_eq!(type_bounds("Timestamp"), Some((Some(0), Some(253_402_300_799_999))));
+    }
+
+    #[test]
+    fn unmodelled_state_machine_and_policy_obligations_fail_closed() {
+        // Mirrors tests/test_e3_fail_closed_unmodelled.py: these obligations must appear as
+        // needs_z3, never be dropped. (`nonneg` is needs_z3 because the enum assignment is outside
+        // Tier 1; Python agrees exactly on this source.)
+        let src = r#"
+system S {
+  principal Actor {
+    id: UUID
+    orgId: UUID
+  }
+  entity Lot {
+    id: UUID
+    orgId: UUID
+    n: Quantity
+    status: Enum(Quarantined, Cleared, Rejected)
+    transitions status {
+      Quarantined -> Cleared | Rejected
+    }
+    invariant nonneg: n >= 0
+  }
+  store Db: Relational<Lot>
+  policy tenant on Lot: actor.orgId == row.orgId
+  contract Reopen(actor: Actor, id: UUID) {
+    guarantee: Atomic
+    onExecute {
+      lot = Db.get(Lot, id) else reject("NF")
+      lot.status = Quarantined
+      lot.n = 1
+      Db.save(lot)
+    }
+  }
+}
+"#;
+        let report = verify_program_constructive(&parse_source(src).expect("parse"));
+        assert!(!report.passed);
+        let got: Vec<(String, String)> = report
+            .obligations
+            .iter()
+            .map(|o| (o.invariant.clone(), o.status.clone()))
+            .collect();
+        for want in [("transitions.status", "sat"), ("policy.tenant", "needs_z3"), ("nonneg", "unsat")] {
+            assert!(got.contains(&(want.0.to_string(), want.1.to_string())), "{want:?} missing from {got:?}");
+        }
+    }
+
+    #[test]
+    fn construction_keeps_named_field_values_and_none_is_a_literal() {
+        // Before: construction dropped every field value (fields: Vec::new()), so invariants of
+        // a constructed row were checked against type bounds only; `none` parsed as a name.
+        let src = "system S {\n  entity Lot {\n    id: UUID\n    n: Quantity\n    at: Optional<Timestamp>\n  }\n  store Db: Relational<Lot>\n  contract Make(id: UUID, q: Quantity) {\n    guarantee: Atomic\n    onExecute {\n      lot = Lot(id: id, n: q, at: none)\n      Db.save(lot)\n    }\n  }\n}\n";
+        let prog = parse_source(src).expect("parse");
+        let body = &prog.systems[0].contracts[0].body;
+        let crate::ast::Stmt::Construct { fields, .. } = &body[0] else {
+            panic!("expected construct, got {:?}", body[0]);
+        };
+        let names: Vec<&str> = fields.iter().map(|(n, _, _)| n.as_str()).collect();
+        assert_eq!(names, ["id", "n", "at"]);
+        assert!(matches!(fields[2].1, crate::ast::Expr::NullLit));
+    }
+
+    #[test]
+    fn negative_constructed_value_breaks_invariant_natively() {
+        let src = "system S {\n  entity Lot {\n    id: UUID\n    n: Quantity\n    invariant nonneg: n >= 0\n  }\n  store Db: Relational<Lot>\n  contract Make(id: UUID) {\n    guarantee: Atomic\n    onExecute {\n      lot = Lot(id: id, n: -5)\n      Db.save(lot)\n    }\n  }\n}\n";
+        let report = verify_program_constructive(&parse_source(src).expect("parse"));
+        assert!(!report.passed, "n: -5 must not satisfy n >= 0");
+        assert!(report.obligations.iter().any(|o| o.invariant == "nonneg" && o.status == "sat"));
+    }
+}
+

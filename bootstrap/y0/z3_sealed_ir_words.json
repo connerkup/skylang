@@ -1,0 +1,6 @@
+{
+  "fixture": "z_subset_add.z",
+  "declared_subset": "module + pub fn 2-param return a+b (no region/MMIO/asm)",
+  "magic": 12001,
+  "sealed_ir_words": [12001, 1, 1, 2, 1]
+}

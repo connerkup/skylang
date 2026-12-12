@@ -1,0 +1,19 @@
+{
+  "rung": "H-ret2f",
+  "kind": "lx-parser-f11",
+  "honesty": "Floor 11 lx_parser.ly driver + closed_loop_wedge_f11h.ly ASCII plants @ 1000000 AOT ELF. Run: tooling/skylang_hret2 f11 (no CPython). Python still AOT-rebuilds (prefer skylang-flex; Modal is x86_64 escape hatch). Not full language_x.lark / not CompCert.",
+  "subject": "bootstrap/y0/closed_loop_wedge_f11h.ly",
+  "entry_call": "parse_lx_fingerprint()",
+  "ascii_plant_base": 1000000,
+  "arch": "aarch64",
+  "pipeline_word_count": 1,
+  "host_fingerprint": 1111103,
+  "sha256_words": "1a20cb89b88d873a06669b9d4b339ac3e4c6d31f1de388f0e0219db2effb856c",
+  "sha256_elf": "c284f12d395a3231c611e7997702bf1dba10664788b170e871a8fa9ca54af000",
+  "sha256_lxb": "4a3a64c15405a98ec584e8a13c3428dadd4d1223f682959cb57e7f94bfbb7d81",
+  "elf_bytes": 3145848,
+  "lxb_bytes": 121232,
+  "expected_words": [
+    1111103
+  ]
+}

@@ -1,0 +1,18 @@
+{
+  "schema": "language_x.corpus.v0.1",
+  "kind": "pair",
+  "profile": "contract_baseline",
+  "system": "Probe",
+  "contract": "Adjust",
+  "note": "Renaming a reject code leaves the accept-path world set untouched, so classification is equivalent and the client-visible change is carried in the signature delta for policy to judge.",
+  "expect": {
+    "adjudicable": true,
+    "relation": "equivalent",
+    "signature_delta": {
+      "added": [],
+      "removed": [],
+      "reject_added": ["INVALID_QTY"],
+      "reject_removed": ["BAD_QTY"]
+    }
+  }
+}

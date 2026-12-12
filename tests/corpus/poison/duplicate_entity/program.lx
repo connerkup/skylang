@@ -1,0 +1,18 @@
+system Probe {
+  entity Item {
+    id: UUID
+    stock: Int
+  }
+  entity Item {
+    id: UUID
+    stock: Int
+  }
+  store Db: Relational<Item>
+  contract Adjust(requestId: UUID, itemId: UUID, qty: Int) {
+    guarantee: Atomic
+    onExecute {
+      item = Db.get(Item, itemId) else reject("MISSING")
+      Db.save(item)
+    }
+  }
+}

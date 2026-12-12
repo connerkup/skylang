@@ -1,0 +1,854 @@
+//! Tier 1 zero-Z3 constructive interval, difference-bound, and refinement checker in Rust.
+
+mod domain;
+mod predicates;
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use skylang_e3::certificate::{build_proof_certificate, MAX_CASES, TIER_CONSTRUCTION, TIER_REQUIRES_Z3};
+use skylang_e3::json::JsonValue;
+
+use crate::ast::{Contract, Entity, Expr, Policy, Principal, Program, Refinement, Stmt};
+
+pub use domain::{type_bounds, AbstractEnv, Interval};
+use domain::*;
+use predicates::*;
+
+#[allow(clippy::too_many_arguments)]
+fn exec_paths(
+    stmts: &[Stmt],
+    mut paths: Vec<AbstractEnv>,
+    entities: &BTreeMap<String, Entity>,
+    refs: &BTreeMap<String, Refinement>,
+    pols_by_ent: &BTreeMap<String, Vec<Policy>>,
+    actor: Option<&str>,
+    contract_name: &str,
+    bindings: &mut BTreeMap<String, String>,
+    needs_z3: &mut Vec<String>,
+    overflows: &mut Vec<String>,
+    trans_state: &mut BTreeMap<(String, String), TransState>,
+    pol_state: &mut BTreeMap<(String, String), PolState>,
+    ref_state: &mut BTreeMap<(String, String), RefState>,
+) -> Vec<AbstractEnv> {
+    for stmt in stmts {
+        let mut nxt = Vec::new();
+        for mut env in paths {
+            if env.unreachable {
+                continue;
+            }
+            match stmt {
+                Stmt::Lookup { binding, entity, .. } => {
+                    if let Some(ent) = entities.get(entity) {
+                        bindings.insert(binding.clone(), entity.clone());
+                        env.bindings.insert(binding.clone(), entity.clone());
+                        let seeded = entity_seed_env(ent, binding, true, refs);
+                        env.intervals.extend(seeded.intervals);
+                        env.var_types.extend(seeded.var_types);
+                        env.diffs.extend(seeded.diffs);
+                        env.enum_masks.extend(seeded.enum_masks);
+                        env.lookups.insert(binding.clone(), entity.clone());
+                        env.unreachable = env.unreachable || seeded.unreachable;
+                    }
+                    nxt.push(env);
+                }
+                Stmt::Ensure { condition, source, .. } => {
+                    let Ok(clauses) = split_bool_clauses(condition, true) else {
+                        needs_z3.push(source.clone());
+                        nxt.push(env);
+                        continue;
+                    };
+                    for cl in clauses {
+                        let mut r = env.clone();
+                        for (atom, tr_val) in cl {
+                            if !refine_env(atom, tr_val, &mut r, "", refs, "") {
+                                needs_z3.push(atom.to_source());
+                            }
+                        }
+                        if !r.unreachable {
+                            nxt.push(r);
+                        }
+                    }
+                }
+                Stmt::Let { binding, type_ref, value, source, .. } => {
+                    env.drop_key(binding);
+                    let ann = type_ref.as_deref().unwrap_or("");
+                    if !ann.is_empty() {
+                        env.var_types.insert(binding.clone(), ann.to_string());
+                    }
+                    let iv = eval_interval(value, &env, "", ann, refs, "", None);
+                    if let Some(v) = iv {
+                        env.intervals.insert(binding.clone(), v);
+                    } else if matches!(value, Expr::NullLit) {
+                        env.known_none.insert(binding.clone());
+                    } else if matches!(value, Expr::Call(_, _)) {
+                        needs_z3.push(source.clone());
+                    } else {
+                        env.intervals.remove(binding);
+                    }
+                    bind_sec_val(binding, value, &mut env);
+                    if let Some(r) = (!ann.is_empty()).then(|| refs.get(ann)).flatten() {
+                        check_ref(r, value, iv, &env, refs, contract_name, ref_state);
+                        refine_env(&r.predicate, true, &mut env, "", refs, binding);
+                    }
+                    nxt.push(env);
+                }
+                Stmt::Assign { target, op, value, source, .. } => {
+                    if let Some(key) = var_key(target, "", "") {
+                        let tname = env.var_types.get(&key).cloned().unwrap_or_else(|| "Int".to_string());
+                        let rhs_expr = if op == "+=" || op == "-=" {
+                            Expr::Binary(
+                                Box::new(target.clone()),
+                                op[..1].to_string(),
+                                Box::new(value.clone()),
+                            )
+                        } else {
+                            value.clone()
+                        };
+                        let target_b_ent: Option<(String, String, String)> =
+                            if let Some((bname, fld)) = key.split_once('.') {
+                                if let Some(ent) = env.bindings.get(bname).and_then(|en| entities.get(en)) {
+                                    if op == "=" {
+                                        if let Some(td) = ent.transitions.iter().find(|t| t.field == fld) {
+                                            let allowed: BTreeSet<(String, String)> = td
+                                                .rules
+                                                .iter()
+                                                .flat_map(|(f, ts)| ts.iter().map(move |t| (f.clone(), t.clone())))
+                                                .collect();
+                                            let ts = trans_state
+                                                .entry((ent.name.clone(), fld.to_string()))
+                                                .or_insert_with(|| TransState {
+                                                    sat: false,
+                                                    unk: false,
+                                                    rules: td.rules.clone(),
+                                                });
+                                            if let Some((vs, pre)) = env.enum_masks.get(&key).cloned() {
+                                                if let Some(tgt) = resolve_enum_mask(value, &vs, &env) {
+                                                    for s_i in 0..vs.len() {
+                                                        if (pre & (1u64 << s_i)) != 0 {
+                                                            for d_i in 0..vs.len() {
+                                                                if (tgt & (1u64 << d_i)) != 0
+                                                                    && s_i != d_i
+                                                                    && !allowed.contains(&(vs[s_i].clone(), vs[d_i].clone()))
+                                                                {
+                                                                    ts.sat = true;
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                } else {
+                                                    ts.unk = true;
+                                                }
+                                            } else {
+                                                ts.unk = true;
+                                            }
+                                        }
+                                    }
+                                    Some((bname.to_string(), ent.name.clone(), fld.to_string()))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+
+                        let iv = eval_interval(&rhs_expr, &env, "", &tname, refs, "", None);
+                        let mut handled_diff = false;
+                        if let Expr::Binary(ref rl, ref rop, ref rr) = rhs_expr {
+                            if var_key(rl, "", "").as_deref() == Some(key.as_str()) && (rop == "+" || rop == "-") {
+                                if let Some(d_iv) = eval_interval(rr, &env, "", "", refs, "", None) {
+                                    let delta = if rop == "+" { d_iv } else { d_iv.neg() };
+                                    if let Some(d_sym) = var_key(rr, "", "") {
+                                        let mut next_diffs = BTreeMap::new();
+                                        for ((a, b), div) in &env.diffs {
+                                            if rop == "+" && b == &key && env.sym_diff_ge.get(&(a.clone(), b.clone())) == Some(&d_sym) {
+                                                next_diffs.insert((a.clone(), b.clone()), Interval { lo: Some(0), hi: None });
+                                                env.sym_diff_ge.remove(&(a.clone(), b.clone()));
+                                            } else if rop == "-" && a == &key && env.sym_diff_ge.get(&(a.clone(), b.clone())) == Some(&d_sym) {
+                                                next_diffs.insert((a.clone(), b.clone()), Interval { lo: Some(0), hi: None });
+                                                env.sym_diff_ge.remove(&(a.clone(), b.clone()));
+                                            } else if a == &key && b != &key {
+                                                next_diffs.insert((a.clone(), b.clone()), div.add(delta));
+                                            } else if b == &key && a != &key {
+                                                next_diffs.insert((a.clone(), b.clone()), div.sub(delta));
+                                            } else {
+                                                next_diffs.insert((a.clone(), b.clone()), *div);
+                                            }
+                                        }
+                                        env.diffs = next_diffs;
+                                    } else {
+                                        env.shift_diffs(&key, delta);
+                                    }
+                                    handled_diff = true;
+                                }
+                            }
+                        }
+                        if !handled_diff {
+                            env.invalidate_diffs(&key);
+                        }
+                        if let Some((vs, _)) = env.enum_masks.get(&key).cloned() {
+                            env.drop_key(&key);
+                            if op == "=" {
+                                bind_sec_val(&key, &rhs_expr, &mut env);
+                            } else {
+                                env.enum_masks.insert(key.clone(), (vs.clone(), all_mask(vs.len())));
+                            }
+                            if let Some((_, ref ename, _)) = target_b_ent {
+                                if let Some(r) = refs.get(&tname) {
+                                    check_ref(r, &rhs_expr, iv, &env, refs, ename, ref_state);
+                                }
+                            }
+                        } else if let Expr::StrLit(s) = &rhs_expr {
+                            env.drop_key(&key);
+                            env.known_eq_str.insert(key.clone(), s.clone());
+                        } else if iv.is_none() {
+                            env.drop_key(&key);
+                            if op == "=" {
+                                bind_sec_val(&key, &rhs_expr, &mut env);
+                            }
+                            let base_t = resolve_base(&tname, refs);
+                            let base_h = base_head(&base_t);
+                            if matches!(base_h, "Int" | "Quantity" | "Currency" | "Timestamp")
+                                || matches!(&rhs_expr, Expr::Call(_, _))
+                            {
+                                needs_z3.push(format!("{key} = {source}"));
+                            }
+                            env.intervals.remove(&key);
+                            if let Some((_, ref ename, _)) = target_b_ent {
+                                if let Some(r) = refs.get(&tname) {
+                                    check_ref(r, &rhs_expr, None, &env, refs, ename, ref_state);
+                                }
+                            }
+                        } else if let Some(v) = iv {
+                            env.drop_key(&key);
+                            let base_t = resolve_base(&tname, refs);
+                            if let Some((blo, bhi)) = type_bounds(&base_t) {
+                                if !v.within(blo, bhi) {
+                                    overflows.push(format!("{key} interval exceeds {tname} bounds"));
+                                }
+                            }
+                            env.intervals.insert(key.clone(), v);
+                            if let Some((_, ref ename, _)) = target_b_ent {
+                                if let Some(r) = refs.get(&tname) {
+                                    check_ref(r, &rhs_expr, Some(v), &env, refs, ename, ref_state);
+                                    refine_env(&r.predicate, true, &mut env, "", refs, &key);
+                                }
+                            }
+                        }
+                        if let Some((ref bname, ref ename, ref fld)) = target_b_ent {
+                            if let Some(pols) = pols_by_ent.get(ename) {
+                                let fpols: Vec<&Policy> =
+                                    pols.iter().filter(|p| p.field.as_deref() == Some(fld.as_str())).collect();
+                                eval_policies_on(&fpols, &env, actor, bname, pol_state);
+                            }
+                        }
+                    }
+                    nxt.push(env);
+                }
+                Stmt::Construct { binding, entity, fields, .. } => {
+                    if let Some(ent) = entities.get(entity) {
+                        bindings.insert(binding.clone(), entity.clone());
+                        env.bindings.insert(binding.clone(), entity.clone());
+                        let seeded = entity_seed_env(ent, binding, false, refs);
+                        env.intervals.extend(seeded.intervals);
+                        env.var_types.extend(seeded.var_types);
+                        env.enum_masks.extend(seeded.enum_masks);
+                        env.lookups.remove(binding);
+                        for (fname, fval, fsrc) in fields {
+                            let key = format!("{binding}.{fname}");
+                            let fty = ent
+                                .fields
+                                .iter()
+                                .find(|f| &f.name == fname)
+                                .map(|f| f.type_name.as_str())
+                                .unwrap_or("");
+                            env.drop_key(&key);
+                            bind_sec_val(&key, fval, &mut env);
+                            let iv = eval_interval(fval, &env, "", fty, refs, "", None);
+                            if let Some(v) = iv {
+                                let base_t = resolve_base(fty, refs);
+                                if let Some((blo, bhi)) = type_bounds(&base_t) {
+                                    if !v.within(blo, bhi) {
+                                        overflows.push(format!("{key} interval exceeds {fty} bounds"));
+                                    }
+                                }
+                                env.intervals.insert(key.clone(), v);
+                            } else {
+                                env.intervals.remove(&key);
+                                if matches!(fval, Expr::NullLit) {
+                                    env.known_none.insert(key.clone());
+                                } else if let Expr::StrLit(s) = fval {
+                                    env.known_eq_str.insert(key.clone(), s.clone());
+                                } else {
+                                    let base_t = resolve_base(fty, refs);
+                                    let base_h = base_head(&base_t);
+                                    if (!fty.is_empty()
+                                        && matches!(base_h, "Int" | "Quantity" | "Currency" | "Timestamp"))
+                                        || matches!(fval, Expr::Call(_, _))
+                                    {
+                                        needs_z3.push(format!("{key} := {fsrc}"));
+                                    }
+                                }
+                            }
+                            if let Some(r) = (!fty.is_empty()).then(|| refs.get(fty)).flatten() {
+                                check_ref(r, fval, iv, &env, refs, &ent.name, ref_state);
+                            }
+                        }
+                        if let Some(pols) = pols_by_ent.get(&ent.name) {
+                            let all_p: Vec<&Policy> = pols.iter().collect();
+                            eval_policies_on(&all_p, &env, actor, binding, pol_state);
+                        }
+                    }
+                    nxt.push(env);
+                }
+                Stmt::If { condition, source, then_body, else_body, .. } => {
+                    for (truth, body) in [(true, then_body), (false, else_body)] {
+                        let clauses = match split_bool_clauses(condition, truth) {
+                            Ok(cs) => cs,
+                            Err(()) => {
+                                needs_z3.push(format!("if {source}"));
+                                vec![vec![]]
+                            }
+                        };
+                        let mut brs = Vec::new();
+                        for cl in clauses {
+                            let mut r = env.clone();
+                            for (atom, tr_val) in cl {
+                                if !refine_env(atom, tr_val, &mut r, "", refs, "") {
+                                    needs_z3.push(format!("if {}", atom.to_source()));
+                                }
+                            }
+                            if !r.unreachable {
+                                brs.push(r);
+                            }
+                        }
+                        if !brs.is_empty() {
+                            nxt.extend(exec_paths(
+                                body,
+                                brs,
+                                entities,
+                                refs,
+                                pols_by_ent,
+                                actor,
+                                contract_name,
+                                bindings,
+                                needs_z3,
+                                overflows,
+                                trans_state,
+                                pol_state,
+                                ref_state,
+                            ));
+                        }
+                    }
+                }
+                Stmt::Save { .. } | Stmt::Return { .. } | Stmt::Outcome { .. } => {
+                    nxt.push(env);
+                }
+                Stmt::Other { kind, .. } => {
+                    needs_z3.push(kind.clone());
+                    nxt.push(env);
+                }
+            }
+        }
+        if nxt.len() > MAX_CASES {
+            needs_z3.push("path_limit".to_string());
+            return Vec::new();
+        }
+        paths = nxt;
+    }
+    paths
+}
+
+#[derive(Debug, Clone)]
+pub struct Diagnostic {
+    pub code: String,
+    pub message: String,
+    pub line: usize,
+    pub col: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct NativeCheckReport {
+    pub passed: bool,
+    pub halted: bool,
+    pub obligations_count: usize,
+    pub diagnostics: Vec<Diagnostic>,
+    pub proof_certificate: Option<JsonValue>,
+    /// Per-obligation outcomes, named exactly like the Python E3 kernel's `Obligation`s
+    /// (`side.overflow`, `e3.tier1_fragment`, entity invariants) for the v1.3 proof-parity
+    /// harness (`tooling/proof_parity.py`).
+    pub obligations: Vec<ObligationResult>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObligationResult {
+    pub contract: String,
+    pub entity: String,
+    pub invariant: String,
+    /// `unsat` (proved), `sat` (refuted) or `needs_z3`.
+    pub status: String,
+    pub proof_tier: String,
+}
+
+fn ob(contract: &str, entity: &str, invariant: &str, status: &str, tier: &str) -> ObligationResult {
+    ObligationResult {
+        contract: contract.to_string(),
+        entity: entity.to_string(),
+        invariant: invariant.to_string(),
+        status: status.to_string(),
+        proof_tier: tier.to_string(),
+    }
+}
+
+impl NativeCheckReport {
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        m.insert("passed".to_string(), JsonValue::Bool(self.passed));
+        m.insert("halted".to_string(), JsonValue::Bool(self.halted));
+        m.insert(
+            "obligations_count".to_string(),
+            JsonValue::Int(self.obligations_count as i128),
+        );
+        let diags: Vec<JsonValue> = self
+            .diagnostics
+            .iter()
+            .map(|d| {
+                let mut dm = BTreeMap::new();
+                dm.insert("code".to_string(), JsonValue::Str(d.code.clone()));
+                dm.insert("message".to_string(), JsonValue::Str(d.message.clone()));
+                dm.insert("line".to_string(), JsonValue::Int(d.line as i128));
+                dm.insert("col".to_string(), JsonValue::Int(d.col as i128));
+                JsonValue::Object(dm)
+            })
+            .collect();
+        m.insert("diagnostics".to_string(), JsonValue::Array(diags));
+        if let Some(ref cert) = self.proof_certificate {
+            m.insert("proof_certificate".to_string(), cert.clone());
+        }
+        let obs: Vec<JsonValue> = self
+            .obligations
+            .iter()
+            .map(|o| {
+                let mut om = BTreeMap::new();
+                om.insert("contract".to_string(), JsonValue::Str(o.contract.clone()));
+                om.insert("entity".to_string(), JsonValue::Str(o.entity.clone()));
+                om.insert("invariant".to_string(), JsonValue::Str(o.invariant.clone()));
+                om.insert("status".to_string(), JsonValue::Str(o.status.clone()));
+                om.insert("proof_tier".to_string(), JsonValue::Str(o.proof_tier.clone()));
+                JsonValue::Object(om)
+            })
+            .collect();
+        m.insert("obligations".to_string(), JsonValue::Array(obs));
+        JsonValue::Object(m)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn analyze_contract(
+    con: &Contract,
+    entities: &BTreeMap<String, Entity>,
+    refs: &BTreeMap<String, Refinement>,
+    principals: &BTreeMap<String, Principal>,
+    pols_by_ent: &BTreeMap<String, Vec<Policy>>,
+    cert_entries: &mut Vec<JsonValue>,
+    diags: &mut Vec<Diagnostic>,
+    results: &mut Vec<ObligationResult>,
+    unmodelled: &BTreeMap<String, Vec<String>>,
+) -> (usize, bool) {
+    let mut env = AbstractEnv::default();
+    let mut actor: Option<String> = None;
+    for p in &con.params {
+        env.var_types.insert(p.name.clone(), p.type_name.clone());
+        let base_t = resolve_base(&p.type_name, refs);
+        if let Some((lo, hi)) = type_bounds(&base_t) {
+            env.tighten(&p.name, Interval { lo, hi });
+        }
+        if let Some(vs) = parse_enum(&p.type_name) {
+            env.enum_masks.insert(p.name.clone(), (vs.clone(), all_mask(vs.len())));
+        }
+        if let Some(rf) = refs.get(&p.type_name) {
+            refine_env(&rf.predicate, true, &mut env, "", refs, &p.name);
+        }
+        if actor.is_none() {
+            if let Some(pr) = principals.get(&p.type_name) {
+                actor = Some(p.name.clone());
+                for f in &pr.fields {
+                    let fk = format!("{}.{}", p.name, f.name);
+                    env.var_types.insert(fk.clone(), f.type_name.clone());
+                    if let Some(vs) = parse_enum(&f.type_name) {
+                        env.enum_masks.insert(fk, (vs.clone(), all_mask(vs.len())));
+                    }
+                }
+            }
+        }
+    }
+    let mut bindings = BTreeMap::new();
+    let mut needs_z3 = Vec::new();
+    let mut overflows = Vec::new();
+    let mut trans_state = BTreeMap::new();
+    let mut pol_state = BTreeMap::new();
+    let mut ref_state = BTreeMap::new();
+    let end_paths = exec_paths(
+        &con.body,
+        vec![env],
+        entities,
+        refs,
+        pols_by_ent,
+        actor.as_deref(),
+        &con.name,
+        &mut bindings,
+        &mut needs_z3,
+        &mut overflows,
+        &mut trans_state,
+        &mut pol_state,
+        &mut ref_state,
+    );
+    for p in &end_paths {
+        for (b, en) in &p.lookups {
+            if let Some(pols) = pols_by_ent.get(en) {
+                let epols: Vec<&Policy> = pols.iter().filter(|pol| pol.field.is_none()).collect();
+                eval_policies_on(&epols, p, actor.as_deref(), b, &mut pol_state);
+            }
+        }
+    }
+
+    let mut obs_count = 0usize;
+    let mut ok_all = true;
+    if !overflows.is_empty() {
+        ok_all = false;
+        obs_count += 1;
+        results.push(ob(&con.name, &con.name, "side.overflow", "sat", TIER_CONSTRUCTION));
+        diags.push(Diagnostic {
+            code: "LXV001".to_string(),
+            message: format!("Arithmetic overflow in {}: {}", con.name, overflows.join("; ")),
+            line: con.span.line,
+            col: con.span.col,
+        });
+    }
+    if !needs_z3.is_empty() && bindings.is_empty() {
+        ok_all = false;
+        obs_count += 1;
+        results.push(ob(&con.name, &con.name, "e3.tier1_fragment", "needs_z3", TIER_REQUIRES_Z3));
+        diags.push(Diagnostic {
+            code: "LXE301".to_string(),
+            message: format!("Contract {} requires Z3: {}", con.name, needs_z3.join("; ")),
+            line: con.span.line,
+            col: con.span.col,
+        });
+    }
+
+    for (bname, ename) in &bindings {
+        let Some(ent) = entities.get(ename) else {
+            continue;
+        };
+        let rel_paths: Vec<&AbstractEnv> = end_paths
+            .iter()
+            .filter(|p| p.bindings.get(bname) == Some(ename))
+            .collect();
+        for inv in &ent.invariants {
+            obs_count += 1;
+            let (ok, witness) = if rel_paths.is_empty() {
+                (None, None)
+            } else {
+                let res: Vec<(Option<bool>, Option<JsonValue>)> = rel_paths
+                    .iter()
+                    .map(|p| check_predicate(&inv.expr, p, bname, refs, ""))
+                    .collect();
+                if res.iter().any(|(o, _)| *o == Some(false)) {
+                    (Some(false), None)
+                } else if res.iter().all(|(o, w)| *o == Some(true) && w.is_some()) {
+                    let mut ws: Vec<JsonValue> = res.into_iter().filter_map(|(_, w)| w).collect();
+                    let w = if ws.len() == 1 {
+                        ws.remove(0)
+                    } else {
+                        let mut m = BTreeMap::new();
+                        m.insert("kind".to_string(), JsonValue::Str("case_split".to_string()));
+                        m.insert("branches".to_string(), JsonValue::Array(ws));
+                        JsonValue::Object(m)
+                    };
+                    (Some(true), Some(w))
+                } else {
+                    (None, None)
+                }
+            };
+            if ok == Some(true) && needs_z3.is_empty() && overflows.is_empty() {
+                results.push(ob(&con.name, ename, &inv.name, "unsat", TIER_CONSTRUCTION));
+                let mut e = BTreeMap::new();
+                e.insert("contract".to_string(), JsonValue::Str(con.name.clone()));
+                e.insert("entity".to_string(), JsonValue::Str(ename.clone()));
+                e.insert("invariant".to_string(), JsonValue::Str(inv.name.clone()));
+                e.insert("formula".to_string(), JsonValue::Str(inv.source.clone()));
+                e.insert("status".to_string(), JsonValue::Str("unsat".to_string()));
+                e.insert("proof_tier".to_string(), JsonValue::Str(TIER_CONSTRUCTION.to_string()));
+                e.insert("witness".to_string(), witness.unwrap());
+                cert_entries.push(JsonValue::Object(e));
+            } else if ok == Some(false) {
+                ok_all = false;
+                results.push(ob(&con.name, ename, &inv.name, "sat", TIER_CONSTRUCTION));
+                diags.push(Diagnostic {
+                    code: "LXV001".to_string(),
+                    message: format!("Invariant falsified in {} ({}.{}): {}", con.name, ename, inv.name, inv.source),
+                    line: con.span.line,
+                    col: con.span.col,
+                });
+            } else {
+                ok_all = false;
+                results.push(ob(&con.name, ename, &inv.name, "needs_z3", TIER_REQUIRES_Z3));
+                diags.push(Diagnostic {
+                    code: "LXE301".to_string(),
+                    message: format!("Obligation {} ({}.{}) exceeds E3 Tier 1 ({})", con.name, ename, inv.name, TIER_REQUIRES_Z3),
+                    line: con.span.line,
+                    col: con.span.col,
+                });
+            }
+        }
+    }
+
+    let emit_sec = |inv_name: String, target_ent: String, formula: String, sat: bool, ok: bool, witness: Option<JsonValue>, obs_count: &mut usize, ok_all: &mut bool, results: &mut Vec<ObligationResult>, cert_entries: &mut Vec<JsonValue>, diags: &mut Vec<Diagnostic>| {
+        *obs_count += 1;
+        if sat {
+            *ok_all = false;
+            results.push(ob(&con.name, &target_ent, &inv_name, "sat", TIER_CONSTRUCTION));
+            diags.push(Diagnostic {
+                code: "LXV001".to_string(),
+                message: format!("Obligation falsified in {} ({target_ent}.{inv_name}): {formula}", con.name),
+                line: con.span.line,
+                col: con.span.col,
+            });
+        } else if ok {
+            results.push(ob(&con.name, &target_ent, &inv_name, "unsat", TIER_CONSTRUCTION));
+            let mut e = BTreeMap::new();
+            e.insert("contract".to_string(), JsonValue::Str(con.name.clone()));
+            e.insert("entity".to_string(), JsonValue::Str(target_ent));
+            e.insert("invariant".to_string(), JsonValue::Str(inv_name));
+            e.insert("formula".to_string(), JsonValue::Str(formula));
+            e.insert("status".to_string(), JsonValue::Str("unsat".to_string()));
+            e.insert("proof_tier".to_string(), JsonValue::Str(TIER_CONSTRUCTION.to_string()));
+            e.insert("witness".to_string(), witness.unwrap());
+            cert_entries.push(JsonValue::Object(e));
+        } else {
+            *ok_all = false;
+            results.push(ob(&con.name, &target_ent, &inv_name, "needs_z3", TIER_REQUIRES_Z3));
+            diags.push(Diagnostic {
+                code: "LXE301".to_string(),
+                message: format!("Obligation {} ({target_ent}.{inv_name}) exceeds E3 Tier 1 ({})", con.name, TIER_REQUIRES_Z3),
+                line: con.span.line,
+                col: con.span.col,
+            });
+        }
+    };
+
+    for ((ename, fld), st) in trans_state {
+        let formula = st
+            .rules
+            .iter()
+            .map(|(f, ts)| format!("{f} -> {}", ts.join(" | ")))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let ok = !st.sat && !st.unk && needs_z3.is_empty() && overflows.is_empty();
+        let mut w = BTreeMap::new();
+        w.insert("kind".to_string(), JsonValue::Str("ir_transitions".to_string()));
+        emit_sec(
+            format!("transitions.{fld}"),
+            ename,
+            formula,
+            st.sat,
+            ok,
+            Some(JsonValue::Object(w)),
+            &mut obs_count,
+            &mut ok_all,
+            results,
+            cert_entries,
+            diags,
+        );
+    }
+    for ((ename, pname), st) in pol_state {
+        let ok = !st.sat && !st.unk && needs_z3.is_empty() && overflows.is_empty();
+        let mut w = BTreeMap::new();
+        w.insert("kind".to_string(), JsonValue::Str("ir_policy".to_string()));
+        emit_sec(
+            format!("policy.{pname}"),
+            ename,
+            st.formula,
+            st.sat,
+            ok,
+            Some(JsonValue::Object(w)),
+            &mut obs_count,
+            &mut ok_all,
+            results,
+            cert_entries,
+            diags,
+        );
+    }
+    for ((tent, rname), st) in ref_state {
+        let ok = !st.sat && !st.unk && needs_z3.is_empty() && overflows.is_empty() && st.w.is_some();
+        emit_sec(
+            format!("refine.{rname}"),
+            tent,
+            st.formula,
+            st.sat,
+            ok,
+            st.w,
+            &mut obs_count,
+            &mut ok_all,
+            results,
+            cert_entries,
+            diags,
+        );
+    }
+
+    // Fail closed on obligations the Z3 path checks but this prover does not model
+    // (mirrors `_unmodelled_obligations` in kernel_e3/constructive.py).
+    let bound: BTreeSet<&String> = bindings.values().collect();
+    for ename in bound {
+        for name in unmodelled.get(ename).into_iter().flatten() {
+            ok_all = false;
+            obs_count += 1;
+            results.push(ob(&con.name, ename, name, "needs_z3", TIER_REQUIRES_Z3));
+            diags.push(Diagnostic {
+                code: "LXE301".to_string(),
+                message: format!("Obligation {} ({}.{}) is not modelled by the native prover", con.name, ename, name),
+                line: con.span.line,
+                col: con.span.col,
+            });
+        }
+    }
+    (obs_count, ok_all)
+}
+
+pub fn verify_program_constructive(prog: &Program) -> NativeCheckReport {
+    // Fail closed: never report a pass for input the native subset skipped. Contracts
+    // are still analysed below so per-obligation results stay visible, but any
+    // unsupported construct forces `passed = false` and withholds the certificate.
+    let unsupported_diags: Vec<Diagnostic> = prog
+        .unsupported
+        .iter()
+        .map(|u| Diagnostic {
+            code: "LXE303".to_string(),
+            message: format!("{}; check it with the Python compiler (`skylang check`)", u.construct),
+            line: u.span.line,
+            col: u.span.col,
+        })
+        .collect();
+    let Some(sys) = prog.systems.first() else {
+        let ok = unsupported_diags.is_empty();
+        return NativeCheckReport {
+            passed: ok,
+            halted: !ok,
+            obligations_count: 0,
+            diagnostics: unsupported_diags,
+            proof_certificate: None,
+            obligations: Vec::new(),
+        };
+    };
+
+    if sys.dof == Some(0) {
+        return NativeCheckReport {
+            passed: false,
+            halted: true,
+            obligations_count: 0,
+            diagnostics: vec![Diagnostic {
+                code: "LXD002".to_string(),
+                message: format!("System {} has dof: 0 (overspecified)", sys.name),
+                line: sys.span.line,
+                col: sys.span.col,
+            }],
+            proof_certificate: None,
+            obligations: Vec::new(),
+        };
+    }
+
+    let mut entities = BTreeMap::new();
+    for ent in &sys.entities {
+        entities.insert(ent.name.clone(), ent.clone());
+    }
+    let refs: BTreeMap<String, Refinement> = sys
+        .refinements
+        .iter()
+        .map(|r| (r.name.clone(), r.clone()))
+        .collect();
+    let principals: BTreeMap<String, Principal> = sys
+        .principals
+        .iter()
+        .map(|p| (p.name.clone(), p.clone()))
+        .collect();
+    let mut pols_by_ent: BTreeMap<String, Vec<Policy>> = BTreeMap::new();
+    for pol in &sys.policies {
+        pols_by_ent.entry(pol.entity.clone()).or_default().push(pol.clone());
+    }
+
+    let mut unmodelled: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for rel in &sys.relations {
+        unmodelled.entry(rel.entity.clone()).or_default().push(format!("relation.{}", rel.name));
+    }
+
+    let mut cert_entries = Vec::new();
+    let mut diags = unsupported_diags;
+    let mut results = Vec::new();
+    let mut total_obs = 0usize;
+    let mut all_ok = prog.unsupported.is_empty();
+
+    if !sys.forges.is_empty() || !sys.workflows.is_empty() {
+        all_ok = false;
+    }
+    for st in &sys.stores {
+        if st.kind != "Relational" {
+            all_ok = false;
+            diags.push(Diagnostic {
+                code: "LXR002".to_string(),
+                message: format!(
+                    "unknown or unsupported store kind '{}' on {}; only Relational is supported",
+                    st.kind, st.name
+                ),
+                line: st.span.line,
+                col: st.span.col,
+            });
+        }
+    }
+    for ent in entities.values() {
+        if entity_seed_env(ent, &ent.name, true, &refs).unreachable {
+            all_ok = false;
+            total_obs += 1;
+            results.push(ob(&sys.name, &ent.name, "dof.overspecified", "sat", TIER_CONSTRUCTION));
+            diags.push(Diagnostic {
+                code: "LXD002".to_string(),
+                message: format!("Entity {}.{} has contradicting invariants", sys.name, ent.name),
+                line: ent.span.line,
+                col: ent.span.col,
+            });
+        }
+    }
+
+    for con in &sys.contracts {
+        let (n, ok) = analyze_contract(
+            con,
+            &entities,
+            &refs,
+            &principals,
+            &pols_by_ent,
+            &mut cert_entries,
+            &mut diags,
+            &mut results,
+            &unmodelled,
+        );
+        total_obs += n;
+        if !ok {
+            all_ok = false;
+        }
+    }
+
+    let cert = if all_ok {
+        let ir = crate::contract_ir::contract_ir(prog).unwrap_or(JsonValue::Null);
+        Some(build_proof_certificate(&sys.name, cert_entries, ir))
+    } else {
+        None
+    };
+
+    NativeCheckReport {
+        passed: all_ok,
+        halted: !all_ok,
+        obligations_count: total_obs,
+        diagnostics: diags,
+        proof_certificate: cert,
+        obligations: results,
+    }
+}

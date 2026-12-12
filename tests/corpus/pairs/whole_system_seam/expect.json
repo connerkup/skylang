@@ -1,0 +1,11 @@
+{
+  "schema": "language_x.corpus.v0.1",
+  "kind": "pair",
+  "profile": "whole_system",
+  "system": "Probe",
+  "contract": "Adjust",
+  "expect": {
+    "adjudicable": false,
+    "failure_codes": ["LXW005"]
+  }
+}

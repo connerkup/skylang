@@ -1,0 +1,12 @@
+{
+  "schema": "language_x.corpus.v0.1",
+  "kind": "merge",
+  "profile": "contract_baseline",
+  "system": "Probe",
+  "contract": "Adjust",
+  "note": "Theirs renames a contract parameter, so the two sides quantify over different input domains and no composition can be claimed.",
+  "expect": {
+    "verdict": "non_adjudicable",
+    "failure_codes": ["LXW006"]
+  }
+}

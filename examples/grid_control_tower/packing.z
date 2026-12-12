@@ -1,0 +1,105 @@
+module helios.packing
+
+pub fn pack_crates(units: i64, unit_weight_kg: i64, max_crate_kg: i64) -> i64
+  requires units >= 1 && units <= 10000 && unit_weight_kg >= 1 && unit_weight_kg <= 10000 && max_crate_kg >= unit_weight_kg && max_crate_kg <= 100000
+  ensures result >= 1 && result <= units
+{
+  let eff_cap: i64 = max_crate_kg / unit_weight_kg;
+  return ((units - 1) / eff_cap) + 1;
+}
+
+pub fn tier_quote_minor(units: i64, unit_price_minor: i64, discount_bps: i64) -> i64
+  requires units >= 1 && units <= 10000 && unit_price_minor >= 1 && unit_price_minor <= 50000000 && discount_bps >= 0 && discount_bps <= 2500
+  ensures result >= 0 && result <= units * unit_price_minor
+{
+  let gross: i64 = units * unit_price_minor;
+  let discount: i64 = (gross * discount_bps) / 10000;
+  return gross - discount;
+}
+
+struct PackLine {
+  units: i64
+  unit_weight_kg: i64
+}
+
+struct LoadPlan {
+  total_units: i64
+  total_weight_kg: i64
+  crate_count: i64
+}
+
+pub fn plan_multi_line(lines_ptr: *PackLine, lines_len: i64, max_crate_kg: i64) -> *LoadPlan
+  requires lines_len >= 0 && lines_len <= 16 && max_crate_kg >= 1 && max_crate_kg <= 100000
+  ensures result.total_units >= 0 && result.total_weight_kg >= 0 && result.crate_count >= 1
+{
+  let mut u: i64 = 0;
+  let mut w: i64 = 0;
+  for i in 0..lines_len
+    invariant u >= 0 && u <= i * 1000 && w >= 0 && w <= i * 1000000
+  {
+    let mut lu: i64 = lines_ptr[i].units;
+    let mut lw: i64 = lines_ptr[i].unit_weight_kg;
+    if lu < 0 {
+      lu = 0;
+    }
+    if lu > 1000 {
+      lu = 1000;
+    }
+    if lw < 0 {
+      lw = 0;
+    }
+    if lw > 1000 {
+      lw = 1000;
+    }
+    u = u + lu;
+    w = w + (lu * lw);
+  }
+  let mut crates: i64 = 1;
+  if w > 0 {
+    crates = ((w - 1) / max_crate_kg) + 1;
+  }
+  let out: *LoadPlan = mem_alloc(3);
+  out.total_units = u;
+  out.total_weight_kg = w;
+  out.crate_count = crates;
+  return out;
+}
+
+pub unbounded fn bin_pack_crates(lines_ptr: *PackLine, lines_len: i64, max_crate_kg: i64) -> i64
+  requires lines_len >= 0 && lines_len <= 16 && max_crate_kg >= 1 && max_crate_kg <= 100000
+  ensures result >= 0 && result <= lines_len
+  fuel 50000
+{
+  let bins: i64 = mem_alloc(16);
+  let mut used: i64 = 0;
+  let mut i: i64 = 0;
+  while i < lines_len {
+    let lw: i64 = lines_ptr[i].units * lines_ptr[i].unit_weight_kg;
+    if lw <= 0 {
+      i = i + 1;
+      continue;
+    }
+    let mut placed: i64 = 0;
+    let mut b: i64 = 0;
+    while b < used {
+      if bins[b] + lw <= max_crate_kg {
+        bins[b] = bins[b] + lw;
+        placed = 1;
+        break;
+      }
+      b = b + 1;
+    }
+    if placed == 0 && used < 16 {
+      bins[used] = lw;
+      used = used + 1;
+    }
+    i = i + 1;
+  }
+  if used < 0 {
+    return 0;
+  }
+  if used > lines_len {
+    return lines_len;
+  }
+  return used;
+}

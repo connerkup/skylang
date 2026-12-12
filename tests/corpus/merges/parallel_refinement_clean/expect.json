@@ -1,0 +1,11 @@
+{
+  "schema": "language_x.corpus.v0.1",
+  "kind": "merge",
+  "profile": "contract_baseline",
+  "system": "Probe",
+  "contract": "Adjust",
+  "note": "Each side refines the entity with a different field. Composition is judged on the shared projection, so parallel refinement merges cleanly instead of colliding on signature shape.",
+  "expect": {
+    "verdict": "clean"
+  }
+}

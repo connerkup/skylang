@@ -1,0 +1,10 @@
+{
+  "schema": "language_x.corpus.v0.1",
+  "kind": "merge",
+  "profile": "contract_baseline",
+  "system": "Probe",
+  "contract": "Adjust",
+  "expect": {
+    "verdict": "exclusive"
+  }
+}

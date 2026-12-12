@@ -1,0 +1,11 @@
+{
+  "schema": "language_x.corpus.v0.1",
+  "kind": "merge",
+  "profile": "contract_baseline",
+  "system": "Probe",
+  "contract": "Adjust",
+  "expect": {
+    "verdict": "non_adjudicable",
+    "failure_codes": ["LXW003"]
+  }
+}

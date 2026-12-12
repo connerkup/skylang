@@ -1,0 +1,312 @@
+{
+  "schema": "skylang.lock.v0.2",
+  "system": "HeliosGridControlTower",
+  "revision": 1,
+  "source_digest": "sha256:a76cc46029e8972832a59b0315f76eead090880a75d87043e91f040a3c667a74",
+  "canonical_lx": "system HeliosGridControlTower {\n\n  entity GridSKU {\n    id: UUID\n    skuCode: String\n    partClass: String\n    unitWeightKg: Quantity\n    maxCrateKg: Quantity\n    unitPrice: Currency(USD)\n    tierDiscountBps: Quantity\n\n    unique (skuCode)\n\n    invariant positive_weight: unitWeightKg >= 1 && unitWeightKg <= 10000\n    invariant valid_crate_limit: maxCrateKg >= unitWeightKg && maxCrateKg <= 100000\n    invariant bounded_price: unitPrice >= 0.01 && unitPrice <= 500000.00\n    invariant bounded_discount: tierDiscountBps >= 0 && tierDiscountBps <= 2500\n  }\n\n  contract RegisterSKU(\n    actor: Actor,\n    requestId: UUID,\n    skuId: UUID,\n    skuCode: String,\n    partClass: String,\n    unitWeightKg: Quantity,\n    maxCrateKg: Quantity,\n    unitPrice: Currency(USD),\n    tierDiscountBps: Quantity\n  ) {\n    guarantee: Atomic, ExactlyOnce\n    idempotency: requestId\n\n    onExecute {\n      ensure actor.role == Admin || actor.role == CommercialDesk else reject(\"FORBIDDEN_ROLE\")\n      ensure unitWeightKg >= 1 && unitWeightKg <= 10000 else reject(\"INVALID_WEIGHT\")\n      ensure maxCrateKg >= unitWeightKg && maxCrateKg <= 100000 else reject(\"INVALID_CRATE_LIMIT\")\n      ensure unitPrice >= 0.01 && unitPrice <= 500000.00 else reject(\"INVALID_PRICE\")\n      ensure tierDiscountBps >= 0 && tierDiscountBps <= 2500 else reject(\"INVALID_DISCOUNT\")\n\n      sku = GridSKU(\n        id: skuId,\n        skuCode: skuCode,\n        partClass: partClass,\n        unitWeightKg: unitWeightKg,\n        maxCrateKg: maxCrateKg,\n        unitPrice: unitPrice,\n        tierDiscountBps: tierDiscountBps\n      )\n      Db.save(sku)\n    }\n  }\n\n\n  principal Actor {\n    userId: UUID\n    orgId: UUID\n    role: Enum(WarehouseOp, QCInspector, CommercialDesk, Admin)\n  }\n\n  entity B2BAccount {\n    id: UUID\n    orgId: UUID\n    accountCode: String\n    creditLimit: Currency(USD)\n    exposure: Currency(USD)\n    creditHold: Bool\n\n    unique (accountCode)\n\n    invariant non_negative_exposure: exposure >= 0.00\n    invariant non_negative_limit: creditLimit >= 0.00\n    invariant within_credit_limit: exposure <= creditLimit\n  }\n\n  policy account_tenant_scope on B2BAccount: actor.orgId == row.orgId || actor.role == Admin\n\n  contract OpenB2BAccount(\n    actor: Actor,\n    requestId: UUID,\n    accountId: UUID,\n    orgId: UUID,\n    accountCode: String,\n    creditLimit: Currency(USD)\n  ) {\n    guarantee: Atomic, ExactlyOnce\n    idempotency: requestId\n\n    onExecute {\n      ensure actor.orgId == orgId || actor.role == Admin else reject(\"TENANT_MISMATCH\")\n      ensure actor.role == Admin || actor.role == CommercialDesk else reject(\"FORBIDDEN_ROLE\")\n      ensure creditLimit >= 0.00 else reject(\"INVALID_CREDIT_LIMIT\")\n\n      acct = B2BAccount(\n        id: accountId,\n        orgId: orgId,\n        accountCode: accountCode,\n        creditLimit: creditLimit,\n        exposure: 0.00,\n        creditHold: false\n      )\n      Db.save(acct)\n    }\n  }\n\n  contract RecordPayment(\n    actor: Actor,\n    requestId: UUID,\n    accountId: UUID,\n    amount: Currency(USD)\n  ) {\n    guarantee: Atomic, ExactlyOnce\n    idempotency: requestId\n\n    onExecute {\n      acct = Db.get(B2BAccount, accountId) else reject(\"ACCOUNT_NOT_FOUND\")\n      ensure actor.orgId == acct.orgId || actor.role == Admin else reject(\"TENANT_MISMATCH\")\n      ensure actor.role == Admin || actor.role == CommercialDesk else reject(\"FORBIDDEN_ROLE\")\n      ensure amount >= 0.01 && amount <= acct.exposure else reject(\"INVALID_PAYMENT\")\n\n      acct.exposure -= amount\n      Db.save(acct)\n      LedgerEvents.emit(acct)\n    }\n  }\n\n\n  entity DepotLot {\n    id: UUID\n    orgId: UUID\n    skuId: ref<GridSKU>\n    depotCode: String\n    lotCode: String\n    onHand: Quantity\n    available: Quantity\n    allocated: Quantity\n    quarantined: Quantity\n    qcStatus: Enum(Quarantined, Cleared, Rejected)\n    inspectedAt: Optional<Timestamp>\n\n    unique (depotCode, lotCode)\n    index (orgId, qcStatus)\n\n    transitions qcStatus {\n      Quarantined -> Cleared | Rejected\n    }\n\n    invariant non_negative_buckets: onHand >= 0 && available >= 0 && allocated >= 0 && quarantined >= 0\n    invariant bounded_lot_buckets: onHand <= 100000000 && available <= 100000000 && allocated <= 100000000 && quarantined <= 100000000\n    invariant lot_conservation: onHand == available + allocated + quarantined\n    invariant cleared_requires_timestamp: qcStatus != Cleared || inspectedAt.isSome\n    invariant quarantined_blocks_allocation: qcStatus == Cleared || (available == 0 && allocated == 0)\n  }\n\n  policy lot_tenant_scope on DepotLot: actor.orgId == row.orgId || actor.role == Admin\n  policy qc_clearance_authority on DepotLot.qcStatus: actor.role == QCInspector || actor.role == Admin || (row.qcStatus == Quarantined && actor.role == WarehouseOp)\n\n  contract ReceiveDepotLot(\n    actor: Actor,\n    requestId: UUID,\n    lotId: UUID,\n    orgId: UUID,\n    skuId: UUID,\n    depotCode: String,\n    lotCode: String,\n    qty: Quantity\n  ) {\n    guarantee: Atomic, ExactlyOnce\n    idempotency: requestId\n\n    onExecute {\n      ensure actor.orgId == orgId || actor.role == Admin else reject(\"TENANT_MISMATCH\")\n      ensure actor.role == WarehouseOp || actor.role == Admin else reject(\"FORBIDDEN_ROLE\")\n      ensure qty >= 1 && qty <= 100000 else reject(\"INVALID_QTY\")\n      sku = Db.get(GridSKU, skuId) else reject(\"SKU_NOT_FOUND\")\n\n      lot = DepotLot(\n        id: lotId,\n        orgId: orgId,\n        skuId: sku.id,\n        depotCode: depotCode,\n        lotCode: lotCode,\n        onHand: qty,\n        available: 0,\n        allocated: 0,\n        quarantined: qty,\n        qcStatus: Quarantined,\n        inspectedAt: none\n      )\n      Db.save(lot)\n      LotEvents.emit(lot)\n    }\n  }\n\n  contract PassDielectricQC(\n    actor: Actor,\n    requestId: UUID,\n    lotId: UUID\n  ) {\n    guarantee: Atomic, ExactlyOnce\n    idempotency: requestId\n\n    onExecute {\n      lot = Db.get(DepotLot, lotId) else reject(\"LOT_NOT_FOUND\")\n      ensure actor.orgId == lot.orgId || actor.role == Admin else reject(\"TENANT_MISMATCH\")\n      ensure actor.role == QCInspector || actor.role == Admin else reject(\"FORBIDDEN_QC_ROLE\")\n      ensure lot.qcStatus == Quarantined && lot.quarantined > 0 else reject(\"LOT_NOT_QUARANTINED\")\n      ensure lot.available <= 9007199254740991 - lot.quarantined else reject(\"OVERFLOW\")\n\n      lot.available += lot.quarantined\n      lot.quarantined = 0\n      lot.qcStatus = Cleared\n      lot.inspectedAt = some(Clock.now())\n      Db.save(lot)\n      LotEvents.emit(lot)\n    }\n  }\n\n  contract FailDielectricQC(\n    actor: Actor,\n    requestId: UUID,\n    lotId: UUID\n  ) {\n    guarantee: Atomic, ExactlyOnce\n    idempotency: requestId\n\n    onExecute {\n      lot = Db.get(DepotLot, lotId) else reject(\"LOT_NOT_FOUND\")\n      ensure actor.orgId == lot.orgId || actor.role == Admin else reject(\"TENANT_MISMATCH\")\n      ensure actor.role == QCInspector || actor.role == Admin else reject(\"FORBIDDEN_QC_ROLE\")\n      ensure lot.qcStatus == Quarantined else reject(\"LOT_NOT_QUARANTINED\")\n\n      lot.qcStatus = Rejected\n      lot.inspectedAt = some(Clock.now())\n      Db.save(lot)\n      LotEvents.emit(lot)\n    }\n  }\n\n  query ListClearedLots(actor: Actor, targetOrgId: UUID) -> List<DepotLot, 16> {\n    ensure actor.orgId == targetOrgId || actor.role == Admin else reject(\"TENANT_MISMATCH\")\n    lots = Db.where(DepotLot, row => row.orgId == targetOrgId && row.qcStatus == Cleared, limit: 16)\n    return lots\n  }\n\n\n  entity GridOrder {\n    id: UUID\n    orgId: UUID\n    accountId: ref<B2BAccount>\n    lotId: ref<DepotLot>\n    skuId: ref<GridSKU>\n    orderedQty: Quantity\n    shippedQty: Quantity\n    crateCount: Quantity\n    quotedTotal: Currency(USD)\n    status: Enum(Allocated, PartialShipped, Fulfilled, Cancelled)\n\n    index (orgId, status)\n\n    transitions status {\n      Allocated -> PartialShipped | Fulfilled | Cancelled\n      PartialShipped -> Fulfilled | Cancelled\n    }\n\n    invariant positive_ordered: orderedQty >= 1 && orderedQty <= 10000\n    invariant bounded_shipped: shippedQty >= 0 && shippedQty <= orderedQty\n    invariant positive_crates: crateCount >= 1\n    invariant non_negative_quote: quotedTotal >= 0.00\n  }\n\n  entity ShipmentBatch {\n    id: UUID\n    orgId: UUID\n    orderId: ref<GridOrder>\n    lotId: ref<DepotLot>\n    qty: Quantity\n    crateCount: Quantity\n    dispatchedAt: Timestamp\n\n    invariant positive_batch_qty: qty >= 1\n    invariant positive_batch_crates: crateCount >= 1\n  }\n\n  policy order_tenant_scope on GridOrder: actor.orgId == row.orgId || actor.role == Admin\n  policy shipment_tenant_scope on ShipmentBatch: actor.orgId == row.orgId || actor.role == Admin\n\n  relation order_org_integrity on GridOrder(accountId -> B2BAccount, lotId -> DepotLot):\n    row.orgId == accountId.orgId && accountId.orgId == lotId.orgId\n\n  contract CreateGridOrder(\n    actor: Actor,\n    requestId: UUID,\n    orderId: UUID,\n    accountId: UUID,\n    lotId: UUID,\n    qty: Quantity\n  ) {\n    guarantee: Atomic, ExactlyOnce\n    idempotency: requestId\n\n    onExecute {\n      acct = Db.get(B2BAccount, accountId) else reject(\"ACCOUNT_NOT_FOUND\")\n      lot = Db.get(DepotLot, lotId) else reject(\"LOT_NOT_FOUND\")\n      sku = Db.get(GridSKU, lot.skuId) else reject(\"SKU_NOT_FOUND\")\n\n      ensure actor.orgId == acct.orgId || actor.role == Admin else reject(\"TENANT_MISMATCH\")\n      ensure actor.orgId == lot.orgId || actor.role == Admin else reject(\"TENANT_MISMATCH\")\n      ensure acct.orgId == lot.orgId else reject(\"CROSS_ORG_LOT\")\n      ensure actor.role == CommercialDesk || actor.role == Admin else reject(\"FORBIDDEN_ROLE\")\n      ensure !acct.creditHold else reject(\"ACCOUNT_ON_HOLD\")\n      ensure lot.qcStatus == Cleared else reject(\"LOT_NOT_CLEARED\")\n      ensure qty >= 1 && qty <= 10000 else reject(\"INVALID_QTY\")\n      ensure qty <= lot.available else reject(\"INSUFFICIENT_AVAILABLE\")\n\n      let crates = Packing.pack_crates(qty, sku.unitWeightKg, sku.maxCrateKg)\n      let quote = Packing.tier_quote_minor(qty, sku.unitPrice, sku.tierDiscountBps)\n      ensure crates >= 1 else reject(\"BAD_CRATE_COUNT\")\n      ensure quote >= 0.00 && quote <= acct.creditLimit - acct.exposure else reject(\"CREDIT_LIMIT_EXCEEDED\")\n      ensure lot.allocated <= 9007199254740991 - qty else reject(\"OVERFLOW\")\n\n      lot.available -= qty\n      lot.allocated += qty\n      acct.exposure += quote\n\n      order = GridOrder(\n        id: orderId,\n        orgId: acct.orgId,\n        accountId: acct.id,\n        lotId: lot.id,\n        skuId: sku.id,\n        orderedQty: qty,\n        shippedQty: 0,\n        crateCount: crates,\n        quotedTotal: quote,\n        status: Allocated\n      )\n      Db.save(acct)\n      Db.save(lot)\n      Db.save(order)\n      OrderEvents.emit(order)\n    }\n  }\n\n  contract ShipOrderBatch(\n    actor: Actor,\n    requestId: UUID,\n    batchId: UUID,\n    orderId: UUID,\n    shipQty: Quantity\n  ) {\n    guarantee: Atomic, ExactlyOnce\n    idempotency: requestId\n\n    onExecute {\n      order = Db.get(GridOrder, orderId) else reject(\"ORDER_NOT_FOUND\")\n      lot = Db.get(DepotLot, order.lotId) else reject(\"LOT_NOT_FOUND\")\n      sku = Db.get(GridSKU, order.skuId) else reject(\"SKU_NOT_FOUND\")\n\n      ensure actor.orgId == order.orgId || actor.role == Admin else reject(\"TENANT_MISMATCH\")\n      ensure actor.orgId == lot.orgId || actor.role == Admin else reject(\"TENANT_MISMATCH\")\n      ensure actor.role == WarehouseOp || actor.role == Admin else reject(\"FORBIDDEN_ROLE\")\n      ensure order.status == Allocated || order.status == PartialShipped else reject(\"ORDER_NOT_SHIPPABLE\")\n      ensure shipQty >= 1 && shipQty <= 10000 else reject(\"INVALID_SHIP_QTY\")\n      ensure shipQty <= order.orderedQty - order.shippedQty else reject(\"OVER_SHIP\")\n      ensure shipQty <= lot.allocated && shipQty <= lot.onHand else reject(\"LOT_UNDERFLOW\")\n\n      let batchCrates = Packing.pack_crates(shipQty, sku.unitWeightKg, sku.maxCrateKg)\n      ensure batchCrates >= 1 else reject(\"BAD_CRATE_COUNT\")\n\n      lot.allocated -= shipQty\n      lot.onHand -= shipQty\n      order.shippedQty += shipQty\n      if order.shippedQty == order.orderedQty {\n        order.status = Fulfilled\n      } else {\n        order.status = PartialShipped\n      }\n\n      batch = ShipmentBatch(\n        id: batchId,\n        orgId: order.orgId,\n        orderId: order.id,\n        lotId: lot.id,\n        qty: shipQty,\n        crateCount: batchCrates,\n        dispatchedAt: Clock.now()\n      )\n      Db.save(lot)\n      Db.save(order)\n      Db.save(batch)\n      ShipmentEvents.emit(batch)\n    }\n  }\n\n  contract CancelGridOrder(\n    actor: Actor,\n    requestId: UUID,\n    orderId: UUID\n  ) {\n    guarantee: Atomic, ExactlyOnce\n    idempotency: requestId\n\n    onExecute {\n      order = Db.get(GridOrder, orderId) else reject(\"ORDER_NOT_FOUND\")\n      acct = Db.get(B2BAccount, order.accountId) else reject(\"ACCOUNT_NOT_FOUND\")\n      lot = Db.get(DepotLot, order.lotId) else reject(\"LOT_NOT_FOUND\")\n\n      ensure actor.orgId == order.orgId || actor.role == Admin else reject(\"TENANT_MISMATCH\")\n      ensure actor.orgId == acct.orgId || actor.role == Admin else reject(\"TENANT_MISMATCH\")\n      ensure actor.orgId == lot.orgId || actor.role == Admin else reject(\"TENANT_MISMATCH\")\n      ensure actor.role == CommercialDesk || actor.role == Admin else reject(\"FORBIDDEN_ROLE\")\n      ensure order.status == Allocated && order.shippedQty == 0 else reject(\"CANNOT_CANCEL\")\n      ensure lot.qcStatus == Cleared else reject(\"LOT_NOT_CLEARED\")\n      ensure order.orderedQty <= lot.allocated else reject(\"LOT_UNDERFLOW\")\n      ensure lot.available <= 9007199254740991 - order.orderedQty else reject(\"OVERFLOW\")\n      ensure order.quotedTotal <= acct.exposure else reject(\"EXPOSURE_UNDERFLOW\")\n\n      lot.allocated -= order.orderedQty\n      lot.available += order.orderedQty\n      acct.exposure -= order.quotedTotal\n      order.status = Cancelled\n\n      Db.save(acct)\n      Db.save(lot)\n      Db.save(order)\n      OrderEvents.emit(order)\n    }\n  }\n\n  query ListOrgOrders(actor: Actor, targetOrgId: UUID) -> List<GridOrder, 16> {\n    ensure actor.orgId == targetOrgId || actor.role == Admin else reject(\"TENANT_MISMATCH\")\n    rows = Db.where(GridOrder, row => row.orgId == targetOrgId, limit: 16)\n    return rows\n  }\n\n\n  dof: 1\n  record PackLine {\n    units: Quantity\n    unit_weight_kg: Quantity\n  }\n\n  record LoadPlan {\n    total_units: Quantity\n    total_weight_kg: Quantity\n    crate_count: Quantity\n  }\n\n  store Db: Relational<GridSKU, B2BAccount, DepotLot, GridOrder, ShipmentBatch>\n  stream LotEvents: EventQueue<DepotLot>\n  stream LedgerEvents: EventQueue<B2BAccount>\n  stream OrderEvents: EventQueue<GridOrder>\n  stream ShipmentEvents: EventQueue<ShipmentBatch>\n\n  forge Packing from \"./packing.z\" {\n    fn pack_crates(units: Quantity, unitWeightKg: Quantity, maxCrateKg: Quantity) -> Quantity\n      requires units >= 1 && units <= 10000 && unitWeightKg >= 1 && unitWeightKg <= 10000 && maxCrateKg >= unitWeightKg && maxCrateKg <= 100000\n      ensures result >= 1 && result <= units\n    fn tier_quote_minor(units: Quantity, unitPrice: Currency(USD), discountBps: Quantity) -> Currency(USD)\n      requires units >= 1 && units <= 10000 && unitPrice >= 0.01 && unitPrice <= 500000.00 && discountBps >= 0 && discountBps <= 2500\n      ensures result >= 0.00 && result <= units * unitPrice\n    fn plan_multi_line(lines: List<PackLine, 16>, maxCrateKg: Quantity) -> LoadPlan\n      requires lines.length >= 0 && lines.length <= 16 && maxCrateKg >= 1 && maxCrateKg <= 100000\n      ensures result.total_units >= 0 && result.total_weight_kg >= 0 && result.crate_count >= 1\n    unbounded fn bin_pack_crates(lines: List<PackLine, 16>, maxCrateKg: Quantity) -> Quantity\n      requires lines.length >= 0 && lines.length <= 16 && maxCrateKg >= 1 && maxCrateKg <= 100000\n      ensures result >= 0 && result <= lines.length\n  }\n\n}\n",
+  "forge_digests": {
+    "Packing": "sha256:4d78536faf1fe5c59e4d3f3f1337a4bc6ed41aecc7ab24303630af07cae219e2"
+  },
+  "entities": {
+    "GridSKU": {
+      "fields": [
+        {
+          "name": "id",
+          "type": "UUID"
+        },
+        {
+          "name": "skuCode",
+          "type": "String"
+        },
+        {
+          "name": "partClass",
+          "type": "String"
+        },
+        {
+          "name": "unitWeightKg",
+          "type": "Quantity"
+        },
+        {
+          "name": "maxCrateKg",
+          "type": "Quantity"
+        },
+        {
+          "name": "unitPrice",
+          "type": "Currency"
+        },
+        {
+          "name": "tierDiscountBps",
+          "type": "Quantity"
+        }
+      ],
+      "invariants": [
+        {
+          "name": "positive_weight",
+          "expr": "((unitWeightKg >= 1) && (unitWeightKg <= 10000))"
+        },
+        {
+          "name": "valid_crate_limit",
+          "expr": "((maxCrateKg >= unitWeightKg) && (maxCrateKg <= 100000))"
+        },
+        {
+          "name": "bounded_price",
+          "expr": "((unitPrice >= 0.01) && (unitPrice <= 500000.00))"
+        },
+        {
+          "name": "bounded_discount",
+          "expr": "((tierDiscountBps >= 0) && (tierDiscountBps <= 2500))"
+        }
+      ],
+      "uniques": [
+        [
+          "skuCode"
+        ]
+      ]
+    },
+    "B2BAccount": {
+      "fields": [
+        {
+          "name": "id",
+          "type": "UUID"
+        },
+        {
+          "name": "orgId",
+          "type": "UUID"
+        },
+        {
+          "name": "accountCode",
+          "type": "String"
+        },
+        {
+          "name": "creditLimit",
+          "type": "Currency"
+        },
+        {
+          "name": "exposure",
+          "type": "Currency"
+        },
+        {
+          "name": "creditHold",
+          "type": "Bool"
+        }
+      ],
+      "invariants": [
+        {
+          "name": "non_negative_exposure",
+          "expr": "(exposure >= 0.00)"
+        },
+        {
+          "name": "non_negative_limit",
+          "expr": "(creditLimit >= 0.00)"
+        },
+        {
+          "name": "within_credit_limit",
+          "expr": "(exposure <= creditLimit)"
+        }
+      ],
+      "uniques": [
+        [
+          "accountCode"
+        ]
+      ]
+    },
+    "DepotLot": {
+      "fields": [
+        {
+          "name": "id",
+          "type": "UUID"
+        },
+        {
+          "name": "orgId",
+          "type": "UUID"
+        },
+        {
+          "name": "skuId",
+          "type": "Ref<GridSKU>"
+        },
+        {
+          "name": "depotCode",
+          "type": "String"
+        },
+        {
+          "name": "lotCode",
+          "type": "String"
+        },
+        {
+          "name": "onHand",
+          "type": "Quantity"
+        },
+        {
+          "name": "available",
+          "type": "Quantity"
+        },
+        {
+          "name": "allocated",
+          "type": "Quantity"
+        },
+        {
+          "name": "quarantined",
+          "type": "Quantity"
+        },
+        {
+          "name": "qcStatus",
+          "type": "Enum"
+        },
+        {
+          "name": "inspectedAt",
+          "type": "Optional<Timestamp>"
+        }
+      ],
+      "invariants": [
+        {
+          "name": "non_negative_buckets",
+          "expr": "((((onHand >= 0) && (available >= 0)) && (allocated >= 0)) && (quarantined >= 0))"
+        },
+        {
+          "name": "bounded_lot_buckets",
+          "expr": "((((onHand <= 100000000) && (available <= 100000000)) && (allocated <= 100000000)) && (quarantined <= 100000000))"
+        },
+        {
+          "name": "lot_conservation",
+          "expr": "(onHand == ((available + allocated) + quarantined))"
+        },
+        {
+          "name": "cleared_requires_timestamp",
+          "expr": "((qcStatus != Cleared) || inspectedAt.isSome)"
+        },
+        {
+          "name": "quarantined_blocks_allocation",
+          "expr": "((qcStatus == Cleared) || ((available == 0) && (allocated == 0)))"
+        }
+      ],
+      "uniques": [
+        [
+          "depotCode",
+          "lotCode"
+        ]
+      ]
+    },
+    "GridOrder": {
+      "fields": [
+        {
+          "name": "id",
+          "type": "UUID"
+        },
+        {
+          "name": "orgId",
+          "type": "UUID"
+        },
+        {
+          "name": "accountId",
+          "type": "Ref<B2BAccount>"
+        },
+        {
+          "name": "lotId",
+          "type": "Ref<DepotLot>"
+        },
+        {
+          "name": "skuId",
+          "type": "Ref<GridSKU>"
+        },
+        {
+          "name": "orderedQty",
+          "type": "Quantity"
+        },
+        {
+          "name": "shippedQty",
+          "type": "Quantity"
+        },
+        {
+          "name": "crateCount",
+          "type": "Quantity"
+        },
+        {
+          "name": "quotedTotal",
+          "type": "Currency"
+        },
+        {
+          "name": "status",
+          "type": "Enum"
+        }
+      ],
+      "invariants": [
+        {
+          "name": "positive_ordered",
+          "expr": "((orderedQty >= 1) && (orderedQty <= 10000))"
+        },
+        {
+          "name": "bounded_shipped",
+          "expr": "((shippedQty >= 0) && (shippedQty <= orderedQty))"
+        },
+        {
+          "name": "positive_crates",
+          "expr": "(crateCount >= 1)"
+        },
+        {
+          "name": "non_negative_quote",
+          "expr": "(quotedTotal >= 0.00)"
+        }
+      ],
+      "uniques": []
+    },
+    "ShipmentBatch": {
+      "fields": [
+        {
+          "name": "id",
+          "type": "UUID"
+        },
+        {
+          "name": "orgId",
+          "type": "UUID"
+        },
+        {
+          "name": "orderId",
+          "type": "Ref<GridOrder>"
+        },
+        {
+          "name": "lotId",
+          "type": "Ref<DepotLot>"
+        },
+        {
+          "name": "qty",
+          "type": "Quantity"
+        },
+        {
+          "name": "crateCount",
+          "type": "Quantity"
+        },
+        {
+          "name": "dispatchedAt",
+          "type": "Timestamp"
+        }
+      ],
+      "invariants": [
+        {
+          "name": "positive_batch_qty",
+          "expr": "(qty >= 1)"
+        },
+        {
+          "name": "positive_batch_crates",
+          "expr": "(crateCount >= 1)"
+        }
+      ],
+      "uniques": []
+    }
+  },
+  "contracts": [
+    "RegisterSKU",
+    "OpenB2BAccount",
+    "RecordPayment",
+    "ReceiveDepotLot",
+    "PassDielectricQC",
+    "FailDielectricQC",
+    "CreateGridOrder",
+    "ShipOrderBatch",
+    "CancelGridOrder"
+  ],
+  "queries": [
+    "ListClearedLots",
+    "ListOrgOrders"
+  ],
+  "applied_migrations": []
+}

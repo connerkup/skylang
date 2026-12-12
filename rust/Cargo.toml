@@ -1,0 +1,10 @@
+[workspace]
+members = ["crates/skylang-e3", "crates/skylang-core", "crates/skylang-wasm"]
+resolver = "2"
+
+[workspace.package]
+version = "1.3.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/connerkup/skylang"
+homepage = "https://learn.skylang.dev"

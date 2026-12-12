@@ -1,0 +1,66 @@
+#!/bin/sh
+# H-ret2 collaborator CLI: run a sealed native artifact without CPython.
+#
+#   ./tooling/skylang_hret2              # n1d closed-loop (default)
+#   ./tooling/skylang_hret2 tiny|n1d|n2b|c1o|codegen|f11|zparse|z4
+#   ./tooling/skylang_hret2 /path/to/sealed.elf
+#
+# Rebuild on skylang-flex (aarch64, default): tooling/build_hret2_flex.sh
+# Rebuild locally (host AOT):                 tooling/build_hret2_sealed_elf.py
+# Modal CPU is x86_64 escape hatch only:      tooling/modal_build_hret2.py
+# Rebuild kernel (cc only):  cc -O1 -Wall -o kernel/hret2_run kernel/hret2_run.c
+set -eu
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+KERNEL="$ROOT/kernel/hret2_run"
+MODE="${1:-closed-loop}"
+
+case "$MODE" in
+  tiny)
+    ELF="$ROOT/bootstrap/y0/artifacts/hret2_sealed.elf"
+    ;;
+  closed-loop|n1d)
+    ELF="$ROOT/bootstrap/y0/artifacts/hret2_closed_loop.elf"
+    ;;
+  n2b)
+    ELF="$ROOT/bootstrap/y0/artifacts/hret2_n2b.elf"
+    ;;
+  c1o)
+    ELF="$ROOT/bootstrap/y0/artifacts/hret2_c1o.elf"
+    ;;
+  codegen)
+    ELF="$ROOT/bootstrap/y0/artifacts/hret2_codegen.elf"
+    ;;
+  f11)
+    ELF="$ROOT/bootstrap/y0/artifacts/hret2_f11.elf"
+    ;;
+  zparse)
+    ELF="$ROOT/bootstrap/y0/artifacts/hret2_zparse.elf"
+    ;;
+  z4)
+    ELF="$ROOT/bootstrap/y0/artifacts/hret2_z4.elf"
+    ;;
+  *)
+    if [ -f "$MODE" ]; then
+      ELF="$MODE"
+    elif [ -f "$ROOT/$MODE" ]; then
+      ELF="$ROOT/$MODE"
+    else
+      echo "usage: skylang_hret2 [closed-loop|tiny|n1d|n2b|c1o|codegen|f11|zparse|z4|<elf>]" >&2
+      exit 2
+    fi
+    ;;
+esac
+
+if [ ! -x "$ELF" ]; then
+  echo "skylang_hret2: missing sealed ELF $ELF" >&2
+  echo "rebuild: tooling/build_hret2_flex.sh (or tooling/build_hret2_sealed_elf.py)" >&2
+  exit 127
+fi
+
+if [ ! -x "$KERNEL" ]; then
+  echo "skylang_hret2: missing kernel $KERNEL" >&2
+  echo "rebuild: cc -O1 -Wall -o kernel/hret2_run kernel/hret2_run.c" >&2
+  exit 127
+fi
+
+exec "$KERNEL" "$ELF"

@@ -1,0 +1,43 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+dist/
+build/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+target/
+node_modules/
+tooling/tscheck/generated/
+.DS_Store
+*.log
+.env
+.wrangler/
+
+# Built H-ret2 kernel (C source is canonical)
+kernel/hret2_run
+
+# Test-generated H-ret2 probes
+bootstrap/y0/artifacts/hret2_probe_*
+
+# Contributor / local
+.agents/
+demos/
+.wrangler/
+package-lock.json
+package.json
+!tooling/tscheck/package.json
+!tooling/tscheck/package-lock.json
+!studio/package.json
+!studio/package-lock.json
+!editors/vscode/package.json
+!editors/vscode/package-lock.json
+editors/vscode/out/
+!academy/package.json
+!academy/package-lock.json
+academy/dist/
+academy/public/skylang_wasm.wasm
+*.png
+!academy/public/og-card.png

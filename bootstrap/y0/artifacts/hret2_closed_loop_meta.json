@@ -1,0 +1,41 @@
+{
+  "rung": "H-ret2b",
+  "kind": "closed-loop-n1d",
+  "honesty": "Frozen y0c_module_closed_loop.lxb + native_wedge_n1d.ly AOT ELF. Run: tooling/skylang_hret2 <elf> (no CPython). Python still AOT-rebuilds (prefer skylang-flex; Modal is x86_64 escape hatch). Not CompCert.",
+  "subject": "bootstrap/y0/native_wedge_n1d.ly",
+  "entry_fid": 0,
+  "arch": "aarch64",
+  "pipeline_word_count": 14,
+  "pipeline_eval": 42,
+  "sha256_words": "7ef42b7ffd3adfaacfcfd1413e4243f4c339277be7422192463156bfa7592d35",
+  "first3": [
+    2952790024,
+    2438987776,
+    2186280960
+  ],
+  "last3": [
+    274157568,
+    2433024000,
+    822083584
+  ],
+  "sha256_elf": "dd44a7782d7eefde815f929ebc7d7dd489729a10170ea77f9f32b2ff7082901f",
+  "sha256_lxb": "44de87a4f6f05f11e7a7170275569de93d37a6387260ce6d26a262a381b5f45d",
+  "elf_bytes": 3145848,
+  "lxb_bytes": 150760,
+  "expected_words": [
+    2952790024,
+    2438987776,
+    2186280960,
+    2707750918,
+    2434138112,
+    4278190081,
+    2434138112,
+    4278190085,
+    2186280980,
+    2440364032,
+    2186280982,
+    274157568,
+    2433024000,
+    822083584
+  ]
+}

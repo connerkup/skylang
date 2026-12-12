@@ -1,0 +1,8 @@
+# Default review routing for maintainers.
+*       @connerkup
+
+# Clay / Y0 corridor — coordinate before large subject-size or seed changes.
+/bootstrap/y0/              @connerkup
+/src/skylang/clay/          @connerkup
+/tooling/modal_*.py         @connerkup
+/tests/test_y0_*.py         @connerkup

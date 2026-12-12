@@ -1,0 +1,27 @@
+(* Language X Surfaces — EBNF fragment v0.2 design reference
+   NOT executed by the toolchain.
+   Covered by grammar/language_x.lark. Extends v0.1 design reference.
+*)
+
+surface_mode      = "Import" | "Export" | "ImportExport" ;
+surface_authority = "Compiler" | "Craftsman" | "Shared" ;
+surface_media     = "CSS" | "Html" | "Js" | "TypeScriptModule" | "OpenAPI"
+                  | "TerraformModule" | "TextFile" | ident ;
+
+surface_prop      = "path" , ":" , string
+                  | "mode" , ":" , surface_mode
+                  | "authority" , ":" , surface_authority
+                  | "package" , ":" , string
+                  | "version" , ":" , string ;
+
+surface_decl      = "surface" , ident , ":" , surface_media , "{" ,
+                      { surface_prop } ,
+                    "}" ;
+
+(* Catalog handles used from views/contracts — not foreign syntax *)
+surface_handle    = ident , "." , ident , { "." , ident } ;
+                    (* e.g. WebStyles.classes.cardPrimary *)
+
+view_style_prop   = "style" , ":" , surface_handle ;
+
+(* system_decl body also admits surface_decl *)

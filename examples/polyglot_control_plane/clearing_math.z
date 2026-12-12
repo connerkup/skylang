@@ -1,0 +1,7 @@
+fn settled_fee(amount: Quantity, bps: Quantity) -> Quantity
+  requires amount >= 0 && amount <= 100000 && bps >= 0 && bps <= 500
+  ensures result >= 0 && result <= amount
+{
+  let fee: Quantity = (amount * bps) / 10000;
+  return fee;
+}

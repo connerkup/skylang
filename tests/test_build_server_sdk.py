@@ -1,0 +1,374 @@
+"""End-to-end tests for PR 4: `skylang build` full-stack Node/Express server, HS256 JWT auth, and typed client.ts SDK."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+from skylang.cli import main as cli_main
+
+ROOT = Path(__file__).resolve().parents[1]
+TSCHECK = ROOT / "tooling" / "tscheck"
+
+BATCH_CALC_Z = """module fleet.batch_calc
+
+struct BatchLine {
+  qty: i64
+  unit_weight: i64
+}
+
+struct BatchSummary {
+  total_qty: i64
+  total_weight: i64
+  overweight: bool
+}
+
+pub fn summarize_batch(lines_ptr: *BatchLine, lines_len: i64, weight_limit: i64) -> *BatchSummary
+  requires lines_len >= 0 && lines_len <= 16 && weight_limit >= 1
+  ensures result.total_qty >= 0 && result.total_weight >= 0
+{
+  let mut q: i64 = 0;
+  let mut w: i64 = 0;
+  for i in 0..lines_len
+    invariant q >= 0 && q <= i * 1000 && w >= 0 && w <= i * 1000000
+  {
+    let mut lq: i64 = lines_ptr[i].qty;
+    let mut lw: i64 = lines_ptr[i].unit_weight;
+    if lq < 0 {
+      lq = 0;
+    }
+    if lq > 1000 {
+      lq = 1000;
+    }
+    if lw < 0 {
+      lw = 0;
+    }
+    if lw > 1000 {
+      lw = 1000;
+    }
+    q = q + lq;
+    w = w + (lq * lw);
+  }
+  let out: *BatchSummary = mem_alloc(3);
+  out.total_qty = q;
+  out.total_weight = w;
+  out.overweight = w > weight_limit;
+  return out;
+}
+
+pub unbounded fn weighted_total(lines_ptr: *BatchLine, lines_len: i64) -> i64
+  requires lines_len >= 0 && lines_len <= 16
+  ensures result >= 0
+{
+  let mut i: i64 = 0;
+  let mut total: i64 = 0;
+  while i < lines_len {
+    total = total + (lines_ptr[i].qty * lines_ptr[i].unit_weight);
+    i = i + 1;
+  }
+  if total < 0 {
+    return 0;
+  }
+  return total;
+}
+"""
+
+SERVICE_LX = """system FleetService {
+  principal Operator {
+    userId: UUID
+    tenantId: UUID
+  }
+
+  record BatchLine {
+    qty: Int
+    unit_weight: Int
+  }
+
+  record BatchSummary {
+    total_qty: Int
+    total_weight: Int
+    overweight: Bool
+  }
+
+  forge BatchCalc from "./batch_calc.z" {
+    fn summarize_batch(lines: List<BatchLine, 16>, weight_limit: Int) -> BatchSummary
+      requires lines.length >= 0 && lines.length <= 16 && weight_limit >= 1
+      ensures result.total_qty >= 0 && result.total_weight >= 0
+
+    unbounded fn weighted_total(lines: List<BatchLine, 16>) -> Int
+      requires lines.length >= 0 && lines.length <= 16
+      ensures result >= 0
+  }
+
+  entity Manifest {
+    id: UUID
+    tenantId: UUID
+    totalQty: Int
+    totalWeight: Int
+    overweight: Bool
+
+    invariant NonNegQty: totalQty >= 0
+    invariant NonNegWeight: totalWeight >= 0
+  }
+
+  store Db: Relational<Manifest>
+  stream Events: EventQueue<Manifest>
+
+  policy TenantIsolation on Manifest: actor.tenantId == row.tenantId
+
+  contract CreateManifest(
+    requestId: UUID,
+    actor: Operator,
+    tenantId: UUID,
+    lines: List<BatchLine, 16>,
+    weightLimit: Int
+  ) {
+    guarantee: ExactlyOnce, Atomic
+    idempotency: requestId
+
+    onExecute {
+      ensure weightLimit >= 1 else reject("BAD_LIMIT")
+      ensure lines.length >= 0 && lines.length <= 16 else reject("BAD_LEN")
+      ensure actor.tenantId == tenantId else reject("TENANT_MISMATCH")
+
+      let summary = BatchCalc.summarize_batch(lines, weightLimit)
+      m = Manifest(
+        id: UUID.generate(),
+        tenantId: tenantId,
+        totalQty: summary.total_qty,
+        totalWeight: summary.total_weight,
+        overweight: summary.overweight
+      )
+      Db.save(m)
+      Events.emit(m)
+    }
+  }
+
+  query ListTenantManifests(actor: Operator, tenantId: UUID) -> List<Manifest, 25> {
+    ensure actor.tenantId == tenantId else reject("TENANT_MISMATCH")
+    rows = Db.where(Manifest, row => row.tenantId == tenantId, limit: 25)
+    return rows
+  }
+}
+"""
+
+
+def test_skylang_build_emits_server_sdk_and_runs_e2e(tmp_path: Path):
+    proj = tmp_path / "fleet_proj"
+    proj.mkdir()
+    (proj / "batch_calc.z").write_text(BATCH_CALC_Z, encoding="utf-8")
+    (proj / "main.lx").write_text(SERVICE_LX, encoding="utf-8")
+
+    out_dir = tmp_path / "dist_out"
+    rc = cli_main(["build", str(proj), "--out", str(out_dir)])
+    assert rc == 0
+
+    expected_files = [
+        "server.ts",
+        "client.ts",
+        "routers.ts",
+        "auth.ts",
+        "infrastructure.ts",
+        "migrate.ts",
+        "outbox_worker.ts",
+        "schema.sql",
+        "migrations/0001_initial.sql",
+        "openapi.json",
+        "Dockerfile",
+        "package.json",
+        "tsconfig.json",
+        "wasm/BatchCalc.wasm",
+        "build_manifest.json",
+    ]
+    for rel in expected_files:
+        assert (out_dir / rel).is_file(), f"missing built file {rel}"
+
+    wasm_bytes = (out_dir / "wasm" / "BatchCalc.wasm").read_bytes()
+    assert wasm_bytes[:4] == b"\x00asm"
+
+    client_src = (out_dir / "client.ts").read_text(encoding="utf-8")
+    assert "express" not in client_src
+    assert "knex" not in client_src
+
+    # Copy to TSCHECK/generated/build_sdk_test for full tsc --noEmit + live HTTP/JWT execution
+    gen_dir = TSCHECK / "generated" / "build_sdk_test"
+    if gen_dir.exists():
+        shutil.rmtree(gen_dir)
+    shutil.copytree(out_dir, gen_dir)
+
+    # Typecheck emitted build against tooling/tscheck node_modules
+    (gen_dir / "tsconfig.tscheck.json").write_text(
+        json.dumps(
+            {
+                "extends": "../../tsconfig.json",
+                "compilerOptions": {"noEmit": True},
+                "include": [
+                    "server.ts",
+                    "client.ts",
+                    "routers.ts",
+                    "auth.ts",
+                    "migrate.ts",
+                    "outbox_worker.ts",
+                    "infrastructure.ts",
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    npx_bin = shutil.which("npx") or "npx"
+    subprocess.run(
+        [npx_bin, "--prefix", str(TSCHECK), "tsc", "-p", str(gen_dir / "tsconfig.tscheck.json")],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    # Swap infrastructure.ts to memory_runtime.ts so we can boot real HTTP server + JWT auth without Postgres
+    (gen_dir / "infrastructure.ts").write_text(
+        'export * from "../../memory_runtime";\n'
+        'import * as mem from "../../memory_runtime";\n'
+        "export const db = mem.db;\n"
+        "export const eventQueue = mem.eventQueue;\n",
+        encoding="utf-8",
+    )
+
+    driver = '''import * as http from "node:http";
+import { resetMemoryDb } from "../../memory_runtime";
+import { createApp, signJwtHs256 } from "./server";
+import { createClient, createBatchCalcWasm, SkyLangApiError } from "./client";
+
+async function main() {
+  resetMemoryDb();
+  const secret = "test-jwt-secret-v03";
+  const app = createApp({ jwtSecret: secret });
+  const srv = http.createServer(app);
+  await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", () => resolve()));
+  const addr = srv.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  const tenantA = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const tenantB = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const userA = "11111111-1111-4111-8111-111111111111";
+
+  let currentToken: string | null = null;
+  const client = createClient({
+    baseUrl,
+    getToken: () => currentToken,
+  });
+
+  try {
+    const health = await client.health();
+    if (!health.ok || health.system !== "FleetService") {
+      throw new Error("health check failed: " + JSON.stringify(health));
+    }
+    const spec = await client.openapi();
+    if (!spec.paths || !spec.paths["/createmanifest"]) {
+      throw new Error("openapi missing paths");
+    }
+
+    // 1. Unauthenticated request -> 401
+    let unauthStatus = 0;
+    try {
+      await client.createManifest({
+        requestId: "99999999-9999-4999-8999-999999999999",
+        tenantId: tenantA,
+        lines: [{ qty: 2, unit_weight: 10 }],
+        weightLimit: 100,
+      });
+    } catch (e) {
+      if (e instanceof SkyLangApiError) unauthStatus = e.status;
+    }
+    if (unauthStatus !== 401) throw new Error("expected 401 without JWT, got " + unauthStatus);
+
+    // 2. Tampered JWT -> 401
+    currentToken = signJwtHs256({ userId: userA, tenantId: tenantA }, "wrong-secret");
+    let badSigStatus = 0;
+    try {
+      await client.createManifest({
+        requestId: "88888888-8888-4888-8888-888888888888",
+        tenantId: tenantA,
+        lines: [{ qty: 2, unit_weight: 10 }],
+        weightLimit: 100,
+      });
+    } catch (e) {
+      if (e instanceof SkyLangApiError) badSigStatus = e.status;
+    }
+    if (badSigStatus !== 401) throw new Error("expected 401 on bad JWT sig, got " + badSigStatus);
+
+    // 3. Valid JWT for Tenant A + spoofed actor in raw body (server must overwrite from JWT and succeed for Tenant A)
+    const tokenA = signJwtHs256({ userId: userA, tenantId: tenantA }, secret);
+    const spoofRes = await fetch(`${baseUrl}/createmanifest`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${tokenA}`,
+      },
+      body: JSON.stringify({
+        requestId: "77777777-7777-4777-8777-777777777777",
+        actor: { userId: userA, tenantId: tenantB },
+        tenantId: tenantA,
+        lines: [{ qty: 3, unit_weight: 10 }, { qty: 5, unit_weight: 20 }],
+        weightLimit: 100,
+      }),
+    });
+    const spoofBody = await spoofRes.json();
+    if (spoofRes.status !== 200) throw new Error("expected 200 when JWT is TenantA, got " + spoofRes.status + " " + JSON.stringify(spoofBody));
+
+    // 4. Cross-tenant attempt with TenantA JWT -> rejected by TenantA != TenantB check
+    currentToken = tokenA;
+    let crossStatus = 0;
+    try {
+      await client.createManifest({
+        requestId: "66666666-6666-4666-8666-666666666666",
+        tenantId: tenantB,
+        lines: [{ qty: 1, unit_weight: 10 }],
+        weightLimit: 50,
+      });
+    } catch (e) {
+      if (e instanceof SkyLangApiError) crossStatus = e.status;
+    }
+    if (crossStatus < 400) throw new Error("expected cross-tenant rejection, got " + crossStatus);
+
+    // 5. Protected GET query via SDK
+    const qRes = await client.listTenantManifests({ tenantId: tenantA });
+    const listRows = Array.isArray(qRes) ? qRes : qRes.rows;
+    if (!Array.isArray(listRows) || listRows.length !== 1 || listRows[0].total_weight !== 130) {
+      throw new Error("unexpected query rows: " + JSON.stringify(qRes));
+    }
+
+    // 6. Browser-callable Wasm export from client.ts
+    const wasm = createBatchCalcWasm();
+    const summary = wasm.summarize_batch([{ qty: 3, unit_weight: 10 }, { qty: 5, unit_weight: 20 }], 100);
+    const wtotal = wasm.weighted_total([{ qty: 3, unit_weight: 10 }, { qty: 5, unit_weight: 20 }]);
+    if (summary.total_qty !== 8 || summary.total_weight !== 130 || summary.overweight !== true || wtotal !== 130) {
+      throw new Error("client wasm mismatch: " + JSON.stringify({ summary, wtotal }));
+    }
+
+    console.log(JSON.stringify({ ok: true, summary, wtotal, rowCount: listRows.length }));
+  } finally {
+    srv.close();
+  }
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+'''
+    (gen_dir / "driver.ts").write_text(driver, encoding="utf-8")
+    proc = subprocess.run(
+        [npx_bin, "--prefix", str(TSCHECK), "tsx", str(gen_dir / "driver.ts")],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"driver failed:\n{proc.stdout}\n{proc.stderr}"
+    payload = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert payload == {
+        "ok": True,
+        "summary": {"total_qty": 8, "total_weight": 130, "overweight": True},
+        "wtotal": 130,
+        "rowCount": 1,
+    }

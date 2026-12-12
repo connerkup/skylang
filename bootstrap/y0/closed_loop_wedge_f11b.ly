@@ -1,0 +1,4 @@
+system Foo {
+  entity Bar {
+  }
+}

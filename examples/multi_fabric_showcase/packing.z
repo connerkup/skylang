@@ -1,0 +1,3 @@
+pub fn calc_boxes(units: i64, cap: i64) -> i64 {
+  return (units + cap - 1) / cap;
+}

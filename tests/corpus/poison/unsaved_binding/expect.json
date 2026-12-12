@@ -1,0 +1,11 @@
+{
+  "schema": "language_x.corpus.v0.1",
+  "kind": "poison",
+  "profile": "contract_baseline",
+  "system": "Probe",
+  "contract": "Adjust",
+  "expect": {
+    "halted": true,
+    "codes": ["LXS001"]
+  }
+}

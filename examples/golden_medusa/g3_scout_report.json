@@ -1,0 +1,338 @@
+{
+  "subject": "medusa",
+  "pin_tag": "v2.18.0",
+  "pin_commit": "b574ef20cbd58bc6a3361a3da969070e6ca97846",
+  "loom": "examples/golden_medusa/golden.lx",
+  "posture": "scout",
+  "diff_posture": "schema-model-excerpts",
+  "parity_claimed": false,
+  "gaps_abort_spine": false,
+  "ok": true,
+  "covered": [
+    "InventoryLevel.stockedQuantity \u2194 stocked_quantity",
+    "InventoryLevel.reservedQuantity \u2194 reserved_quantity",
+    "available \u2248 stocked - reserved (Medusa computed available_quantity; Loom enforces via ensure, not a stored field)",
+    "Reservation.quantity \u2194 ReservationItem.quantity",
+    "CartLine.quantity \u2194 cart LineItem.quantity",
+    "Variant.sku \u2194 ProductVariant.sku",
+    "Reservation.cartLineId \u2194 ReservationItem.line_item_id",
+    "Variant.allowBackorder \u2194 ProductVariant.allow_backorder (fields; bypass held)",
+    "Reservation.allowBackorder \u2194 ReservationItem.allow_backorder (fields; bypass held)",
+    "InventoryItem entity \u2194 Medusa InventoryItem module model",
+    "InventoryLevel.inventoryItemId \u2194 InventoryLevel.inventory_item",
+    "StockLocation + level.locationId \u2194 InventoryLevel.location_id",
+    "Variant.deleted \u2194 soft-delete deleted_at posture (thin Int bit)",
+    "InventoryLevel.metadata \u2194 oracle metadata (String stand-in for JSON)",
+    "Reservation.metadata \u2194 ReservationItem.metadata (String stand-in)",
+    "InventoryLevel stocked/reserved Quantity \u2194 Medusa bigNumber stock counts (Currency covers money)",
+    "StockLocation entity \u2194 stock-location module StockLocation model",
+    "Order model oracle vendored (loom still reserve-only \u2014 expressiveness hold)"
+  ],
+  "closed_gaps": [
+    {
+      "kind": "reservation_line_link",
+      "closed_at": "2026-08-17",
+      "note": "Reservation.cartLineId persisted; maps Medusa ReservationItem.line_item_id"
+    },
+    {
+      "kind": "backorder_flag",
+      "closed_at": "2026-08-17",
+      "note": "Variant/Reservation.allowBackorder Int(0|1) mapped; INSUFFICIENT_AVAILABLE still fail-closed (behavioral soft-OR held \u2014 proof gate)"
+    },
+    {
+      "kind": "inventory_item_indirection",
+      "closed_at": "2026-08-17",
+      "note": "InventoryLevel.inventoryItemId \u2192 InventoryItem.variantId (Medusa item indirection)"
+    },
+    {
+      "kind": "location_model",
+      "closed_at": "2026-08-17",
+      "note": "StockLocation entity; ReserveStock resolves InventoryLevel.locationId"
+    },
+    {
+      "kind": "soft_delete",
+      "closed_at": "2026-08-17",
+      "note": "Variant.deleted Int(0|1); ReserveStock rejects deleted variants (thin deleted_at)"
+    },
+    {
+      "kind": "metadata_json",
+      "closed_at": "2026-08-17",
+      "note": "metadata: String on InventoryLevel + Reservation (thin JSON stand-in)"
+    },
+    {
+      "kind": "money_bignumber",
+      "closed_at": "2026-08-17",
+      "note": "Currency (money) already in tower; Quantity landed for Medusa bigNumber stock counts \u2014 golden.lx uses Quantity for stocked/reserved/line qty"
+    }
+  ],
+  "field_inventory": [
+    {
+      "oracle": "inventory/inventory-level.ts",
+      "field_count": 7,
+      "mapped_count": 6,
+      "unmapped_count": 1,
+      "mapped": [
+        "available_quantity",
+        "inventory_item",
+        "location_id",
+        "metadata",
+        "reserved_quantity",
+        "stocked_quantity"
+      ],
+      "unmapped": [
+        "incoming_quantity"
+      ]
+    },
+    {
+      "oracle": "inventory/reservation-item.ts",
+      "field_count": 9,
+      "mapped_count": 5,
+      "unmapped_count": 4,
+      "mapped": [
+        "allow_backorder",
+        "line_item_id",
+        "location_id",
+        "metadata",
+        "quantity"
+      ],
+      "unmapped": [
+        "created_by",
+        "description",
+        "external_id",
+        "raw_quantity"
+      ]
+    },
+    {
+      "oracle": "inventory/inventory-item.ts",
+      "field_count": 18,
+      "mapped_count": 5,
+      "unmapped_count": 13,
+      "mapped": [
+        "length",
+        "metadata",
+        "reserved_quantity",
+        "sku",
+        "stocked_quantity"
+      ],
+      "unmapped": [
+        "description",
+        "height",
+        "hs_code",
+        "location_levels",
+        "material",
+        "mid_code",
+        "origin_country",
+        "requires_shipping",
+        "reservation_items",
+        "thumbnail",
+        "title",
+        "weight",
+        "width"
+      ]
+    },
+    {
+      "oracle": "cart/line-item.ts",
+      "field_count": 39,
+      "mapped_count": 8,
+      "unmapped_count": 31,
+      "mapped": [
+        "cart",
+        "metadata",
+        "quantity",
+        "subtotal",
+        "total",
+        "unit_price",
+        "variant_id",
+        "variant_sku"
+      ],
+      "unmapped": [
+        "adjustments",
+        "compare_at_unit_price",
+        "discount_tax_total",
+        "discount_total",
+        "is_custom_price",
+        "is_discountable",
+        "is_giftcard",
+        "is_tax_inclusive",
+        "item_subtotal",
+        "item_tax_total",
+        "item_total",
+        "original_subtotal",
+        "original_tax_total",
+        "original_total",
+        "product_collection",
+        "product_description",
+        "product_handle",
+        "product_id",
+        "product_subtitle",
+        "product_title",
+        "product_type",
+        "product_type_id",
+        "requires_shipping",
+        "subtitle",
+        "tax_lines",
+        "tax_total",
+        "thumbnail",
+        "title",
+        "variant_barcode",
+        "variant_option_values",
+        "variant_title"
+      ]
+    },
+    {
+      "oracle": "product/product-variant.ts",
+      "field_count": 20,
+      "mapped_count": 5,
+      "unmapped_count": 15,
+      "mapped": [
+        "allow_backorder",
+        "ean",
+        "length",
+        "metadata",
+        "sku"
+      ],
+      "unmapped": [
+        "barcode",
+        "height",
+        "hs_code",
+        "images",
+        "manage_inventory",
+        "material",
+        "mid_code",
+        "options",
+        "origin_country",
+        "thumbnail",
+        "title",
+        "upc",
+        "variant_rank",
+        "weight",
+        "width"
+      ]
+    },
+    {
+      "oracle": "stock-location/stock-location.ts",
+      "field_count": 2,
+      "mapped_count": 2,
+      "unmapped_count": 0,
+      "mapped": [
+        "metadata",
+        "name"
+      ],
+      "unmapped": []
+    },
+    {
+      "oracle": "order/order.ts",
+      "field_count": 20,
+      "mapped_count": 4,
+      "unmapped_count": 16,
+      "mapped": [
+        "email",
+        "items",
+        "metadata",
+        "status"
+      ],
+      "unmapped": [
+        "canceled_at",
+        "credit_lines",
+        "currency_code",
+        "custom_display_id",
+        "customer_id",
+        "display_id",
+        "is_draft_order",
+        "locale",
+        "no_notification",
+        "region_id",
+        "returns",
+        "sales_channel_id",
+        "shipping_methods",
+        "summary",
+        "transactions",
+        "version"
+      ]
+    },
+    {
+      "oracle": "order/line-item.ts",
+      "field_count": 26,
+      "mapped_count": 4,
+      "unmapped_count": 22,
+      "mapped": [
+        "metadata",
+        "unit_price",
+        "variant_id",
+        "variant_sku"
+      ],
+      "unmapped": [
+        "adjustments",
+        "compare_at_unit_price",
+        "is_custom_price",
+        "is_discountable",
+        "is_giftcard",
+        "is_tax_inclusive",
+        "product_collection",
+        "product_description",
+        "product_handle",
+        "product_id",
+        "product_subtitle",
+        "product_title",
+        "product_type",
+        "product_type_id",
+        "requires_shipping",
+        "subtitle",
+        "tax_lines",
+        "thumbnail",
+        "title",
+        "variant_barcode",
+        "variant_option_values",
+        "variant_title"
+      ]
+    }
+  ],
+  "gaps": [
+    {
+      "kind": "cart_surface_area",
+      "detail": "Expressiveness: Medusa LineItem (unit_price, tax, adjustments, snapshots) vs CartLine qty+variant \u2014 needs richer Loom entity/contract surface for 1-1.",
+      "gap_class": "expressiveness"
+    },
+    {
+      "kind": "order_module",
+      "detail": "Expressiveness: pinned order module vs reserve-only spine \u2014 Order/OrderLineItem oracle models vendored; needs Order/placement vocabulary Loom can say and emit/seal honestly for 1-1. (oracle order models present: True)",
+      "gap_class": "expressiveness"
+    },
+    {
+      "kind": "oracle_fields_unmapped",
+      "detail": "inventory/inventory-level.ts: unmapped model fields (1/7): incoming_quantity",
+      "gap_class": "probe"
+    },
+    {
+      "kind": "oracle_fields_unmapped",
+      "detail": "inventory/reservation-item.ts: unmapped model fields (4/9): created_by, description, external_id, raw_quantity",
+      "gap_class": "probe"
+    },
+    {
+      "kind": "oracle_fields_unmapped",
+      "detail": "inventory/inventory-item.ts: unmapped model fields (13/18): description, height, hs_code, location_levels, material, mid_code, origin_country, requires_shipping, reservation_items, thumbnail, title, weight, width",
+      "gap_class": "probe"
+    },
+    {
+      "kind": "oracle_fields_unmapped",
+      "detail": "cart/line-item.ts: unmapped model fields (31/39): adjustments, compare_at_unit_price, discount_tax_total, discount_total, is_custom_price, is_discountable, is_giftcard, is_tax_inclusive, item_subtotal, item_tax_total, item_total, original_subtotal, original_tax_total, original_total, product_collection, product_description, product_handle, product_id, product_subtitle, product_title, product_type, product_type_id, requires_shipping, subtitle, tax_lines, tax_total, thumbnail, title, variant_barcode, variant_option_values, variant_title",
+      "gap_class": "probe"
+    },
+    {
+      "kind": "oracle_fields_unmapped",
+      "detail": "product/product-variant.ts: unmapped model fields (15/20): barcode, height, hs_code, images, manage_inventory, material, mid_code, options, origin_country, thumbnail, title, upc, variant_rank, weight, width",
+      "gap_class": "probe"
+    },
+    {
+      "kind": "oracle_fields_unmapped",
+      "detail": "order/order.ts: unmapped model fields (16/20): canceled_at, credit_lines, currency_code, custom_display_id, customer_id, display_id, is_draft_order, locale, no_notification, region_id, returns, sales_channel_id, shipping_methods, summary, transactions, version",
+      "gap_class": "probe"
+    },
+    {
+      "kind": "oracle_fields_unmapped",
+      "detail": "order/line-item.ts: unmapped model fields (22/26): adjustments, compare_at_unit_price, is_custom_price, is_discountable, is_giftcard, is_tax_inclusive, product_collection, product_description, product_handle, product_id, product_subtitle, product_title, product_type, product_type_id, requires_shipping, subtitle, tax_lines, thumbnail, title, variant_barcode, variant_option_values, variant_title",
+      "gap_class": "probe"
+    }
+  ],
+  "integrity_errors": []
+}

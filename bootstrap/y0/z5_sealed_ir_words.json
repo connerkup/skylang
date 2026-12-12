@@ -1,0 +1,6 @@
+{
+  "fixture": "z_subset_region.z",
+  "declared_subset": "module + pub fn 0-param region Frame body (no MMIO/asm)",
+  "magic": 12001,
+  "sealed_ir_words": [12001, 1, 1, 0, 2]
+}

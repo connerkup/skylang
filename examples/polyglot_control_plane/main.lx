@@ -1,0 +1,63 @@
+import "./ledger.lx"
+
+system HeliosControlPlane:
+  dof: 1
+  forge ClearingMath from "./clearing_math.z":
+    fn settled_fee(amount: Quantity, bps: Quantity) -> Quantity
+      requires amount >= 0 && amount <= 100000 && bps >= 0 && bps <= 500
+      ensures result >= 0 && result <= amount
+
+  fabric RiskWorker (python) from "./risk_worker.py" timeout 2000:
+    fn score_margin(balance: Quantity, notional: Quantity) -> Quantity
+      requires balance >= 0 && notional >= 0
+      ensures result >= 0 && result <= 100
+
+  stitch ClearingEvents:
+    Ping()
+
+  contract SettleClearing(acct_id: UUID, amount: Quantity, bps: Quantity):
+    dof: 2
+    outcomes: settled, held
+    guarantee: Atomic
+    require amount >= 0 && amount <= 100000 else "BAD_AMOUNT"
+    require bps >= 0 && bps <= 500 else "BAD_BPS"
+    acct = Db.get(ClearingAccount, acct_id) else "NO_ACCT"
+    require acct.balance <= 1000000 else "BAL_CAP"
+    require acct.reserved <= 1000000 else "RES_CAP"
+    let fee: Quantity = ClearingMath.settled_fee(amount, bps)
+    let score: Quantity = RiskWorker.score_margin(acct.balance, amount)
+    if score >= 50 && acct.balance >= amount:
+      acct.balance = acct.balance - amount
+      acct.reserved = acct.reserved + fee
+      acct.status = "settled"
+      outcome settled
+    else:
+      acct.status = "held"
+      outcome held
+    Db.save(acct)
+
+  contract DrainReserve(acct_id: UUID, steps: Quantity):
+    guarantee: Atomic
+    require steps >= 0 && steps <= 10 else "BAD_STEPS"
+    acct = Db.get(ClearingAccount, acct_id) else "NO_ACCT"
+    require acct.reserved >= steps else "LOW_RES"
+    let rem: Quantity = steps
+    while rem > 0 invariant rem >= 0 && acct.reserved >= rem decreases rem:
+      acct.reserved = acct.reserved - 1
+      set rem = rem - 1
+    Db.save(acct)
+
+  seam ClearingIngress() binds ClearingEvents:
+    on stitch (ev):
+      match ev:
+        Ping():
+          let ok = 1
+
+  workflow SettlementSaga(acct_id: UUID, amount: Quantity, bps: Quantity):
+    step1: invoke SettleClearing(acct_id: acct_id, amount: amount, bps: bps) compensate DrainReserve(acct_id: acct_id, steps: 0) on outcome { settled => invoke DrainReserve(acct_id: acct_id, steps: 0) held => invoke DrainReserve(acct_id: acct_id, steps: 0) }
+
+  view ClearingDesk binds SettleClearing:
+    onOutcome(settled):
+      label: "Settled"
+    onOutcome(held):
+      label: "Held"

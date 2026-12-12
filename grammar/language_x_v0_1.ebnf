@@ -1,0 +1,74 @@
+(* Language X EBNF — Draft v0.1 design reference
+   NOT executed by the toolchain.
+   Normative executable grammar: language_x.lark
+   See docs/PARSER_AND_BLOCK_SEMANTICS_V0.1.md
+*)
+
+letter        = "A" | "B" | "C" | "D" | "E" | "F" | "G" | "H" | "I" | "J"
+              | "K" | "L" | "M" | "N" | "O" | "P" | "Q" | "R" | "S" | "T"
+              | "U" | "V" | "W" | "X" | "Y" | "Z"
+              | "a" | "b" | "c" | "d" | "e" | "f" | "g" | "h" | "i" | "j"
+              | "k" | "l" | "m" | "n" | "o" | "p" | "q" | "r" | "s" | "t"
+              | "u" | "v" | "w" | "x" | "y" | "z" ;
+digit         = "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" ;
+ident         = letter , { letter | digit | "_" } ;
+number        = digit , { digit } , [ "." , digit , { digit } ] ;
+string        = '"' , { character - '"' } , '"' ;
+email_lit     (* semantic subtype; validated post-parse *) ;
+
+modifier      = "@unsafe"
+              | "@target" , "(" , ident , ")"
+              | "@override" ;
+
+type_ref      = "UUID" | "String" | "Int" | "Quantity" | "Email" | "Currency" , "(" , ident , ")"
+              | "Enum" , "(" , ident , { "," , ident } , ")"
+              | "Relational" , "<" , ident , { "," , ident } , ">"
+              | "EventQueue" , "<" , ident , ">"
+              | ident ;
+
+field_decl    = ident , ":" , type_ref ;
+invariant_decl= "invariant" , ident , ":" , expression ;
+entity_decl   = "entity" , ident , "{" ,
+                  { field_decl } ,
+                  { invariant_decl } ,
+                "}" ;
+
+store_decl    = "store" , ident , ":" , type_ref ;
+stream_decl   = "stream" , ident , ":" , type_ref ;
+
+guarantee     = "Atomic" | "ExactlyOnce" ;
+contract_head = "contract" , ident , "(" , [ ident , ":" , type_ref ,
+                  { "," , ident , ":" , type_ref } ] , ")" ;
+contract_meta = [ "guarantee:" , guarantee , { "," , guarantee } ] ,
+                [ "idempotency:" , ident ] ;
+contract_body = "onExecute" , "{" , { statement } , "}" ;
+contract_decl = [ modifier ] , contract_head , "{" ,
+                  contract_meta ,
+                  contract_body ,
+                "}" ;
+
+input_decl    = "input" , ident , "{" , { ident , ":" , ( number | string | ident ) } , "}" ;
+action_decl   = "action" , ident , "{" , { ident , ":" , ( string | ident | call ) } , "}" ;
+error_handler = "onError" , "(" , ident , ")" , "{" , { ident , ":" , string } , "}" ;
+view_decl     = "view" , ident , "binds" , ident , "{" ,
+                  [ "layout:" , ident ] ,
+                  { input_decl | action_decl | error_handler } ,
+                "}" ;
+
+call          = ident , "(" , [ expression , { "," , expression } ] , ")" ;
+expression    = number | string | ident | call
+              | expression , ( "+" | "-" | "*" | "/" | ">=" | "<=" | ">" | "<" | "==" | "!=" ) , expression ;
+statement     = ident , "=" , ident , ".get" , "(" , ident , "," , expression , ")",
+                  "else" , "reject" , "(" , string , ")"
+              | "ensure" , expression , "else" , "reject" , "(" , string , ")"
+              | ident , "=" , ident , "(" ,
+                  ident , ":" , expression , { "," , ident , ":" , expression } , ")"
+              | ident , ".save" , "(" , ident , { "," , ident } , ")"
+              | ident , ".emit" , "(" , ident , ")"
+              | ident , "." , ident , ( "+=" | "-=" | "=" ) , expression ;
+
+system_decl   = "system" , ident , "{" ,
+                  { entity_decl | store_decl | stream_decl | contract_decl | view_decl } ,
+                "}" ;
+
+program       = system_decl , { system_decl } ;

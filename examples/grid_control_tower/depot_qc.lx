@@ -1,0 +1,119 @@
+system HeliosGridControlTower {
+  entity DepotLot {
+    id: UUID
+    orgId: UUID
+    skuId: ref<GridSKU>
+    depotCode: String
+    lotCode: String
+    onHand: Quantity
+    available: Quantity
+    allocated: Quantity
+    quarantined: Quantity
+    qcStatus: Enum(Quarantined, Cleared, Rejected)
+    inspectedAt: Optional<Timestamp>
+
+    unique (depotCode, lotCode)
+    index (orgId, qcStatus)
+
+    transitions qcStatus {
+      Quarantined -> Cleared | Rejected
+    }
+
+    invariant non_negative_buckets: onHand >= 0 && available >= 0 && allocated >= 0 && quarantined >= 0
+    invariant bounded_lot_buckets: onHand <= 100000000 && available <= 100000000 && allocated <= 100000000 && quarantined <= 100000000
+    invariant lot_conservation: onHand == available + allocated + quarantined
+    invariant cleared_requires_timestamp: qcStatus != Cleared || inspectedAt.isSome
+    invariant quarantined_blocks_allocation: qcStatus == Cleared || (available == 0 && allocated == 0)
+  }
+
+  policy lot_tenant_scope on DepotLot: actor.orgId == row.orgId || actor.role == Admin
+  policy qc_clearance_authority on DepotLot.qcStatus: actor.role == QCInspector || actor.role == Admin || (row.qcStatus == Quarantined && actor.role == WarehouseOp)
+
+  contract ReceiveDepotLot(
+    actor: Actor,
+    requestId: UUID,
+    lotId: UUID,
+    orgId: UUID,
+    skuId: UUID,
+    depotCode: String,
+    lotCode: String,
+    qty: Quantity
+  ) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: requestId
+
+    onExecute {
+      ensure actor.orgId == orgId || actor.role == Admin else reject("TENANT_MISMATCH")
+      ensure actor.role == WarehouseOp || actor.role == Admin else reject("FORBIDDEN_ROLE")
+      ensure qty >= 1 && qty <= 100000 else reject("INVALID_QTY")
+      sku = Db.get(GridSKU, skuId) else reject("SKU_NOT_FOUND")
+
+      lot = DepotLot(
+        id: lotId,
+        orgId: orgId,
+        skuId: sku.id,
+        depotCode: depotCode,
+        lotCode: lotCode,
+        onHand: qty,
+        available: 0,
+        allocated: 0,
+        quarantined: qty,
+        qcStatus: Quarantined,
+        inspectedAt: none
+      )
+      Db.save(lot)
+      LotEvents.emit(lot)
+    }
+  }
+
+  contract PassDielectricQC(
+    actor: Actor,
+    requestId: UUID,
+    lotId: UUID
+  ) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: requestId
+
+    onExecute {
+      lot = Db.get(DepotLot, lotId) else reject("LOT_NOT_FOUND")
+      ensure actor.orgId == lot.orgId || actor.role == Admin else reject("TENANT_MISMATCH")
+      ensure actor.role == QCInspector || actor.role == Admin else reject("FORBIDDEN_QC_ROLE")
+      ensure lot.qcStatus == Quarantined && lot.quarantined > 0 else reject("LOT_NOT_QUARANTINED")
+      ensure lot.available <= 9007199254740991 - lot.quarantined else reject("OVERFLOW")
+
+      lot.available += lot.quarantined
+      lot.quarantined = 0
+      lot.qcStatus = Cleared
+      lot.inspectedAt = some(Clock.now())
+      Db.save(lot)
+      LotEvents.emit(lot)
+    }
+  }
+
+  contract FailDielectricQC(
+    actor: Actor,
+    requestId: UUID,
+    lotId: UUID
+  ) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: requestId
+
+    onExecute {
+      lot = Db.get(DepotLot, lotId) else reject("LOT_NOT_FOUND")
+      ensure actor.orgId == lot.orgId || actor.role == Admin else reject("TENANT_MISMATCH")
+      ensure actor.role == QCInspector || actor.role == Admin else reject("FORBIDDEN_QC_ROLE")
+      ensure lot.qcStatus == Quarantined else reject("LOT_NOT_QUARANTINED")
+
+      lot.qcStatus = Rejected
+      lot.inspectedAt = some(Clock.now())
+      Db.save(lot)
+      LotEvents.emit(lot)
+    }
+  }
+
+  query ListClearedLots(actor: Actor, targetOrgId: UUID) -> List<DepotLot, 16> {
+    ensure actor.orgId == targetOrgId || actor.role == Admin else reject("TENANT_MISMATCH")
+    lots = Db.where(DepotLot, row => row.orgId == targetOrgId && row.qcStatus == Cleared, limit: 16)
+    return lots
+  }
+}

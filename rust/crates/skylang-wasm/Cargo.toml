@@ -1,0 +1,13 @@
+[package]
+name = "skylang-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency WebAssembly bindings for SkyLang parser, E3 prover, certificate verifier, and SQL/TS previews."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+skylang-e3 = { path = "../skylang-e3" }
+skylang-core = { path = "../skylang-core" }

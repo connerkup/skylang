@@ -1,0 +1,16 @@
+{
+  "fixed_point_plant_driver": true,
+  "builder": "local",
+  "ctor_chars": 46606,
+  "s0_words": 30976,
+  "headroom_int16": 1792,
+  "secs_ir": 0.63,
+  "secs_s0": 94.36,
+  "call3_headroom": 1119,
+  "plant_headroom": 1792,
+  "native_base": 500000,
+  "match": true,
+  "s1_words": 30976,
+  "secs_s1": 151.72,
+  "ok": true
+}

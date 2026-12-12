@@ -1,0 +1,1276 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from decimal import Decimal
+from typing import Any, Dict, List, Optional, Tuple
+
+from skylang.loom.ast.nodes import (
+    AssignmentStatement,
+    BinaryExpr,
+    CallExpr,
+    ConstructStatement,
+    EmitStatement,
+    EnsureStatement,
+    Expression,
+    FieldExpr,
+    ForStatement,
+    IfStatement,
+    LetStatement,
+    LiteralExpr,
+    LookupStatement,
+    MatchArm,
+    MatchExpr,
+    NameExpr,
+    OutcomeStatement,
+    PrincipalDecl,
+    WhileStatement,
+    Program,
+    QueryDecl,
+    RecordDecl,
+    RefinementDecl,
+    ReturnStatement,
+    SaveStatement,
+    SetStatement,
+    Statement,
+    System,
+    UnaryExpr,
+    WhereStatement,
+)
+from skylang.loom.semantics.numeric import (
+    NUMERIC_TYPES,
+    NumericDomainError,
+    arithmetic_result,
+    comparison_operands,
+    to_minor_units,
+)
+
+
+class TransitionLoweringError(ValueError):
+    pass
+
+
+def expression_to_source(expr: Expression) -> str:
+    if isinstance(expr, NameExpr):
+        return expr.name
+    if isinstance(expr, LiteralExpr):
+        if isinstance(expr.value, bool):
+            return "true" if expr.value else "false"
+        if expr.value is None:
+            return "none"
+        if isinstance(expr.value, str):
+            return repr(expr.value)
+        if isinstance(expr.value, Decimal):
+            return format(expr.value, "f")
+        return str(expr.value)
+    if isinstance(expr, UnaryExpr):
+        return f"{expr.op}{expression_to_source(expr.operand)}"
+    if isinstance(expr, FieldExpr):
+        return f"{expression_to_source(expr.target)}.{expr.field}"
+    if isinstance(expr, BinaryExpr):
+        return (
+            f"({expression_to_source(expr.left)} {expr.op} "
+            f"{expression_to_source(expr.right)})"
+        )
+    if isinstance(expr, CallExpr):
+        args = ", ".join(expression_to_source(arg) for arg in expr.args)
+        return f"{expr.function}({args})"
+    if isinstance(expr, MatchExpr):
+        arms_src = ", ".join(f"... => {expression_to_source(a.body)}" for a in expr.arms)
+        return f"match {expression_to_source(expr.expr)} {{ {arms_src} }}"
+    raise TransitionLoweringError(f"opaque expression node {type(expr).__name__}")
+
+
+@dataclass(frozen=True)
+class ResourceAccess:
+    resource: str
+    entity: str
+    binding: str = ""
+    field: str = ""
+
+
+@dataclass
+class Transition:
+    system: str
+    contract: str
+    params: Dict[str, str]
+    operations: List[Statement]
+    bindings: Dict[str, str] = field(default_factory=dict)
+    reads: List[ResourceAccess] = field(default_factory=list)
+    writes: List[ResourceAccess] = field(default_factory=list)
+    creates: List[ResourceAccess] = field(default_factory=list)
+    emits: List[ResourceAccess] = field(default_factory=list)
+    guards: List[Expression] = field(default_factory=list)
+    preconditions: List[str] = field(default_factory=list)
+    postconditions: List[str] = field(default_factory=list)
+    guarantees: List[str] = field(default_factory=list)
+    guarantee_scope: str = "contract"
+    idempotency_param: str | None = None
+    modifiers: List[str] = field(default_factory=list)
+    local_types: Dict[str, str] = field(default_factory=dict)
+    lock_order: List[Tuple[str, str, str]] = field(default_factory=list)
+    principal_param: Optional[Tuple[str, str]] = None
+    is_query: bool = False
+    return_type: str = ""
+
+
+@dataclass
+class TransitionProgram:
+    transitions: List[Transition] = field(default_factory=list)
+    queries: List[Transition] = field(default_factory=list)
+
+    def for_contract(self, name: str, system: str | None = None) -> Transition:
+        matches = [
+            transition
+            for transition in self.transitions
+            if transition.contract == name
+            and (system is None or transition.system == system)
+        ]
+        if len(matches) != 1:
+            scope = f"{system}/{name}" if system else repr(name)
+            raise KeyError(f"expected one transition for contract {scope}")
+        return matches[0]
+
+
+def _name(expr: Expression, context: str) -> str:
+    if not isinstance(expr, NameExpr):
+        raise TransitionLoweringError(f"{context} requires a named value")
+    return expr.name
+
+
+def _is_scale_neutral_zero(expr: Expression) -> bool:
+    """Zero is the one integer literal that means the same at any scale."""
+    return (
+        isinstance(expr, LiteralExpr)
+        and isinstance(expr.value, int)
+        and not isinstance(expr.value, bool)
+        and expr.value == 0
+    )
+
+
+def _widen_zero(expr: Expression, own: str, other: str) -> str:
+    if own == "Int" and other in {"Currency", "Quantity", "Timestamp"} and _is_scale_neutral_zero(expr):
+        return other
+    return own
+
+
+def _unwrap_optional(type_name: str) -> str | None:
+    if type_name.startswith("Optional<") and type_name.endswith(">"):
+        return type_name[len("Optional<") : -1]
+    return None
+
+
+def _unwrap_list(type_name: str) -> tuple[str, int] | None:
+    if type_name.startswith("List<") and type_name.endswith(">"):
+        inner = type_name[len("List<") : -1]
+        elem, bound_str = inner.split(",", 1)
+        return elem.strip(), int(bound_str.strip())
+    return None
+
+
+def _unwrap_map(type_name: str) -> Optional[Tuple[str, str, int]]:
+    if type_name.startswith("Map<") and type_name.endswith(">"):
+        inner = type_name[4:-1]
+        parts = [p.strip() for p in inner.rsplit(",", 2)]
+        if len(parts) == 3:
+            try:
+                return parts[0], parts[1], int(parts[2])
+            except ValueError:
+                return None
+    return None
+
+
+def _subst_expr(expr: Expression, env: Dict[str, Expression]) -> Expression:
+    if isinstance(expr, NameExpr):
+        return env.get(expr.name, expr)
+    if isinstance(expr, UnaryExpr):
+        return UnaryExpr(op=expr.op, operand=_subst_expr(expr.operand, env), span=expr.span)
+    if isinstance(expr, FieldExpr):
+        return FieldExpr(target=_subst_expr(expr.target, env), field=expr.field, span=expr.span)
+    if isinstance(expr, BinaryExpr):
+        return BinaryExpr(
+            left=_subst_expr(expr.left, env),
+            op=expr.op,
+            right=_subst_expr(expr.right, env),
+            span=expr.span,
+        )
+    if isinstance(expr, CallExpr):
+        return CallExpr(
+            function=expr.function,
+            args=[_subst_expr(a, env) for a in expr.args],
+            span=expr.span,
+        )
+    if isinstance(expr, MatchExpr):
+        return MatchExpr(
+            expr=_subst_expr(expr.expr, env),
+            arms=[
+                MatchArm(
+                    pattern=arm.pattern,
+                    guard=_subst_expr(arm.guard, env) if arm.guard is not None else None,
+                    body=_subst_expr(arm.body, env),
+                    span=arm.span,
+                )
+                for arm in expr.arms
+            ],
+            span=expr.span,
+        )
+    return expr
+
+
+def inline_defs_in_program(program: Program) -> None:
+    """Expand pure `def` helper calls across AST expressions in place."""
+    for sys_item in program.systems:
+        defs = {d.name: d for d in getattr(sys_item, "defs", [])}
+        if not defs:
+            continue
+
+        def _rewrite_expr(expr: Expression, depth: int = 0) -> Expression:
+            if depth > 32:
+                return expr
+            if isinstance(expr, UnaryExpr):
+                return UnaryExpr(op=expr.op, operand=_rewrite_expr(expr.operand, depth), span=expr.span)
+            if isinstance(expr, FieldExpr):
+                return FieldExpr(target=_rewrite_expr(expr.target, depth), field=expr.field, span=expr.span)
+            if isinstance(expr, BinaryExpr):
+                return BinaryExpr(
+                    left=_rewrite_expr(expr.left, depth),
+                    op=expr.op,
+                    right=_rewrite_expr(expr.right, depth),
+                    span=expr.span,
+                )
+            if isinstance(expr, MatchExpr):
+                return MatchExpr(
+                    expr=_rewrite_expr(expr.expr, depth),
+                    arms=[
+                        MatchArm(
+                            pattern=arm.pattern,
+                            guard=_rewrite_expr(arm.guard, depth) if arm.guard is not None else None,
+                            body=_rewrite_expr(arm.body, depth),
+                            span=arm.span,
+                        )
+                        for arm in expr.arms
+                    ],
+                    span=expr.span,
+                )
+            if isinstance(expr, CallExpr):
+                new_args = [_rewrite_expr(a, depth) for a in expr.args]
+                if expr.function in defs:
+                    df = defs[expr.function]
+                    if df.body is not None and len(new_args) == len(df.params):
+                        env = {p.name: arg for p, arg in zip(df.params, new_args)}
+                        return _rewrite_expr(_subst_expr(df.body, env), depth + 1)
+                return CallExpr(function=expr.function, args=new_args, span=expr.span)
+            return expr
+
+        def _rewrite_stmts(stmts: list) -> list:
+            out = []
+            for s in stmts:
+                if isinstance(s, EnsureStatement):
+                    out.append(EnsureStatement(condition=_rewrite_expr(s.condition), reject_code=s.reject_code, span=s.span))
+                elif isinstance(s, OutcomeStatement):
+                    out.append(s)
+                elif isinstance(s, LetStatement):
+                    out.append(LetStatement(binding=s.binding, value=_rewrite_expr(s.value), is_linear=s.is_linear, type_ref=s.type_ref, span=s.span))
+                elif isinstance(s, SetStatement):
+                    out.append(SetStatement(target=s.target, op=s.op, value=_rewrite_expr(s.value), span=s.span))
+                elif isinstance(s, AssignmentStatement):
+                    out.append(AssignmentStatement(target=s.target, op=s.op, value=_rewrite_expr(s.value), span=s.span))
+                elif isinstance(s, ReturnStatement):
+                    out.append(ReturnStatement(value=_rewrite_expr(s.value), span=s.span))
+                elif isinstance(s, LookupStatement):
+                    out.append(LookupStatement(binding=s.binding, store=s.store, entity=s.entity, key=_rewrite_expr(s.key), reject_code=s.reject_code, span=s.span))
+                elif isinstance(s, ConstructStatement):
+                    out.append(ConstructStatement(binding=s.binding, entity=s.entity, fields={k: _rewrite_expr(v) for k, v in s.fields.items()}, span=s.span))
+                elif isinstance(s, IfStatement):
+                    out.append(IfStatement(condition=_rewrite_expr(s.condition), then_body=_rewrite_stmts(s.then_body), else_body=_rewrite_stmts(s.else_body), span=s.span))
+                elif isinstance(s, ForStatement):
+                    out.append(ForStatement(binding=s.binding, iterable=_rewrite_expr(s.iterable), body=_rewrite_stmts(s.body), span=s.span))
+                elif isinstance(s, WhileStatement):
+                    out.append(
+                        WhileStatement(
+                            condition=_rewrite_expr(s.condition),
+                            invariants=[_rewrite_expr(iv) for iv in s.invariants],
+                            decreases=_rewrite_expr(s.decreases) if s.decreases is not None else None,
+                            body=_rewrite_stmts(s.body),
+                            span=s.span,
+                        )
+                    )
+                elif isinstance(s, WhereStatement):
+                    out.append(WhereStatement(binding=s.binding, store=s.store, entity=s.entity, row_var=s.row_var, predicate=_rewrite_expr(s.predicate), limit=s.limit, span=s.span))
+                else:
+                    out.append(s)
+            return out
+
+        for ent in sys_item.entities:
+            for inv in ent.invariants:
+                inv.expression = _rewrite_expr(inv.expression)
+        for c in sys_item.contracts:
+            c.body = _rewrite_stmts(c.body)
+        for q in getattr(sys_item, "queries", []):
+            q.body = _rewrite_stmts(q.body)
+
+
+def _unwrap_ref(type_name: str) -> str | None:
+    if type_name.startswith("Ref<") and type_name.endswith(">"):
+        return type_name[4:-1]
+    return None
+
+
+def _expression_type(
+    expr: Expression,
+    params: Dict[str, str],
+    bindings: Dict[str, str],
+    entities: dict,
+    enum_values: set[str],
+    records: Dict[str, RecordDecl] | None = None,
+    forge_sigs: Dict[str, Any] | None = None,
+    principals: Dict[str, PrincipalDecl] | None = None,
+    refinements: Dict[str, Any] | None = None,
+    adts: Dict[str, Any] | None = None,
+) -> str:
+    if isinstance(expr, NameExpr):
+        if expr.name in params:
+            return params[expr.name]
+        if expr.name in enum_values:
+            return "Enum"
+        raise TransitionLoweringError(f"unknown expression name {expr.name!r}")
+    if isinstance(expr, LiteralExpr):
+        # bool is a subclass of int in Python — check bool and None before int.
+        if isinstance(expr.value, bool):
+            return "Bool"
+        if expr.value is None:
+            return "Optional<None>"
+        if isinstance(expr.value, str):
+            return "String"
+        if isinstance(expr.value, Decimal):
+            try:
+                to_minor_units(expr.value)
+            except NumericDomainError as exc:
+                raise TransitionLoweringError(str(exc)) from exc
+            return "Currency"
+        return "Int"
+    if isinstance(expr, UnaryExpr):
+        operand_t = _expression_type(
+            expr.operand, params, bindings, entities, enum_values, records, forge_sigs, principals
+        )
+        if expr.op == "!":
+            if operand_t != "Bool":
+                raise TransitionLoweringError(
+                    f"logical '!' requires Bool operand, got {operand_t}"
+                )
+            return "Bool"
+        raise TransitionLoweringError(f"unsupported unary operator {expr.op!r}")
+    if isinstance(expr, FieldExpr):
+        if isinstance(expr.target, NameExpr) and expr.target.name in bindings:
+            binding = expr.target.name
+            entity_name = bindings[binding]
+            field_decl = next(
+                (item for item in entities[entity_name].fields if item.name == expr.field),
+                None,
+            )
+            if field_decl is None:
+                raise TransitionLoweringError(
+                    f"unknown field {binding}.{expr.field}"
+                )
+            return field_decl.type_name
+        if isinstance(expr.target, NameExpr) and expr.target.name not in params:
+            raise TransitionLoweringError(f"unknown binding {expr.target.name!r}")
+        target_t = _expression_type(
+            expr.target, params, bindings, entities, enum_values, records, forge_sigs, principals
+        )
+        opt_inner = _unwrap_optional(target_t)
+        if opt_inner is not None:
+            if expr.field in {"isSome", "isNone"}:
+                return "Bool"
+            if expr.field == "unwrap":
+                if opt_inner == "None":
+                    raise TransitionLoweringError("cannot unwrap none literal")
+                return opt_inner
+            raise TransitionLoweringError(
+                f"unknown Optional field {expr.field!r} on {target_t}"
+            )
+        list_info = _unwrap_list(target_t)
+        if list_info is not None:
+            if expr.field == "length":
+                return "Int"
+            raise TransitionLoweringError(
+                f"unknown List field {expr.field!r} on {target_t}"
+            )
+        if records and target_t in records:
+            field_decl = next(
+                (item for item in records[target_t].fields if item.name == expr.field),
+                None,
+            )
+            if field_decl is None:
+                raise TransitionLoweringError(
+                    f"unknown field {expr.field!r} on record {target_t}"
+                )
+            return field_decl.type_name
+        if principals and target_t in principals:
+            field_decl = next(
+                (item for item in principals[target_t].fields if item.name == expr.field),
+                None,
+            )
+            if field_decl is None:
+                raise TransitionLoweringError(
+                    f"unknown field {expr.field!r} on principal {target_t}"
+                )
+            return field_decl.type_name
+        if target_t in entities:
+            field_decl = next(
+                (item for item in entities[target_t].fields if item.name == expr.field),
+                None,
+            )
+            if field_decl is None:
+                raise TransitionLoweringError(
+                    f"unknown field {expr.field!r} on entity {target_t}"
+                )
+            return field_decl.type_name
+        raise TransitionLoweringError(
+            f"field access .{expr.field} not supported on {target_t}"
+        )
+    if isinstance(expr, CallExpr):
+        if expr.function == "UUID.generate" and not expr.args:
+            return "UUID"
+        if expr.function == "Clock.now" and not expr.args:
+            return "Timestamp"
+        if expr.function == "str.len" and len(expr.args) == 1:
+            return "Int"
+        if expr.function == "str.contains" and len(expr.args) == 2:
+            return "Bool"
+        if expr.function in {"Duration.seconds", "Duration.minutes", "Duration.hours", "Duration.days"} and len(expr.args) == 1:
+            return "Int"
+        if adts:
+            for adt in adts.values():
+                for v in adt.variants:
+                    if v.name == expr.function:
+                        return adt.name
+        if expr.function == "some" and len(expr.args) == 1:
+            inner_t = _expression_type(
+                expr.args[0], params, bindings, entities, enum_values, records, forge_sigs, principals
+            )
+            if _unwrap_optional(inner_t) is not None or _unwrap_list(inner_t) is not None or inner_t == "Enum":
+                raise TransitionLoweringError(
+                    f"some() requires a scalar value, got {inner_t}"
+                )
+            return f"Optional<{inner_t}>"
+        if expr.function == "unwrapOr" and len(expr.args) == 2:
+            opt_t = _expression_type(
+                expr.args[0], params, bindings, entities, enum_values, records, forge_sigs, principals
+            )
+            fallback_t = _expression_type(
+                expr.args[1], params, bindings, entities, enum_values, records, forge_sigs, principals
+            )
+            inner_t = _unwrap_optional(opt_t)
+            if inner_t is None or inner_t == "None":
+                raise TransitionLoweringError(
+                    f"unwrapOr() expects Optional<T> as first argument, got {opt_t}"
+                )
+            fallback_w = _widen_zero(expr.args[1], fallback_t, inner_t)
+            if not _compatible(inner_t, fallback_w, expr.args[1]):
+                raise TransitionLoweringError(
+                    f"unwrapOr() default type {fallback_t} does not match {inner_t}"
+                )
+            return inner_t
+        if forge_sigs and expr.function in forge_sigs:
+            sig = forge_sigs[expr.function]
+            if len(expr.args) != len(sig.params):
+                raise TransitionLoweringError(
+                    f"forge call {expr.function} expects {len(sig.params)} args, got {len(expr.args)}"
+                )
+            for arg, param in zip(expr.args, sig.params):
+                arg_t = _expression_type(
+                    arg, params, bindings, entities, enum_values, records, forge_sigs, principals
+                )
+                arg_w = _widen_zero(arg, arg_t, param.type_name)
+                if not _compatible(param.type_name, arg_w, arg):
+                    raise TransitionLoweringError(
+                        f"forge call {expr.function} param {param.name}: expected {param.type_name}, got {arg_t}"
+                    )
+            return sig.return_type
+        raise TransitionLoweringError(f"unsupported expression call {expr.function}")
+    if isinstance(expr, MatchExpr):
+        if not expr.arms:
+            raise TransitionLoweringError("empty match expression")
+        subj_t = _expression_type(
+            expr.expr, params, bindings, entities, enum_values, records, forge_sigs, principals, refinements, adts
+        )
+        adt = adts.get(subj_t) if adts else None
+        from skylang.loom.ast.nodes import ConstructorPattern, VarPattern
+
+        arm_types: list[str] = []
+        for arm in expr.arms:
+            arm_scope = dict(params)
+            if isinstance(arm.pattern, ConstructorPattern) and adt is not None:
+                vdef = next((v for v in adt.variants if v.name == arm.pattern.name), None)
+                if vdef is not None:
+                    for p_arg, fld in zip(arm.pattern.args, vdef.fields):
+                        if isinstance(p_arg, VarPattern):
+                            arm_scope[p_arg.name] = fld.type_name
+            arm_types.append(
+                _expression_type(
+                    arm.body, arm_scope, bindings, entities, enum_values, records, forge_sigs, principals, refinements, adts
+                )
+            )
+        return arm_types[0]
+    if isinstance(expr, BinaryExpr):
+        left = _expression_type(
+            expr.left, params, bindings, entities, enum_values, records, forge_sigs, principals, refinements
+        )
+        right = _expression_type(
+            expr.right, params, bindings, entities, enum_values, records, forge_sigs, principals, refinements
+        )
+        if expr.op in {"&&", "||"}:
+            if left != "Bool" or right != "Bool":
+                raise TransitionLoweringError(
+                    f"operator {expr.op!r} requires Bool operands, got {left} and {right}"
+                )
+            return "Bool"
+        left = _resolve_base_type(left, refinements)
+        right = _resolve_base_type(right, refinements)
+        left = _widen_zero(expr.left, left, right)
+        right = _widen_zero(expr.right, right, left)
+        try:
+            if expr.op in {">=", "<=", ">", "<"}:
+                if left == "Timestamp" and right == "Timestamp":
+                    return "Bool"
+                comparison_operands(left, right)
+                return "Bool"
+            if expr.op in {"==", "!="}:
+                if {left, right} <= NUMERIC_TYPES:
+                    comparison_operands(left, right)
+                elif _unwrap_optional(left) is not None or _unwrap_optional(right) is not None:
+                    if left != right and "Optional<None>" not in {left, right}:
+                        raise TransitionLoweringError(
+                            f"cannot compare {left} and {right}"
+                        )
+                elif (
+                    (_unwrap_ref(left) is not None and right == "UUID")
+                    or (_unwrap_ref(right) is not None and left == "UUID")
+                    or (_unwrap_ref(left) is not None and _unwrap_ref(right) is not None and left == right)
+                ):
+                    pass
+                elif left != right:
+                    raise TransitionLoweringError(
+                        f"cannot compare {left} and {right}"
+                    )
+                return "Bool"
+            if expr.op in {"+", "-", "*", "/"}:
+                return arithmetic_result(expr.op, left, right)
+        except NumericDomainError as exc:
+            raise TransitionLoweringError(
+                f"{expression_to_source(expr)}: {exc}"
+            ) from exc
+        raise TransitionLoweringError(f"unsupported expression operator {expr.op}")
+    raise TransitionLoweringError(f"opaque expression node {type(expr).__name__}")
+
+
+def _resolve_base_type(type_name: str, refinements: Dict[str, Any] | None = None) -> str:
+    if not refinements:
+        return type_name
+    if type_name in refinements:
+        return refinements[type_name].base_type
+    opt_inner = _unwrap_optional(type_name)
+    if opt_inner is not None and opt_inner in refinements:
+        return f"Optional<{refinements[opt_inner].base_type}>"
+    list_info = _unwrap_list(type_name)
+    if list_info is not None and list_info[0] in refinements:
+        return f"List<{refinements[list_info[0]].base_type}, {list_info[1]}>"
+    return type_name
+
+
+def _compatible(
+    expected: str,
+    actual: str,
+    value: Expression | None = None,
+    refinements: Dict[str, Any] | None = None,
+) -> bool:
+    """Whether a value of type ``actual`` may stand where ``expected`` is declared.
+
+    Currency no longer silently absorbs Int: under a scaled representation an
+    integer would land in minor units, so ``price = 5`` would mean five cents.
+    Only literal zero is scale-neutral enough to cross the boundary.
+    """
+    expected = _resolve_base_type(expected, refinements)
+    actual = _resolve_base_type(actual, refinements)
+    if expected == actual:
+        return True
+    if (_unwrap_ref(expected) is not None and actual == "UUID") or (
+        expected == "UUID" and _unwrap_ref(actual) is not None
+    ):
+        return True
+    # Int values always fit in the Quantity domain (safe-integer ⊇ int4).
+    if expected == "Quantity" and actual == "Int":
+        return True
+    if expected == "Currency" and actual == "Int":
+        return value is not None and _is_scale_neutral_zero(value)
+    exp_inner = _unwrap_optional(expected)
+    if exp_inner is not None:
+        if actual == "Optional<None>":
+            return True
+        act_inner = _unwrap_optional(actual)
+        if act_inner is not None:
+            inner_val = (
+                value.args[0]
+                if isinstance(value, CallExpr)
+                and value.function == "some"
+                and len(value.args) == 1
+                else None
+            )
+            return _compatible(exp_inner, act_inner, inner_val)
+    return False
+
+
+def expression_type_resolver(
+    transition: "Transition",
+    system: System,
+    binding: str | None = None,
+    *,
+    extra_scope: Dict[str, str] | None = None,
+):
+    """Expose the lowering type rules so the proof model can size overflow bounds.
+
+    An overflow obligation needs the declared result type of every arithmetic
+    node, and lowering is the single place those rules live. Passing ``binding``
+    brings that entity's fields into scope as bare names, matching how invariant
+    expressions are encoded.
+    """
+    entities = {entity.name: entity for entity in system.entities}
+    records = {record.name: record for record in getattr(system, "records", [])}
+    principals = {p.name: p for p in getattr(system, "principals", [])}
+    refinements = {r.name: r for r in getattr(system, "refinements", [])}
+    adts = {a.name: a for a in getattr(system, "adts", [])}
+    forge_sigs = {
+        f"{joint.name}.{fn.name}": fn
+        for joint in getattr(system, "forge_joints", [])
+        for fn in joint.functions
+    }
+    for fd in getattr(system, "fabric_decls", []):
+        for fn in fd.functions:
+            forge_sigs.setdefault(f"{fd.name}.{fn.name}", fn)
+    enum_values = {
+        value
+        for entity in system.entities
+        for declared in entity.fields
+        if declared.type_name == "Enum"
+        for value in declared.type_args
+    } | {
+        value
+        for p in getattr(system, "principals", [])
+        for declared in p.fields
+        if declared.type_name == "Enum"
+        for value in declared.type_args
+    }
+    scope = dict(transition.params)
+    scope.update(transition.local_types)
+    if extra_scope:
+        scope.update(extra_scope)
+    if binding is not None:
+        entity_name = transition.bindings.get(binding)
+        if entity_name is not None:
+            for declared in entities[entity_name].fields:
+                scope[declared.name] = declared.type_name
+
+    def resolve(expr: Expression) -> str:
+        return _expression_type(
+            expr,
+            scope,
+            transition.bindings,
+            entities,
+            enum_values,
+            records,
+            forge_sigs,
+            principals,
+            refinements,
+            adts,
+        )
+
+    return resolve
+
+
+def _collect_expr_names(expr: Expression) -> set[str]:
+    if isinstance(expr, NameExpr):
+        return {expr.name}
+    if isinstance(expr, UnaryExpr):
+        return _collect_expr_names(expr.operand)
+    if isinstance(expr, FieldExpr):
+        return _collect_expr_names(expr.target)
+    if isinstance(expr, BinaryExpr):
+        return _collect_expr_names(expr.left) | _collect_expr_names(expr.right)
+    if isinstance(expr, CallExpr):
+        out: set[str] = set()
+        for a in expr.args:
+            out |= _collect_expr_names(a)
+        return out
+    return set()
+
+
+def _lower_system_execs(system: System, *, is_query: bool) -> List[Transition]:
+    entities = {entity.name: entity for entity in system.entities}
+    records = {record.name: record for record in getattr(system, "records", [])}
+    principals = {p.name: p for p in getattr(system, "principals", [])}
+    refinements = {r.name: r for r in getattr(system, "refinements", [])}
+    adts = {a.name: a for a in getattr(system, "adts", [])}
+    forge_sigs = {
+        f"{joint.name}.{fn.name}": fn
+        for joint in getattr(system, "forge_joints", [])
+        for fn in joint.functions
+    }
+    for fd in getattr(system, "fabric_decls", []):
+        for fn in fd.functions:
+            forge_sigs.setdefault(f"{fd.name}.{fn.name}", fn)
+    stores = {store.name: store for store in system.stores}
+    streams = {stream.name: stream for stream in system.streams}
+    enum_values = {
+        value
+        for entity in system.entities
+        for declared in entity.fields
+        if declared.type_name == "Enum"
+        for value in declared.type_args
+    } | {
+        value
+        for p in getattr(system, "principals", [])
+        for declared in p.fields
+        if declared.type_name == "Enum"
+        for value in declared.type_args
+    }
+    lowered: List[Transition] = []
+
+    decls = getattr(system, "queries", []) if is_query else system.contracts
+    for contract in decls:
+        principal_hits = [
+            (param.name, param.type_name)
+            for param in contract.params
+            if param.type_name in principals
+        ]
+        transition = Transition(
+            system=system.name,
+            contract=contract.name,
+            params={param.name: param.type_name for param in contract.params},
+            operations=list(contract.body),
+            guarantees=(["ReadOnly"] if is_query else list(contract.guarantees)),
+            idempotency_param=(None if is_query else contract.idempotency),
+            modifiers=([] if is_query else list(contract.modifiers)),
+            principal_param=(principal_hits[0] if principal_hits else None),
+            is_query=is_query,
+            return_type=(getattr(contract, "return_type", "") if is_query else ""),
+        )
+        dirty: set[str] = set()
+        saved: set[str] = set()
+        emitted_effects: set[str] = set()
+        top_scope = dict(transition.params)
+        top_locals: set[str] = set()
+
+        def lower_block(
+            ops: List[Statement],
+            scope: Dict[str, str],
+            locals_set: set[str],
+            *,
+            in_branch: bool,
+            in_loop: bool,
+        ) -> None:
+            for operation in ops:
+                if isinstance(operation, LookupStatement):
+                    if in_branch or in_loop:
+                        raise TransitionLoweringError(
+                            f"{contract.name}: store lookup is not allowed inside control flow blocks"
+                        )
+                    store = stores.get(operation.store)
+                    entity = entities.get(operation.entity)
+                    if store is None or entity is None or operation.entity not in store.entities:
+                        raise TransitionLoweringError(
+                            f"{contract.name}: invalid lookup {operation.store}.{operation.entity}"
+                        )
+                    if operation.binding in transition.bindings or operation.binding in scope:
+                        raise TransitionLoweringError(
+                            f"{contract.name}: duplicate binding {operation.binding}"
+                        )
+                    transition.bindings[operation.binding] = operation.entity
+                    key_field = next(
+                        (declared for declared in entity.fields if declared.name == "id"),
+                        None,
+                    )
+                    key_type = _expression_type(
+                        operation.key,
+                        scope,
+                        transition.bindings,
+                        entities,
+                        enum_values,
+                        records,
+                        forge_sigs,
+                        principals,
+                    )
+                    if key_field is None or not _compatible(
+                        key_field.type_name, key_type, operation.key
+                    ):
+                        raise TransitionLoweringError(
+                            f"{contract.name}: lookup key type {key_type} does not match "
+                            f"{operation.entity}.id"
+                        )
+                    transition.reads.append(
+                        ResourceAccess(operation.store, operation.entity, operation.binding)
+                    )
+                    transition.preconditions.extend(
+                        f"{operation.binding}: {expression_to_source(inv.expression)}"
+                        for inv in entity.invariants
+                    )
+                elif isinstance(operation, WhereStatement):
+                    if in_branch or in_loop:
+                        raise TransitionLoweringError(
+                            f"{contract.name}: store where query is not allowed inside control flow blocks"
+                        )
+                    store = stores.get(operation.store)
+                    entity = entities.get(operation.entity)
+                    if store is None or entity is None or operation.entity not in store.entities:
+                        raise TransitionLoweringError(
+                            f"{contract.name}: invalid where query {operation.store}.{operation.entity}"
+                        )
+                    if operation.binding in scope or operation.binding in transition.bindings:
+                        raise TransitionLoweringError(
+                            f"{contract.name}: duplicate binding {operation.binding}"
+                        )
+                    if operation.limit < 1 or operation.limit > 32:
+                        raise TransitionLoweringError(
+                            f"{contract.name}: where limit {operation.limit} must be in 1..32"
+                        )
+                    pred_scope = dict(scope)
+                    pred_scope[operation.row_var] = operation.entity
+                    pred_type = _expression_type(
+                        operation.predicate,
+                        pred_scope,
+                        transition.bindings,
+                        entities,
+                        enum_values,
+                        records,
+                        forge_sigs,
+                        principals,
+                    )
+                    if pred_type != "Bool":
+                        raise TransitionLoweringError(
+                            f"{contract.name}: where predicate must be Bool, got {pred_type}"
+                        )
+                    list_type = f"List<{operation.entity},{operation.limit}>"
+                    scope[operation.binding] = list_type
+                    locals_set.add(operation.binding)
+                    transition.local_types[operation.binding] = list_type
+                    transition.reads.append(
+                        ResourceAccess(operation.store, operation.entity, operation.binding, "__where__")
+                    )
+                elif isinstance(operation, ReturnStatement):
+                    if not is_query:
+                        raise TransitionLoweringError(
+                            f"{contract.name}: return statement is only allowed in query declarations"
+                        )
+                    ret_val_t = _expression_type(
+                        operation.value,
+                        scope,
+                        transition.bindings,
+                        entities,
+                        enum_values,
+                        records,
+                        forge_sigs,
+                        principals,
+                    )
+                    ret_w = _widen_zero(operation.value, ret_val_t, transition.return_type)
+                    if not _compatible(transition.return_type, ret_w, operation.value):
+                        raise TransitionLoweringError(
+                            f"{contract.name}: return type {ret_val_t} does not match declared {transition.return_type}"
+                        )
+                elif isinstance(operation, OutcomeStatement):
+                    continue
+                elif isinstance(operation, EnsureStatement):
+                    condition_type = _expression_type(
+                        operation.condition,
+                        scope,
+                        transition.bindings,
+                        entities,
+                        enum_values,
+                        records,
+                        forge_sigs,
+                        principals,
+                        refinements,
+                    )
+                    if condition_type != "Bool":
+                        raise TransitionLoweringError(
+                            f"{contract.name}: ensure condition must be Bool"
+                        )
+                    if not in_branch and not in_loop:
+                        transition.guards.append(operation.condition)
+                elif isinstance(operation, LetStatement):
+                    if operation.binding in scope or operation.binding in transition.bindings:
+                        raise TransitionLoweringError(
+                            f"{contract.name}: duplicate binding {operation.binding}"
+                        )
+                    val_type = _expression_type(
+                        operation.value,
+                        scope,
+                        transition.bindings,
+                        entities,
+                        enum_values,
+                        records,
+                        forge_sigs,
+                        principals,
+                        refinements,
+                        adts,
+                    )
+                    if operation.type_ref is not None:
+                        if not _compatible(operation.type_ref, val_type, operation.value, refinements):
+                            raise TransitionLoweringError(
+                                f"{contract.name}: let {operation.binding}:{operation.type_ref} "
+                                f"cannot be initialized from {val_type}"
+                            )
+                        bound_type = operation.type_ref
+                    else:
+                        if val_type == "Optional<None>":
+                            raise TransitionLoweringError(
+                                f"{contract.name}: let {operation.binding} = none requires an explicit type annotation"
+                            )
+                        bound_type = val_type
+                    scope[operation.binding] = bound_type
+                    locals_set.add(operation.binding)
+                    transition.local_types[operation.binding] = bound_type
+                elif isinstance(operation, SetStatement):
+                    if operation.target not in locals_set:
+                        raise TransitionLoweringError(
+                            f"{contract.name}: set requires a declared local binding, got {operation.target!r}"
+                        )
+                    target_type = scope[operation.target]
+                    value_type = _expression_type(
+                        operation.value,
+                        scope,
+                        transition.bindings,
+                        entities,
+                        enum_values,
+                        records,
+                        forge_sigs,
+                        principals,
+                        refinements,
+                    )
+                    if operation.op == "=":
+                        if not _compatible(target_type, value_type, operation.value, refinements):
+                            raise TransitionLoweringError(
+                                f"{contract.name}: cannot set {operation.target}:{target_type} to {value_type}"
+                            )
+                    elif operation.op in {"+=", "-="}:
+                        try:
+                            target_base = _resolve_base_type(target_type, refinements)
+                            val_base = _resolve_base_type(value_type, refinements)
+                            rhs = _widen_zero(operation.value, val_base, target_base)
+                            res_type = arithmetic_result(operation.op[0], target_base, rhs)
+                        except NumericDomainError as exc:
+                            raise TransitionLoweringError(
+                                f"{contract.name}: invalid set {operation.target} {operation.op}: {exc}"
+                            ) from exc
+                        if not _compatible(target_type, res_type, refinements=refinements):
+                            raise TransitionLoweringError(
+                                f"{contract.name}: cannot apply {operation.op} of {value_type} to {operation.target}:{target_type}"
+                            )
+                    else:
+                        raise TransitionLoweringError(
+                            f"{contract.name}: unsupported set operator {operation.op!r}"
+                        )
+                elif isinstance(operation, AssignmentStatement):
+                    binding = _name(operation.target.target, "assignment")
+                    entity_name = transition.bindings.get(binding)
+                    entity = entities.get(entity_name or "")
+                    if entity is None or not any(
+                        declared.name == operation.target.field for declared in entity.fields
+                    ):
+                        raise TransitionLoweringError(
+                            f"{contract.name}: assignment to unknown field "
+                            f"{binding}.{operation.target.field}"
+                        )
+                    target_type = next(
+                        declared.type_name
+                        for declared in entity.fields
+                        if declared.name == operation.target.field
+                    )
+                    value_type = _expression_type(
+                        operation.value,
+                        scope,
+                        transition.bindings,
+                        entities,
+                        enum_values,
+                        records,
+                        forge_sigs,
+                        principals,
+                        refinements,
+                    )
+                    if operation.op == "=":
+                        if not _compatible(target_type, value_type, operation.value, refinements):
+                            raise TransitionLoweringError(
+                                f"{contract.name}: cannot assign {value_type} to "
+                                f"{binding}.{operation.target.field}:{target_type}"
+                            )
+                    elif operation.op in {"+=", "-="}:
+                        try:
+                            target_base = _resolve_base_type(target_type, refinements)
+                            val_base = _resolve_base_type(value_type, refinements)
+                            rhs = _widen_zero(operation.value, val_base, target_base)
+                            res_type = arithmetic_result(operation.op[0], target_base, rhs)
+                        except NumericDomainError as exc:
+                            raise TransitionLoweringError(
+                                f"{contract.name}: invalid assignment {binding}.{operation.target.field} {operation.op}: {exc}"
+                            ) from exc
+                        if not _compatible(target_type, res_type, refinements=refinements):
+                            raise TransitionLoweringError(
+                                f"{contract.name}: cannot apply {operation.op} of {value_type} to "
+                                f"{binding}.{operation.target.field}:{target_type}"
+                            )
+                    transition.writes.append(
+                        ResourceAccess("", entity.name, binding, operation.target.field)
+                    )
+                    dirty.add(binding)
+                elif isinstance(operation, IfStatement):
+                    cond_type = _expression_type(
+                        operation.condition,
+                        scope,
+                        transition.bindings,
+                        entities,
+                        enum_values,
+                        records,
+                        forge_sigs,
+                        principals,
+                    )
+                    if cond_type != "Bool":
+                        raise TransitionLoweringError(
+                            f"{contract.name}: if condition must be Bool, got {cond_type}"
+                        )
+                    lower_block(
+                        operation.then_body,
+                        dict(scope),
+                        set(locals_set),
+                        in_branch=True,
+                        in_loop=in_loop,
+                    )
+                    lower_block(
+                        operation.else_body,
+                        dict(scope),
+                        set(locals_set),
+                        in_branch=True,
+                        in_loop=in_loop,
+                    )
+                elif isinstance(operation, ForStatement):
+                    iter_type = _expression_type(
+                        operation.iterable,
+                        scope,
+                        transition.bindings,
+                        entities,
+                        enum_values,
+                        records,
+                        forge_sigs,
+                        principals,
+                    )
+                    unwrapped = _unwrap_list(iter_type)
+                    if unwrapped is None:
+                        raise TransitionLoweringError(
+                            f"{contract.name}: for loop requires List<T, N>, got {iter_type}"
+                        )
+                    if operation.binding in scope or operation.binding in transition.bindings:
+                        raise TransitionLoweringError(
+                            f"{contract.name}: duplicate loop binding {operation.binding}"
+                        )
+                    elem_type, _bound = unwrapped
+                    loop_scope = dict(scope)
+                    loop_scope[operation.binding] = elem_type
+                    lower_block(
+                        operation.body,
+                        loop_scope,
+                        set(locals_set),
+                        in_branch=in_branch,
+                        in_loop=True,
+                    )
+                elif isinstance(operation, WhileStatement):
+                    cond_t = _expression_type(
+                        operation.condition,
+                        scope,
+                        transition.bindings,
+                        entities,
+                        enum_values,
+                        records,
+                        forge_sigs,
+                        principals,
+                        refinements,
+                    )
+                    if cond_t != "Bool":
+                        raise TransitionLoweringError(
+                            f"{contract.name}: while condition must be Bool, got {cond_t}"
+                        )
+                    for iv in operation.invariants:
+                        iv_t = _expression_type(
+                            iv,
+                            scope,
+                            transition.bindings,
+                            entities,
+                            enum_values,
+                            records,
+                            forge_sigs,
+                            principals,
+                            refinements,
+                        )
+                        if iv_t != "Bool":
+                            raise TransitionLoweringError(
+                                f"{contract.name}: while invariant must be Bool, got {iv_t}"
+                            )
+                    if operation.decreases is not None:
+                        dec_t = _expression_type(
+                            operation.decreases,
+                            scope,
+                            transition.bindings,
+                            entities,
+                            enum_values,
+                            records,
+                            forge_sigs,
+                            principals,
+                            refinements,
+                        )
+                        if dec_t not in {"Int", "Quantity", "Currency"}:
+                            raise TransitionLoweringError(
+                                f"{contract.name}: while decreases must be integer, got {dec_t}"
+                            )
+                    lower_block(
+                        operation.body,
+                        dict(scope),
+                        set(locals_set),
+                        in_branch=in_branch,
+                        in_loop=True,
+                    )
+                elif isinstance(operation, ConstructStatement):
+                    if in_branch or in_loop:
+                        raise TransitionLoweringError(
+                            f"{contract.name}: entity construction is not allowed inside control flow blocks"
+                        )
+                    entity = entities.get(operation.entity)
+                    if entity is None:
+                        raise TransitionLoweringError(
+                            f"{contract.name}: constructs unknown entity {operation.entity}"
+                        )
+                    expected = {declared.name for declared in entity.fields}
+                    if set(operation.fields) != expected:
+                        missing = sorted(expected - set(operation.fields))
+                        extra = sorted(set(operation.fields) - expected)
+                        raise TransitionLoweringError(
+                            f"{contract.name}: {operation.entity} constructor fields "
+                            f"missing={missing} extra={extra}"
+                        )
+                    for declared in entity.fields:
+                        actual = _expression_type(
+                            operation.fields[declared.name],
+                            scope,
+                            transition.bindings,
+                            entities,
+                            enum_values,
+                            records,
+                            forge_sigs,
+                            principals,
+                            refinements,
+                        )
+                        if not _compatible(
+                            declared.type_name, actual, operation.fields[declared.name], refinements
+                        ):
+                            raise TransitionLoweringError(
+                                f"{contract.name}: constructor field "
+                                f"{operation.entity}.{declared.name} expects "
+                                f"{declared.type_name}, got {actual}"
+                            )
+                    if operation.binding in transition.bindings or operation.binding in scope:
+                        raise TransitionLoweringError(
+                            f"{contract.name}: duplicate binding {operation.binding}"
+                        )
+                    transition.bindings[operation.binding] = operation.entity
+                    transition.creates.append(
+                        ResourceAccess("", operation.entity, operation.binding)
+                    )
+                    dirty.add(operation.binding)
+                    transition.postconditions.extend(
+                        f"{operation.binding}: {expression_to_source(inv.expression)}"
+                        for inv in entity.invariants
+                    )
+                elif isinstance(operation, SaveStatement):
+                    if in_branch or in_loop:
+                        raise TransitionLoweringError(
+                            f"{contract.name}: store save is not allowed inside control flow blocks"
+                        )
+                    store = stores.get(operation.store)
+                    if store is None:
+                        raise TransitionLoweringError(
+                            f"{contract.name}: save to unknown store {operation.store}"
+                        )
+                    for value in operation.values:
+                        binding = _name(value, "save")
+                        entity_name = transition.bindings.get(binding)
+                        if entity_name is None or entity_name not in store.entities:
+                            raise TransitionLoweringError(
+                                f"{contract.name}: cannot save {binding} to {operation.store}"
+                            )
+                        if binding not in dirty:
+                            raise TransitionLoweringError(
+                                f"{contract.name}: save of unmodified binding {binding}"
+                            )
+                        saved.add(binding)
+                elif isinstance(operation, EmitStatement):
+                    if in_branch or in_loop:
+                        raise TransitionLoweringError(
+                            f"{contract.name}: stream emit is not allowed inside control flow blocks"
+                        )
+                    stream = streams.get(operation.stream)
+                    binding = _name(operation.value, "emit")
+                    entity_name = transition.bindings.get(binding)
+                    if stream is None or entity_name != stream.payload:
+                        raise TransitionLoweringError(
+                            f"{contract.name}: invalid emit {operation.stream}({binding})"
+                        )
+                    if binding in dirty and binding not in saved:
+                        raise TransitionLoweringError(
+                            f"{contract.name}: emit of unsaved binding {binding}"
+                        )
+                    if operation.stream in emitted_effects:
+                        raise TransitionLoweringError(
+                            f"{contract.name}: duplicate emit to {operation.stream}"
+                        )
+                    emitted_effects.add(operation.stream)
+                    transition.emits.append(
+                        ResourceAccess(operation.stream, entity_name, binding)
+                    )
+                else:
+                    raise TransitionLoweringError(
+                        f"{contract.name}: opaque operation {type(operation).__name__}"
+                    )
+
+        lower_block(contract.body, top_scope, top_locals, in_branch=False, in_loop=False)
+        unsaved = sorted(dirty - saved)
+        if unsaved:
+            raise TransitionLoweringError(
+                f"{contract.name}: dirty bindings never saved: {', '.join(unsaved)}"
+            )
+        # Canonical deadlock-free lock ordering over independent top-level lookups
+        if not is_query:
+            indep_lookups: List[Tuple[str, str, str]] = []
+            seen_row_bindings: set[str] = set()
+            for op in contract.body:
+                if isinstance(op, LookupStatement):
+                    key_names = _collect_expr_names(op.key)
+                    if not (key_names & seen_row_bindings):
+                        indep_lookups.append(
+                            (op.entity.lower() + "s", op.binding, expression_to_source(op.key))
+                        )
+                    seen_row_bindings.add(op.binding)
+            indep_lookups.sort(key=lambda item: (item[0], item[2], item[1]))
+            transition.lock_order = indep_lookups
+        lowered.append(transition)
+    return lowered
+
+
+def lower_system(system: System) -> List[Transition]:
+    return _lower_system_execs(system, is_query=False)
+
+
+def lower_queries(system: System) -> List[Transition]:
+    return _lower_system_execs(system, is_query=True)
+
+
+def lower_program(program: Program) -> TransitionProgram:
+    result = TransitionProgram()
+    for system in program.systems:
+        result.transitions.extend(lower_system(system))
+        result.queries.extend(lower_queries(system))
+    return result

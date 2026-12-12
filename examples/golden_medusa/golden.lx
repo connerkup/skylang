@@ -1,0 +1,172 @@
+fabrics TypeScript
+
+// Golden Medusa G2+ — thin Loom of pinned medusajs/medusa v2.18.0 kernel.
+// Upstream pin: docs/GOLDEN_KERNEL_MEDUSA.md (b574ef20…).
+// Dual-plane spine: Plane B emit (G2–G3, ReserveStock + PlaceOrder) + Plane A seal (G4 plane_a/).
+system GoldenMedusa {
+  // packages/modules/product — variant as catalog identity for a line
+  entity Variant {
+    id: UUID
+    sku: String
+    allowBackorder: Bool
+    deletedAt: Optional<Timestamp>
+
+    invariant SkuNonEmpty: sku != ""
+    invariant DeletedAtConsistency: deletedAt.isNone || deletedAt.isSome
+  }
+
+  // packages/modules/stock-location — thin location identity
+  entity StockLocation {
+    id: UUID
+    name: String
+
+    invariant LocationNameNonEmpty: name != ""
+  }
+
+  // packages/modules/inventory — InventoryItem (level parent)
+  entity InventoryItem {
+    id: UUID
+    variantId: UUID
+    sku: String
+
+    invariant ItemSkuNonEmpty: sku != ""
+  }
+
+  // packages/modules/inventory — InventoryLevel quantities
+  entity InventoryLevel {
+    id: UUID
+    inventoryItemId: UUID
+    locationId: UUID
+    stockedQuantity: Quantity
+    reservedQuantity: Quantity
+    allowBackorder: Bool
+    metadata: String
+
+    invariant NonNegativeStocked: stockedQuantity >= 0
+    invariant NonNegativeReserved: reservedQuantity >= 0
+    invariant ReservedCap: reservedQuantity <= 1000000000000
+    // available ≈ stocked - reserved unless backorders are explicitly permitted
+    invariant ReservedNotAboveStocked: allowBackorder || reservedQuantity <= stockedQuantity
+  }
+
+  // packages/modules/inventory — ReservationItem
+  entity Reservation {
+    id: UUID
+    inventoryLevelId: UUID
+    cartLineId: UUID
+    quantity: Quantity
+    allowBackorder: Bool
+    metadata: String
+    status: Enum(Open, Released)
+
+    invariant PositiveQty: quantity > 0
+  }
+
+  // packages/modules/cart — LineItem qty (thin)
+  entity CartLine {
+    id: UUID
+    variantId: UUID
+    quantity: Quantity
+
+    invariant PositiveLineQty: quantity > 0
+  }
+
+  // packages/modules/order — structured order line items + Order placement aggregate
+  record OrderLineInput {
+    sku: String
+    quantity: Quantity
+    unitPrice: Currency(USD)
+  }
+
+  entity Order {
+    id: UUID
+    customerEmail: Email
+    lines: List<OrderLineInput, 20>
+    subtotal: Currency(USD)
+    createdAt: Timestamp
+
+    invariant NonNegativeSubtotal: subtotal >= 0.00
+  }
+
+  store CommerceDb: Relational<Variant, InventoryItem, InventoryLevel, Reservation, CartLine, StockLocation, Order>
+  stream ReservationEvents: EventQueue<Reservation>
+  stream OrderEvents: EventQueue<Order>
+
+  // Kernel command: reserve stock for a cart line (idempotent).
+  // Enforces soft-delete guard + conditional backorder gate proved via Z3.
+  contract ReserveStock(
+    requestId: UUID,
+    inventoryLevelId: UUID,
+    cartLineId: UUID,
+    quantity: Quantity
+  ) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: requestId
+
+    onExecute {
+      level = CommerceDb.get(InventoryLevel, inventoryLevelId) else reject("LEVEL_NOT_FOUND")
+      line = CommerceDb.get(CartLine, cartLineId) else reject("CART_LINE_NOT_FOUND")
+      loc = CommerceDb.get(StockLocation, level.locationId) else reject("LOC_NOT_FOUND")
+      liveVariant = CommerceDb.get(Variant, line.variantId) else reject("VARIANT_NOT_FOUND")
+      ensure liveVariant.deletedAt.isNone else reject("VARIANT_DELETED")
+      ensure liveVariant.allowBackorder == level.allowBackorder else reject("BACKORDER_POLICY_MISMATCH")
+
+      ensure quantity > 0 else reject("INVALID_QTY")
+      ensure quantity <= 1000 else reject("QTY_TOO_LARGE")
+      ensure (level.reservedQuantity + quantity) <= 1000000000000 else reject("RESERVED_CAP_EXCEEDED")
+      ensure quantity <= line.quantity else reject("QTY_EXCEEDS_LINE")
+      item = CommerceDb.get(InventoryItem, level.inventoryItemId) else reject("ITEM_NOT_FOUND")
+      ensure item.variantId == line.variantId else reject("VARIANT_MISMATCH")
+      if !level.allowBackorder {
+      ensure (level.stockedQuantity - level.reservedQuantity) >= quantity else reject("INSUFFICIENT_AVAILABLE")
+      }
+
+      level.reservedQuantity += quantity
+      reservation = Reservation(
+        id: UUID.generate(),
+        inventoryLevelId: inventoryLevelId,
+        cartLineId: cartLineId,
+        quantity: quantity,
+        allowBackorder: liveVariant.allowBackorder,
+        metadata: "",
+        status: Open
+      )
+
+      CommerceDb.save(level, reservation)
+      ReservationEvents.emit(reservation)
+    }
+  }
+
+  // Kernel command: place an order with bounded line-item folding proved overflow-free via Z3.
+  contract PlaceOrder(
+    orderId: UUID,
+    idempotencyKey: UUID,
+    customerEmail: Email,
+    lines: List<OrderLineInput, 20>
+  ) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: idempotencyKey
+
+    onExecute {
+      ensure lines.length > 0 else reject("EMPTY_ORDER_LINES")
+      let subtotal: Currency(USD) = 0
+      for line in lines {
+        ensure line.quantity > 0 else reject("INVALID_LINE_QTY")
+        ensure line.quantity <= 1000 else reject("LINE_QTY_TOO_LARGE")
+        ensure line.unitPrice >= 0.00 else reject("NEGATIVE_LINE_PRICE")
+        ensure line.unitPrice <= 100000.00 else reject("LINE_PRICE_TOO_LARGE")
+        set subtotal += line.unitPrice * line.quantity
+      }
+      let now: Timestamp = Clock.now()
+      order = Order(
+        id: orderId,
+        customerEmail: customerEmail,
+        lines: lines,
+        subtotal: subtotal,
+        createdAt: now
+      )
+      CommerceDb.save(order)
+      OrderEvents.emit(order)
+    }
+  }
+}

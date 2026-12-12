@@ -1,0 +1,18 @@
+{
+  "schema": "language_x.corpus.v0.1",
+  "kind": "pair",
+  "profile": "contract_baseline",
+  "system": "Probe",
+  "contract": "Adjust",
+  "note": "Adding a validation narrows the accept path; the new reject code is a signature extension, not incompatibility.",
+  "expect": {
+    "adjudicable": true,
+    "relation": "narrowed",
+    "signature_delta": {
+      "added": [],
+      "removed": [],
+      "reject_added": ["TOO_BIG"],
+      "reject_removed": []
+    }
+  }
+}

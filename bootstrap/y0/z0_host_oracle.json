@@ -1,0 +1,9 @@
+{
+  "fixture": "z_subset_add.z",
+  "declared_subset": "module + pub fn 2-param return a+b (no region/MMIO/asm)",
+  "lowered_y": "fn f1(a0, a1) {\nreturn (a0 + a1)\n}\n",
+  "expects": {
+    "fn_header": "fn f1(a0, a1)",
+    "body": "(a0 + a1)"
+  }
+}

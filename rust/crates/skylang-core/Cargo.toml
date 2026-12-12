@@ -1,0 +1,13 @@
+[package]
+name = "skylang-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency Rust Loom parser, constructive E3 prover, and JSON-RPC 2.0 LSP for SkyLang."
+
+[[bin]]
+name = "skylang-native"
+path = "src/bin/skylang-native.rs"
+
+[dependencies]
+skylang-e3 = { path = "../skylang-e3" }

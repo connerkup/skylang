@@ -1,0 +1,13 @@
+{
+  "module_closed_loop_driver": true,
+  "c1x_baked_pack_base": true,
+  "c1x_static_header": "entry_fid@0; chars@8",
+  "n_insts": 37619,
+  "lxb_bytes": 150496,
+  "pack_base": 150476,
+  "sha256_lxb": "8b3a0818b37a1d74b33c0ff1bd05e7d38ee26a029eb6bf4f0076d448836e494f",
+  "sha256_y0_codegen": "d0bd0dc1dece37c9a12a8348379a789932caa65bdf946fd139c85aebc83b98c7",
+  "sha256_y0_parse_expr": "e9783f4cb1db5c9fc665053f5c4ec3d9250cce7978ed922a895c504128f9e355",
+  "sha256_y0_parse_c1": "3926419373ab3fb54413416fe418aea57aa96409def34be1586f22bf04795946",
+  "secs": 2.21
+}

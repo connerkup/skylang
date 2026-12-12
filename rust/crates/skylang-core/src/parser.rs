@@ -1,0 +1,1603 @@
+//! Zero-dependency Loom parser supporting both brace (`{ }`) and Pythonic indentation (`:`) syntax.
+
+use crate::ast::{
+    Contract, Entity, Expr, Field, Invariant, Param, Principal, Program, Span, Stmt, Store, System,
+    Unsupported, Adt, Def, FnSig, Policy, Record, Refinement, Relation, StateTransitions,
+};
+
+#[derive(Debug, Clone)]
+pub struct ParseError {
+    pub code: String,
+    pub message: String,
+    pub line: usize,
+    pub col: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TokKind {
+    Ident(String),
+    Int(i128),
+    /// Exact decimal literal text (`0.00`, `1.5`); never rounded through f64.
+    Decimal(String),
+    Str(String),
+    Sym(String),
+    Newline,
+    Indent,
+    Dedent,
+    Eof,
+}
+
+#[derive(Debug, Clone)]
+struct Token {
+    kind: TokKind,
+    line: usize,
+    col: usize,
+}
+
+fn tokenize(source: &str) -> Result<Vec<Token>, ParseError> {
+    let mut tokens = Vec::new();
+    let mut indent_stack: Vec<usize> = vec![0];
+    let mut brace_depth: usize = 0;
+    // Open `(` / `[` count: inside them newlines and indentation are insignificant,
+    // so multi-line calls and constructions lex as one logical line.
+    let mut paren_depth: usize = 0;
+
+    for (idx, raw_line) in source.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
+            continue;
+        }
+
+        let leading_spaces = raw_line.chars().take_while(|c| *c == ' ').count();
+        if brace_depth == 0 && paren_depth == 0 {
+            let cur = *indent_stack.last().unwrap();
+            if leading_spaces > cur {
+                indent_stack.push(leading_spaces);
+                tokens.push(Token {
+                    kind: TokKind::Indent,
+                    line: line_no,
+                    col: 1,
+                });
+            } else if leading_spaces < cur {
+                while let Some(&top) = indent_stack.last() {
+                    if top > leading_spaces {
+                        indent_stack.pop();
+                        tokens.push(Token {
+                            kind: TokKind::Dedent,
+                            line: line_no,
+                            col: 1,
+                        });
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let bytes = raw_line.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b' ' || b == b'\t' || b == b'\r' {
+                i += 1;
+                continue;
+            }
+            if b == b'#' || (b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/') {
+                break;
+            }
+            let col = i + 1;
+            if b == b'"' {
+                i += 1;
+                let mut s = String::new();
+                let mut closed = false;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        s.push(bytes[i + 1] as char);
+                        i += 2;
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        closed = true;
+                        break;
+                    } else {
+                        let rest = &raw_line[i..];
+                        let ch = rest.chars().next().unwrap();
+                        s.push(ch);
+                        i += ch.len_utf8();
+                    }
+                }
+                if !closed {
+                    return Err(ParseError {
+                        code: "LXP001".to_string(),
+                        message: "unterminated string literal".to_string(),
+                        line: line_no,
+                        col,
+                    });
+                }
+                tokens.push(Token {
+                    kind: TokKind::Str(s),
+                    line: line_no,
+                    col,
+                });
+                continue;
+            }
+            if b.is_ascii_digit() {
+                let start = i;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                // `1.5` is a decimal; `1..32` (range) and `x.0`-style access are not.
+                if i + 1 < bytes.len() && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
+                    i += 1;
+                    while i < bytes.len() && bytes[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                    tokens.push(Token {
+                        kind: TokKind::Decimal(raw_line[start..i].to_string()),
+                        line: line_no,
+                        col,
+                    });
+                    continue;
+                }
+                let val: i128 = raw_line[start..i].parse().map_err(|_| ParseError {
+                    code: "LXP001".to_string(),
+                    message: "invalid integer literal".to_string(),
+                    line: line_no,
+                    col,
+                })?;
+                tokens.push(Token {
+                    kind: TokKind::Int(val),
+                    line: line_no,
+                    col,
+                });
+                continue;
+            }
+            if b.is_ascii_alphabetic() || b == b'_' || b == b'@' {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                tokens.push(Token {
+                    kind: TokKind::Ident(raw_line[start..i].to_string()),
+                    line: line_no,
+                    col,
+                });
+                continue;
+            }
+            // Two-character operators
+            let two = if i + 1 < bytes.len() {
+                std::str::from_utf8(&bytes[i..i + 2]).ok()
+            } else {
+                None
+            };
+            if let Some(op) = two {
+                if matches!(
+                    op,
+                    ">=" | "<=" | "==" | "!=" | "&&" | "||" | "+=" | "-=" | "->" | "=>"
+                ) {
+                    tokens.push(Token {
+                        kind: TokKind::Sym(op.to_string()),
+                        line: line_no,
+                        col,
+                    });
+                    i += 2;
+                    continue;
+                }
+            }
+            let ch = b as char;
+            if ch == '{' {
+                brace_depth += 1;
+            } else if ch == '}' {
+                brace_depth = brace_depth.saturating_sub(1);
+            } else if ch == '(' || ch == '[' {
+                paren_depth += 1;
+            } else if ch == ')' || ch == ']' {
+                paren_depth = paren_depth.saturating_sub(1);
+            }
+            tokens.push(Token {
+                kind: TokKind::Sym(ch.to_string()),
+                line: line_no,
+                col,
+            });
+            i += 1;
+        }
+        if paren_depth == 0 {
+            tokens.push(Token {
+                kind: TokKind::Newline,
+                line: line_no,
+                col: raw_line.len() + 1,
+            });
+        }
+    }
+
+    while indent_stack.len() > 1 {
+        indent_stack.pop();
+        tokens.push(Token {
+            kind: TokKind::Dedent,
+            line: source.lines().count().max(1),
+            col: 1,
+        });
+    }
+    tokens.push(Token {
+        kind: TokKind::Eof,
+        line: source.lines().count().max(1),
+        col: 1,
+    });
+    Ok(tokens)
+}
+
+struct Cursor {
+    toks: Vec<Token>,
+    pos: usize,
+    unsupported: Vec<Unsupported>,
+    /// `name:` labels of the most recently *completed* call's arguments. Nested calls finish
+    /// first, so right after parsing a top-level call this holds that call's labels.
+    last_arg_names: Vec<Option<String>>,
+}
+
+impl Cursor {
+    fn peek(&self) -> &Token {
+        self.toks.get(self.pos).unwrap_or_else(|| self.toks.last().unwrap())
+    }
+
+    fn next(&mut self) -> Token {
+        let t = self.peek().clone();
+        if !matches!(t.kind, TokKind::Eof) {
+            self.pos += 1;
+        }
+        t
+    }
+
+    fn skip_newlines(&mut self) {
+        while matches!(self.peek().kind, TokKind::Newline) {
+            self.next();
+        }
+    }
+
+    fn at_sym(&self, s: &str) -> bool {
+        matches!(&self.peek().kind, TokKind::Sym(x) if x == s)
+    }
+
+    fn at_ident(&self, s: &str) -> bool {
+        matches!(&self.peek().kind, TokKind::Ident(x) if x == s)
+    }
+
+    fn eat_sym(&mut self, s: &str) -> bool {
+        if self.at_sym(s) {
+            self.next();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn eat_ident(&mut self, s: &str) -> bool {
+        if self.at_ident(s) {
+            self.next();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect_ident(&mut self) -> Result<(String, Span), ParseError> {
+        let t = self.next();
+        match t.kind {
+            TokKind::Ident(s) => Ok((
+                s.clone(),
+                Span {
+                    line: t.line,
+                    col: t.col,
+                    end_line: t.line,
+                    end_col: t.col + s.len(),
+                },
+            )),
+            _ => Err(ParseError {
+                code: "LXP001".to_string(),
+                message: format!("expected identifier, got {:?}", t.kind),
+                line: t.line,
+                col: t.col,
+            }),
+        }
+    }
+
+    fn expect_sym(&mut self, s: &str) -> Result<(), ParseError> {
+        if self.eat_sym(s) {
+            Ok(())
+        } else {
+            let t = self.peek();
+            Err(ParseError {
+                code: "LXP001".to_string(),
+                message: format!("expected {s:?}, got {:?}", t.kind),
+                line: t.line,
+                col: t.col,
+            })
+        }
+    }
+
+    fn skip_line(&mut self) {
+        while !matches!(
+            self.peek().kind,
+            TokKind::Newline | TokKind::Dedent | TokKind::Eof
+        ) && !self.at_sym("}")
+        {
+            self.next();
+        }
+        self.skip_newlines();
+    }
+
+    fn parse_block_start(&mut self) -> Result<bool, ParseError> {
+        if self.eat_sym("{") {
+            self.skip_newlines();
+            Ok(true) // brace block
+        } else if self.eat_sym(":") {
+            self.skip_newlines();
+            if matches!(self.peek().kind, TokKind::Indent) {
+                self.next();
+                Ok(false) // indent block
+            } else {
+                Ok(false)
+            }
+        } else {
+            let t = self.peek();
+            Err(ParseError {
+                code: "LXP001".to_string(),
+                message: format!("expected '{{' or ':', got {:?}", t.kind),
+                line: t.line,
+                col: t.col,
+            })
+        }
+    }
+
+    fn at_block_end(&self, brace: bool) -> bool {
+        if brace {
+            self.at_sym("}") || matches!(self.peek().kind, TokKind::Eof)
+        } else {
+            matches!(self.peek().kind, TokKind::Dedent | TokKind::Eof)
+        }
+    }
+
+    fn eat_block_end(&mut self, brace: bool) -> Result<(), ParseError> {
+        self.skip_newlines();
+        if brace {
+            self.expect_sym("}")
+        } else {
+            if matches!(self.peek().kind, TokKind::Dedent) {
+                self.next();
+            }
+            Ok(())
+        }
+    }
+
+    fn parse_type_name(&mut self) -> Result<String, ParseError> {
+        let (mut base, _) = self.expect_ident()?;
+        if base == "ref" {
+            // `ref<Entity>` is canonicalised to `Ref<Entity>`, as in the Python frontend.
+            base = "Ref".to_string();
+        }
+        if self.eat_sym("<") {
+            let mut inner = Vec::new();
+            while !self.at_sym(">") && !matches!(self.peek().kind, TokKind::Eof) {
+                match self.next().kind {
+                    TokKind::Ident(s) => inner.push(s),
+                    TokKind::Int(i) => inner.push(i.to_string()),
+                    TokKind::Sym(s) if s == "," => {}
+                    _ => {}
+                }
+            }
+            let _ = self.eat_sym(">");
+            Ok(format!("{base}<{}>", inner.join(", ")))
+        } else if self.eat_sym("(") {
+            let mut inner = Vec::new();
+            while !self.at_sym(")") && !matches!(self.peek().kind, TokKind::Eof) {
+                match self.next().kind {
+                    TokKind::Ident(s) => inner.push(s),
+                    TokKind::Int(i) => inner.push(i.to_string()),
+                    TokKind::Sym(s) if s == "," => {}
+                    _ => {}
+                }
+            }
+            let _ = self.eat_sym(")");
+            Ok(format!("{base}({})", inner.join(", ")))
+        } else {
+            Ok(base)
+        }
+    }
+
+    fn parse_expr(&mut self) -> Result<Expr, ParseError> {
+        self.parse_or()
+    }
+
+    fn parse_or(&mut self) -> Result<Expr, ParseError> {
+        let mut left = self.parse_and()?;
+        while self.at_sym("||") || self.at_ident("or") {
+            let op = match self.next().kind {
+                TokKind::Sym(s) => s,
+                TokKind::Ident(s) => s,
+                _ => unreachable!(),
+            };
+            let right = self.parse_and()?;
+            left = Expr::Binary(Box::new(left), op, Box::new(right));
+        }
+        Ok(left)
+    }
+
+    fn parse_and(&mut self) -> Result<Expr, ParseError> {
+        let mut left = self.parse_cmp()?;
+        while self.at_sym("&&") || self.at_ident("and") {
+            let op = match self.next().kind {
+                TokKind::Sym(s) => s,
+                TokKind::Ident(s) => s,
+                _ => unreachable!(),
+            };
+            let right = self.parse_cmp()?;
+            left = Expr::Binary(Box::new(left), op, Box::new(right));
+        }
+        Ok(left)
+    }
+
+    fn parse_cmp(&mut self) -> Result<Expr, ParseError> {
+        let mut left = self.parse_add()?;
+        while self.at_sym(">=")
+            || self.at_sym("<=")
+            || self.at_sym(">")
+            || self.at_sym("<")
+            || self.at_sym("==")
+            || self.at_sym("!=")
+        {
+            let op = match self.next().kind {
+                TokKind::Sym(s) => s,
+                _ => unreachable!(),
+            };
+            let right = self.parse_add()?;
+            left = Expr::Binary(Box::new(left), op, Box::new(right));
+        }
+        Ok(left)
+    }
+
+    fn parse_add(&mut self) -> Result<Expr, ParseError> {
+        let mut left = self.parse_mul()?;
+        while self.at_sym("+") || self.at_sym("-") {
+            let op = match self.next().kind {
+                TokKind::Sym(s) => s,
+                _ => unreachable!(),
+            };
+            let right = self.parse_mul()?;
+            left = Expr::Binary(Box::new(left), op, Box::new(right));
+        }
+        Ok(left)
+    }
+
+    fn parse_mul(&mut self) -> Result<Expr, ParseError> {
+        let mut left = self.parse_unary()?;
+        while self.at_sym("*") || self.at_sym("/") {
+            let op = match self.next().kind {
+                TokKind::Sym(s) => s,
+                _ => unreachable!(),
+            };
+            let right = self.parse_unary()?;
+            left = Expr::Binary(Box::new(left), op, Box::new(right));
+        }
+        Ok(left)
+    }
+
+    fn parse_unary(&mut self) -> Result<Expr, ParseError> {
+        if self.at_sym("-") || self.at_sym("!") || self.at_ident("not") {
+            let op = match self.next().kind {
+                TokKind::Sym(s) => s,
+                TokKind::Ident(s) => s,
+                _ => unreachable!(),
+            };
+            let inner = self.parse_unary()?;
+            return Ok(Expr::Unary(op, Box::new(inner)));
+        }
+        self.parse_postfix()
+    }
+
+    fn parse_postfix(&mut self) -> Result<Expr, ParseError> {
+        let mut expr = self.parse_primary()?;
+        loop {
+            if self.eat_sym(".") {
+                let (fld, _) = self.expect_ident()?;
+                if self.eat_sym("(") {
+                    let args = self.parse_call_args()?;
+                    expr = Expr::Call(format!("{}.{fld}", expr.to_source()), args);
+                } else {
+                    expr = Expr::Field(Box::new(expr), fld);
+                }
+            } else if self.eat_sym("(") {
+                let args = self.parse_call_args()?;
+                expr = Expr::Call(expr.to_source(), args);
+            } else {
+                break;
+            }
+        }
+        Ok(expr)
+    }
+
+    fn parse_call_args(&mut self) -> Result<Vec<Expr>, ParseError> {
+        let mut args = Vec::new();
+        let mut names = Vec::new();
+        while !self.at_sym(")") && !matches!(self.peek().kind, TokKind::Eof) {
+            // Named-arg prefix `name:` (construction fields); kept for Stmt::Construct.
+            let mut name = None;
+            if matches!(self.peek().kind, TokKind::Ident(_))
+                && matches!(self.toks.get(self.pos + 1).map(|t| &t.kind), Some(TokKind::Sym(s)) if s == ":")
+            {
+                if let TokKind::Ident(n) = self.next().kind {
+                    name = Some(n);
+                }
+                self.next();
+            }
+            args.push(self.parse_expr()?);
+            names.push(name);
+            if !self.eat_sym(",") {
+                break;
+            }
+        }
+        self.expect_sym(")")?;
+        self.last_arg_names = names;
+        Ok(args)
+    }
+
+    fn parse_primary(&mut self) -> Result<Expr, ParseError> {
+        let t = self.next();
+        match t.kind {
+            TokKind::Int(i) => Ok(Expr::IntLit(i)),
+            TokKind::Decimal(d) => Ok(Expr::DecimalLit(d)),
+            TokKind::Str(s) => Ok(Expr::StrLit(s)),
+            TokKind::Ident(s) => match s.as_str() {
+                // Exactly the Python front end's literals (parser.py `name`): anything
+                // else, including `null` / `None` / `True`, is an identifier.
+                "true" => Ok(Expr::BoolLit(true)),
+                "false" => Ok(Expr::BoolLit(false)),
+                "none" => Ok(Expr::NullLit),
+                _ => Ok(Expr::Name(s)),
+            },
+            TokKind::Sym(s) if s == "(" => {
+                let inner = self.parse_expr()?;
+                self.expect_sym(")")?;
+                Ok(inner)
+            }
+            other => Err(ParseError {
+                code: "LXP001".to_string(),
+                message: format!("unexpected token in expression: {other:?}"),
+                line: t.line,
+                col: t.col,
+            }),
+        }
+    }
+
+    fn parse_program(&mut self) -> Result<Program, ParseError> {
+        let mut imports = Vec::new();
+        let mut systems = Vec::new();
+        let mut transitions = Vec::new();
+        loop {
+            self.skip_newlines();
+            if matches!(self.peek().kind, TokKind::Eof) {
+                break;
+            }
+            if self.eat_ident("import") {
+                let t = self.next();
+                if let TokKind::Str(path) = t.kind {
+                    imports.push((
+                        path,
+                        Span {
+                            line: t.line,
+                            col: t.col,
+                            end_line: t.line,
+                            end_col: t.col + 1,
+                        },
+                    ));
+                }
+                self.skip_line();
+            } else if self.at_ident("system") {
+                systems.push(self.parse_system()?);
+            } else if self.at_ident("transition") {
+                // `transition Name(from: A, to: B) { onMigrate { ... } }`: name only; the
+                // migration proof (V2 invariants after backfill) is Python-only.
+                let tok = self.next();
+                let (tname, _) = self.expect_ident()?;
+                self.push_unverified(format!("migration `transition {tname}`"), &tok);
+                transitions.push(tname);
+                self.skip_block_or_line()?;
+            } else {
+                // Top-level declarations outside the native subset (e.g. `transition`).
+                let before = self.pos;
+                self.record_unsupported("top-level");
+                self.skip_block_or_line()?;
+                if self.pos == before {
+                    // A stray closer (`}` / dedent) at top level: the skip leaves enclosing
+                    // closers alone, so consume it here to guarantee progress.
+                    self.next();
+                }
+            }
+        }
+        Ok(Program {
+            imports,
+            systems,
+            transitions,
+            unsupported: std::mem::take(&mut self.unsupported),
+        })
+    }
+
+    fn parse_system(&mut self) -> Result<System, ParseError> {
+        let sys_tok = self.next(); // 'system'
+        let (name, name_span) = self.expect_ident()?;
+        let refines = if self.eat_ident("refines") {
+            Some(self.expect_ident()?.0)
+        } else {
+            None
+        };
+        let brace = self.parse_block_start()?;
+        let mut sys = System {
+            name,
+            refines,
+            dof: None,
+            entities: Vec::new(),
+            records: Vec::new(),
+            adts: Vec::new(),
+            refinements: Vec::new(),
+            policies: Vec::new(),
+            relations: Vec::new(),
+            defs: Vec::new(),
+            queries: Vec::new(),
+            stores: Vec::new(),
+            principals: Vec::new(),
+            contracts: Vec::new(),
+            workflows: Vec::new(),
+            views: Vec::new(),
+            fabrics: Vec::new(),
+            forges: Vec::new(),
+            functions: Vec::new(),
+            span: Span {
+                line: sys_tok.line,
+                col: sys_tok.col,
+                end_line: name_span.end_line,
+                end_col: name_span.end_col,
+            },
+        };
+
+        while !self.at_block_end(brace) {
+            self.skip_newlines();
+            if self.at_block_end(brace) {
+                break;
+            }
+            if self.eat_ident("dof") {
+                let _ = self.eat_sym(":");
+                if let TokKind::Int(v) = self.peek().kind {
+                    self.next();
+                    sys.dof = Some(v as i64);
+                }
+                self.skip_line();
+            } else if self.at_ident("entity") {
+                sys.entities.push(self.parse_entity()?);
+            } else if self.at_ident("record") {
+                sys.records.push(self.parse_record()?);
+            } else if self.at_ident("type") {
+                sys.adts.push(self.parse_adt()?);
+            } else if self.at_ident("refine") {
+                let r = self.parse_refinement()?;
+                sys.refinements.push(r);
+            } else if self.at_ident("policy") {
+                let p = self.parse_policy()?;
+                sys.policies.push(p);
+            } else if self.at_ident("relation") {
+                let r = self.parse_relation()?;
+                self.unsupported.push(Unsupported {
+                    construct: format!("relation `{}` is verified only by the Python compiler", r.name),
+                    span: r.span,
+                });
+                sys.relations.push(r);
+            } else if self.at_ident("def") {
+                sys.defs.push(self.parse_def()?);
+            } else if self.at_ident("query") {
+                // `query Name(params) -> T { ... }`: read-only and bound checks are Python-only.
+                let tok = self.next();
+                let (qname, _) = self.expect_ident()?;
+                self.push_unverified(format!("query `{qname}`"), &tok);
+                sys.queries.push(qname);
+                self.skip_block_or_line()?;
+            } else if self.at_ident("principal") {
+                sys.principals.push(self.parse_principal()?);
+            } else if self.at_ident("store") {
+                sys.stores.push(self.parse_store()?);
+            } else if self.at_ident("contract") {
+                sys.contracts.push(self.parse_contract()?);
+            } else if self.eat_ident("workflow") {
+                if let Ok((wname, _)) = self.expect_ident() {
+                    sys.workflows.push(wname);
+                }
+                self.skip_block_or_line()?;
+            } else if self.eat_ident("view") || self.eat_ident("surface") {
+                if let Ok((vname, _)) = self.expect_ident() {
+                    sys.views.push(vname);
+                }
+                self.skip_block_or_line()?;
+            } else if self.eat_ident("fabric") {
+                if let Ok((fname, fspan)) = self.expect_ident() {
+                    let mut fpath = String::new();
+                    while !self.at_sym("{") && !self.at_sym(":") && !matches!(self.peek().kind, TokKind::Newline | TokKind::Eof) {
+                        if let TokKind::Str(s) = self.next().kind {
+                            if fpath.is_empty() {
+                                fpath = s;
+                            }
+                        }
+                    }
+                    if self.at_sym("{") || self.at_sym(":") {
+                        self.parse_fn_sigs(&fname, &mut sys.functions)?;
+                    } else {
+                        self.skip_newlines();
+                    }
+                    sys.fabrics.push((fname, fpath, fspan));
+                }
+            } else if self.eat_ident("forge") {
+                if let Ok((fname, fspan)) = self.expect_ident() {
+                    let mut fpath = String::new();
+                    while !self.at_sym("{") && !self.at_sym(":") && !matches!(self.peek().kind, TokKind::Newline | TokKind::Eof) {
+                        if let TokKind::Str(s) = self.next().kind {
+                            if fpath.is_empty() {
+                                fpath = s;
+                            }
+                        }
+                    }
+                    if self.at_sym("{") || self.at_sym(":") {
+                        self.parse_fn_sigs(&fname, &mut sys.functions)?;
+                    } else {
+                        self.skip_newlines();
+                    }
+                    sys.forges.push((fname, fpath, fspan));
+                }
+            } else {
+                self.record_unsupported("system member");
+                self.skip_block_or_line()?;
+            }
+        }
+        self.eat_block_end(brace)?;
+        Ok(sys)
+    }
+
+    /// Skip one declaration the native subset does not model, without disturbing the
+    /// enclosing block: the rest of the logical line (balancing `()`, `[]`, `{}` across
+    /// newlines), then an indented body if one follows. Indent/Dedent stay balanced, so an
+    /// unknown member can never close the enclosing `system:` block early.
+    fn skip_block_or_line(&mut self) -> Result<(), ParseError> {
+        let mut depth = 0usize;
+        loop {
+            match &self.peek().kind {
+                TokKind::Eof => return Ok(()),
+                TokKind::Newline if depth == 0 => break,
+                TokKind::Dedent if depth == 0 => return Ok(()),
+                TokKind::Sym(s) if matches!(s.as_str(), "(" | "[" | "{") => depth += 1,
+                TokKind::Sym(s) if matches!(s.as_str(), ")" | "]" | "}") => {
+                    if depth == 0 {
+                        // Closing brace of the enclosing block: leave it for the caller.
+                        return Ok(());
+                    }
+                    depth -= 1;
+                }
+                _ => {}
+            }
+            self.next();
+        }
+        self.skip_newlines();
+        if matches!(self.peek().kind, TokKind::Indent) {
+            self.next();
+            let mut level = 1usize;
+            while level > 0 && !matches!(self.peek().kind, TokKind::Eof) {
+                match self.next().kind {
+                    TokKind::Indent => level += 1,
+                    TokKind::Dedent => level -= 1,
+                    _ => {}
+                }
+            }
+            self.skip_newlines();
+        }
+        Ok(())
+    }
+
+    fn record_unsupported(&mut self, context: &str) {
+        let t = self.peek().clone();
+        let word = match &t.kind {
+            TokKind::Ident(s) => s.clone(),
+            TokKind::Sym(s) => s.clone(),
+            other => format!("{other:?}"),
+        };
+        self.unsupported.push(Unsupported {
+            construct: format!("{context} `{word}` is outside the native (Rust/Wasm) subset"),
+            span: Span {
+                line: t.line,
+                col: t.col,
+                end_line: t.line,
+                end_col: t.col + word.len().max(1),
+            },
+        });
+    }
+
+    fn tok_span(t: &Token, len: usize) -> Span {
+        Span {
+            line: t.line,
+            col: t.col,
+            end_line: t.line,
+            end_col: t.col + len.max(1),
+        }
+    }
+
+    /// A construct the parser models structurally but whose proof obligations only the
+    /// Python compiler discharges: recorded so the native prover fails closed (`LXE303`).
+    fn push_unverified(&mut self, what: String, at: &Token) {
+        self.unsupported.push(Unsupported {
+            construct: format!("{what} is verified only by the Python compiler"),
+            span: Self::tok_span(at, what.len()),
+        });
+    }
+
+    /// `( a, b, c )` -> `["a", "b", "c"]`
+    fn parse_ident_list(&mut self) -> Result<Vec<String>, ParseError> {
+        self.expect_sym("(")?;
+        let mut out = Vec::new();
+        while !self.at_sym(")") && !matches!(self.peek().kind, TokKind::Eof) {
+            out.push(self.expect_ident()?.0);
+            if !self.eat_sym(",") {
+                break;
+            }
+        }
+        self.expect_sym(")")?;
+        Ok(out)
+    }
+
+    /// Fields of a `record` / ADT variant / principal body: `name: Type`, optionally
+    /// comma-separated, until the block ends.
+    fn parse_field_block(&mut self, brace: bool) -> Result<Vec<Field>, ParseError> {
+        let mut fields = Vec::new();
+        while !self.at_block_end(brace) {
+            self.skip_newlines();
+            if self.at_block_end(brace) {
+                break;
+            }
+            let (fname, fspan) = self.expect_ident()?;
+            self.expect_sym(":")?;
+            let tname = self.parse_type_name()?;
+            fields.push(Field {
+                name: fname,
+                type_name: tname,
+                span: fspan,
+            });
+            let _ = self.eat_sym(",");
+            if matches!(self.peek().kind, TokKind::Newline) {
+                self.skip_newlines();
+            }
+        }
+        self.eat_block_end(brace)?;
+        Ok(fields)
+    }
+
+    fn parse_record(&mut self) -> Result<Record, ParseError> {
+        let tok = self.next(); // 'record'
+        let (name, _) = self.expect_ident()?;
+        let brace = self.parse_block_start()?;
+        let fields = self.parse_field_block(brace)?;
+        self.skip_newlines();
+        Ok(Record {
+            span: Self::tok_span(&tok, 6),
+            name,
+            fields,
+        })
+    }
+
+    /// `type Name = | A(f: T) | B` (variants may sit on indented continuation lines).
+    fn parse_adt(&mut self) -> Result<Adt, ParseError> {
+        let tok = self.next(); // 'type'
+        let (name, _) = self.expect_ident()?;
+        self.expect_sym("=")?;
+        self.skip_newlines();
+        let indented = matches!(self.peek().kind, TokKind::Indent);
+        if indented {
+            self.next();
+        }
+        let mut variants = Vec::new();
+        loop {
+            self.skip_newlines();
+            let _ = self.eat_sym("|");
+            if !matches!(self.peek().kind, TokKind::Ident(_)) {
+                break;
+            }
+            let (vname, _) = self.expect_ident()?;
+            let mut vfields = Vec::new();
+            if self.eat_sym("(") {
+                while !self.at_sym(")") && !matches!(self.peek().kind, TokKind::Eof) {
+                    let (fname, fspan) = self.expect_ident()?;
+                    self.expect_sym(":")?;
+                    let tname = self.parse_type_name()?;
+                    vfields.push(Field {
+                        name: fname,
+                        type_name: tname,
+                        span: fspan,
+                    });
+                    if !self.eat_sym(",") {
+                        break;
+                    }
+                }
+                self.expect_sym(")")?;
+            }
+            variants.push((vname, vfields));
+            // Another variant follows only after `|` (same line or next continuation line).
+            let mut look = self.pos;
+            while matches!(self.toks.get(look).map(|t| &t.kind), Some(TokKind::Newline)) {
+                look += 1;
+            }
+            if !matches!(self.toks.get(look).map(|t| &t.kind), Some(TokKind::Sym(s)) if s == "|") {
+                break;
+            }
+        }
+        self.skip_newlines();
+        if indented && matches!(self.peek().kind, TokKind::Dedent) {
+            self.next();
+        }
+        Ok(Adt {
+            span: Self::tok_span(&tok, 4),
+            name,
+            variants,
+        })
+    }
+
+    /// `refine Name: Base where <predicate>`
+    fn parse_refinement(&mut self) -> Result<Refinement, ParseError> {
+        let tok = self.next(); // 'refine'
+        let (name, _) = self.expect_ident()?;
+        self.expect_sym(":")?;
+        let base_type = self.parse_type_name()?;
+        if !self.eat_ident("where") {
+            let t = self.peek();
+            return Err(ParseError {
+                code: "LXP001".to_string(),
+                message: format!("expected `where` in refinement {name}, got {:?}", t.kind),
+                line: t.line,
+                col: t.col,
+            });
+        }
+        let predicate = self.parse_expr()?;
+        self.skip_line();
+        Ok(Refinement {
+            span: Self::tok_span(&tok, 6),
+            name,
+            base_type,
+            predicate,
+        })
+    }
+
+    /// `policy Name on Entity[.field]: <expr>`
+    fn parse_policy(&mut self) -> Result<Policy, ParseError> {
+        let tok = self.next(); // 'policy'
+        let (name, _) = self.expect_ident()?;
+        if !self.eat_ident("on") {
+            let t = self.peek();
+            return Err(ParseError {
+                code: "LXP001".to_string(),
+                message: format!("expected `on` in policy {name}, got {:?}", t.kind),
+                line: t.line,
+                col: t.col,
+            });
+        }
+        let (entity, _) = self.expect_ident()?;
+        let field = if self.eat_sym(".") {
+            Some(self.expect_ident()?.0)
+        } else {
+            None
+        };
+        self.expect_sym(":")?;
+        let expr = self.parse_expr()?;
+        self.skip_line();
+        Ok(Policy {
+            span: Self::tok_span(&tok, 6),
+            name,
+            entity,
+            field,
+            expr,
+        })
+    }
+
+    /// `relation Name on Entity(a -> B, ...): <expr>` (expression may be on an indented line)
+    fn parse_relation(&mut self) -> Result<Relation, ParseError> {
+        let tok = self.next(); // 'relation'
+        let (name, _) = self.expect_ident()?;
+        if !self.eat_ident("on") {
+            let t = self.peek();
+            return Err(ParseError {
+                code: "LXP001".to_string(),
+                message: format!("expected `on` in relation {name}, got {:?}", t.kind),
+                line: t.line,
+                col: t.col,
+            });
+        }
+        let (entity, _) = self.expect_ident()?;
+        self.expect_sym("(")?;
+        let mut bindings = Vec::new();
+        while !self.at_sym(")") && !matches!(self.peek().kind, TokKind::Eof) {
+            let (field, _) = self.expect_ident()?;
+            self.expect_sym("->")?;
+            let (target, _) = self.expect_ident()?;
+            bindings.push((field, target));
+            if !self.eat_sym(",") {
+                break;
+            }
+        }
+        self.expect_sym(")")?;
+        self.expect_sym(":")?;
+        // The predicate may sit on the next line: indented (Indent .. Dedent) in an
+        // indent-style system, or a plain continuation line in a brace-style one.
+        self.skip_newlines();
+        let indented = matches!(self.peek().kind, TokKind::Indent);
+        if indented {
+            self.next();
+        }
+        let _predicate = self.parse_expr()?;
+        self.skip_line();
+        if indented && matches!(self.peek().kind, TokKind::Dedent) {
+            self.next();
+        }
+        Ok(Relation {
+            span: Self::tok_span(&tok, 8),
+            name,
+            entity,
+            bindings,
+        })
+    }
+
+    /// `def name(params) -> T: <body>` / `{ <body> }`; the body is skipped balanced.
+    fn parse_def(&mut self) -> Result<Def, ParseError> {
+        let tok = self.next(); // 'def'
+        let (name, _) = self.expect_ident()?;
+        self.expect_sym("(")?;
+        let mut params = Vec::new();
+        while !self.at_sym(")") && !matches!(self.peek().kind, TokKind::Eof) {
+            let (pname, _) = self.expect_ident()?;
+            self.expect_sym(":")?;
+            let type_name = self.parse_type_name()?;
+            params.push(Param { name: pname, type_name });
+            if !self.eat_sym(",") {
+                break;
+            }
+        }
+        self.expect_sym(")")?;
+        self.expect_sym("->")?;
+        let return_type = self.parse_type_name()?;
+        self.skip_block_or_line()?;
+        Ok(Def {
+            span: Self::tok_span(&tok, 3),
+            name,
+            params,
+            return_type,
+        })
+    }
+
+    /// The `fn` signatures of a `forge` / `fabric` block (brace or indented). A signature's
+    /// `requires` / `ensures` clauses may continue on indented lines.
+    fn parse_fn_sigs(&mut self, module: &str, out: &mut Vec<FnSig>) -> Result<(), ParseError> {
+        let brace = self.parse_block_start()?;
+        while !self.at_block_end(brace) {
+            self.skip_newlines();
+            if self.at_block_end(brace) {
+                break;
+            }
+            self.eat_ident("unbounded");
+            if !self.eat_ident("fn") {
+                self.record_unsupported("forge/fabric member");
+                self.skip_block_or_line()?;
+                continue;
+            }
+            let (name, _) = self.expect_ident()?;
+            self.expect_sym("(")?;
+            let mut params = Vec::new();
+            while !self.at_sym(")") && !matches!(self.peek().kind, TokKind::Eof) {
+                let (pname, _) = self.expect_ident()?;
+                self.expect_sym(":")?;
+                params.push(Param { name: pname, type_name: self.parse_type_name()? });
+                if !self.eat_sym(",") {
+                    break;
+                }
+            }
+            self.expect_sym(")")?;
+            self.expect_sym("->")?;
+            // The Python front end keeps the return type without arguments (`Currency`).
+            let return_type = self.parse_type_name()?.split('(').next().unwrap_or("").to_string();
+            let (mut requires, mut ensures, mut depth) = (Vec::new(), Vec::new(), 0usize);
+            loop {
+                self.skip_newlines();
+                if matches!(self.peek().kind, TokKind::Indent) {
+                    self.next();
+                    depth += 1;
+                } else if self.eat_ident("requires") {
+                    requires.push(self.parse_expr()?);
+                } else if self.eat_ident("ensures") {
+                    ensures.push(self.parse_expr()?);
+                } else {
+                    break;
+                }
+            }
+            while depth > 0 && matches!(self.peek().kind, TokKind::Dedent) {
+                self.next();
+                depth -= 1;
+            }
+            out.push(FnSig { name: format!("{module}.{name}"), params, return_type, requires, ensures });
+        }
+        self.eat_block_end(brace)
+    }
+
+    /// `transitions field { From -> To | To2 ... }` (brace or indented block)
+    fn parse_state_transitions(&mut self) -> Result<StateTransitions, ParseError> {
+        let tok = self.next(); // 'transitions'
+        let (field, _) = self.expect_ident()?;
+        let brace = self.parse_block_start()?;
+        let mut rules = Vec::new();
+        while !self.at_block_end(brace) {
+            self.skip_newlines();
+            if self.at_block_end(brace) {
+                break;
+            }
+            let (from, _) = self.expect_ident()?;
+            self.expect_sym("->")?;
+            let mut tos = vec![self.expect_ident()?.0];
+            while self.eat_sym("|") {
+                tos.push(self.expect_ident()?.0);
+            }
+            rules.push((from, tos));
+            self.skip_line();
+        }
+        self.eat_block_end(brace)?;
+        self.skip_newlines();
+        Ok(StateTransitions {
+            span: Self::tok_span(&tok, 11),
+            field,
+            rules,
+        })
+    }
+
+    fn parse_entity(&mut self) -> Result<Entity, ParseError> {
+        let tok = self.next(); // 'entity'
+        let (name, _) = self.expect_ident()?;
+        let brace = self.parse_block_start()?;
+        let mut fields = Vec::new();
+        let mut invariants = Vec::new();
+        let mut uniques = Vec::new();
+        let mut indexes = Vec::new();
+        let mut transitions = Vec::new();
+        while !self.at_block_end(brace) {
+            self.skip_newlines();
+            if self.at_block_end(brace) {
+                break;
+            }
+            if self.at_ident("transitions") {
+                let st = self.parse_state_transitions()?;
+                transitions.push(st);
+            } else if self.eat_ident("invariant") {
+                let (iname, ispan) = self.expect_ident()?;
+                self.expect_sym(":")?;
+                let expr = self.parse_expr()?;
+                let source = expr.to_source();
+                invariants.push(Invariant {
+                    name: iname,
+                    expr,
+                    source,
+                    span: ispan,
+                });
+                self.skip_line();
+            } else if self.at_ident("unique")
+                && matches!(self.toks.get(self.pos + 1).map(|t| &t.kind), Some(TokKind::Sym(s)) if s == "(")
+            {
+                self.next();
+                uniques.push(self.parse_ident_list()?);
+                self.skip_line();
+            } else if self.at_ident("index")
+                && matches!(self.toks.get(self.pos + 1).map(|t| &t.kind), Some(TokKind::Sym(s)) if s == "(")
+            {
+                self.next();
+                indexes.push(self.parse_ident_list()?);
+                self.skip_line();
+            } else if matches!(self.peek().kind, TokKind::Ident(_)) {
+                let (fname, fspan) = self.expect_ident()?;
+                self.expect_sym(":")?;
+                let tname = self.parse_type_name()?;
+                fields.push(Field {
+                    name: fname,
+                    type_name: tname,
+                    span: fspan,
+                });
+                self.skip_line();
+            } else {
+                self.record_unsupported("entity member");
+                self.skip_block_or_line()?;
+            }
+        }
+        self.eat_block_end(brace)?;
+        Ok(Entity {
+            name,
+            fields,
+            invariants,
+            uniques,
+            indexes,
+            transitions,
+            span: Span {
+                line: tok.line,
+                col: tok.col,
+                end_line: tok.line,
+                end_col: tok.col + 6,
+            },
+        })
+    }
+
+    fn parse_principal(&mut self) -> Result<Principal, ParseError> {
+        let tok = self.next(); // 'principal'
+        let (name, _) = self.expect_ident()?;
+        let brace = self.parse_block_start()?;
+        let mut fields = Vec::new();
+        while !self.at_block_end(brace) {
+            self.skip_newlines();
+            if self.at_block_end(brace) {
+                break;
+            }
+            if matches!(self.peek().kind, TokKind::Ident(_)) {
+                let (fname, fspan) = self.expect_ident()?;
+                self.expect_sym(":")?;
+                let tname = self.parse_type_name()?;
+                fields.push(Field {
+                    name: fname,
+                    type_name: tname,
+                    span: fspan,
+                });
+                self.skip_line();
+            } else {
+                self.record_unsupported("principal member");
+                self.skip_block_or_line()?;
+            }
+        }
+        self.eat_block_end(brace)?;
+        Ok(Principal {
+            name,
+            fields,
+            span: Span {
+                line: tok.line,
+                col: tok.col,
+                end_line: tok.line,
+                end_col: tok.col + 9,
+            },
+        })
+    }
+
+    fn parse_store(&mut self) -> Result<Store, ParseError> {
+        let tok = self.next(); // 'store'
+        let (name, _) = self.expect_ident()?;
+        self.expect_sym(":")?;
+        let tname = self.parse_type_name()?;
+        let (kind, entity) = if let Some((k, rest)) = tname.split_once('<') {
+            (k.to_string(), rest.trim_end_matches('>').trim().to_string())
+        } else {
+            // `store S: Kind` without type arguments: a store kind with no entities, as in
+            // the Python frontend (which then rejects unknown kinds, LXR002).
+            (tname, String::new())
+        };
+        self.skip_line();
+        Ok(Store {
+            name,
+            kind,
+            entity,
+            span: Span {
+                line: tok.line,
+                col: tok.col,
+                end_line: tok.line,
+                end_col: tok.col + 5,
+            },
+        })
+    }
+
+    fn parse_contract(&mut self) -> Result<Contract, ParseError> {
+        let tok = self.next(); // 'contract'
+        let (name, _) = self.expect_ident()?;
+        self.expect_sym("(")?;
+        let mut params = Vec::new();
+        while !self.at_sym(")") && !matches!(self.peek().kind, TokKind::Eof) {
+            let (pname, _) = self.expect_ident()?;
+            self.expect_sym(":")?;
+            let pt = self.parse_type_name()?;
+            params.push(Param {
+                name: pname,
+                type_name: pt,
+            });
+            if !self.eat_sym(",") {
+                break;
+            }
+        }
+        self.expect_sym(")")?;
+        let brace = self.parse_block_start()?;
+        let mut guarantees = Vec::new();
+        let mut outcomes = Vec::new();
+        let mut body = Vec::new();
+
+        while !self.at_block_end(brace) {
+            self.skip_newlines();
+            if self.at_block_end(brace) {
+                break;
+            }
+            if self.eat_ident("guarantee") {
+                let _ = self.eat_sym(":");
+                while !matches!(
+                    self.peek().kind,
+                    TokKind::Newline | TokKind::Dedent | TokKind::Eof
+                ) && !self.at_sym("}")
+                {
+                    if let TokKind::Ident(g) = self.next().kind {
+                        guarantees.push(g);
+                    }
+                }
+                self.skip_newlines();
+            } else if self.eat_ident("outcomes") {
+                let _ = self.eat_sym(":");
+                while !matches!(
+                    self.peek().kind,
+                    TokKind::Newline | TokKind::Dedent | TokKind::Eof
+                ) && !self.at_sym("}")
+                {
+                    if let TokKind::Ident(o) = self.next().kind {
+                        outcomes.push(o);
+                    }
+                }
+                self.skip_newlines();
+            } else if self.eat_ident("onExecute") {
+                let obrace = self.parse_block_start()?;
+                while !self.at_block_end(obrace) {
+                    self.skip_newlines();
+                    if self.at_block_end(obrace) {
+                        break;
+                    }
+                    body.push(self.parse_stmt()?);
+                }
+                self.eat_block_end(obrace)?;
+            } else if self.at_ident("dof") || self.at_ident("idempotency") {
+                self.skip_line();
+            } else {
+                body.push(self.parse_stmt()?);
+            }
+        }
+        self.eat_block_end(brace)?;
+        Ok(Contract {
+            name,
+            params,
+            guarantees,
+            outcomes,
+            body,
+            span: Span {
+                line: tok.line,
+                col: tok.col,
+                end_line: tok.line,
+                end_col: tok.col + 8,
+            },
+        })
+    }
+
+    fn parse_optional_reject(&mut self) -> Option<String> {
+        if !self.eat_ident("else") {
+            return None;
+        }
+        let _ = self.eat_ident("reject");
+        let _ = self.eat_sym("(");
+        if let TokKind::Str(s) = self.peek().kind.clone() {
+            self.next();
+            Some(s)
+        } else {
+            None
+        }
+    }
+
+    fn parse_stmt(&mut self) -> Result<Stmt, ParseError> {
+        let t = self.peek().clone();
+        let span = Span {
+            line: t.line,
+            col: t.col,
+            end_line: t.line,
+            end_col: t.col + 1,
+        };
+        if self.eat_ident("require") || self.eat_ident("ensure") {
+            let cond = self.parse_expr()?;
+            let source = cond.to_source();
+            let reject = self.parse_optional_reject();
+            self.skip_line();
+            return Ok(Stmt::Ensure {
+                condition: cond,
+                source,
+                reject,
+                span,
+            });
+        }
+        if self.eat_ident("let") {
+            let (binding, _) = self.expect_ident()?;
+            let type_ref = if self.eat_sym(":") {
+                Some(
+                    self.parse_type_name()?
+                        .split('(')
+                        .next()
+                        .unwrap_or("")
+                        .to_string(),
+                )
+            } else {
+                None
+            };
+            self.expect_sym("=")?;
+            let val = self.parse_expr()?;
+            let source = val.to_source();
+            self.skip_line();
+            return Ok(Stmt::Let {
+                binding,
+                type_ref,
+                value: val,
+                source,
+                span,
+            });
+        }
+        if self.eat_ident("if") {
+            return self.parse_if_tail(span);
+        }
+        if self.eat_ident("return") {
+            let value = self.parse_expr()?;
+            self.skip_line();
+            return Ok(Stmt::Return { value, span });
+        }
+        if self.eat_ident("outcome") {
+            self.skip_line();
+            return Ok(Stmt::Outcome { span });
+        }
+
+        // `set x = ...` / `set x += ...` is the Pythonic assignment keyword.
+        if self.at_ident("set")
+            && matches!(self.toks.get(self.pos + 1).map(|t| &t.kind), Some(TokKind::Ident(_)))
+        {
+            self.next();
+        }
+
+        // Assignment, Lookup (`b = Db.get(Box, id)`), Construct, or `Db.save(...)`
+        let expr = self.parse_postfix()?;
+        if self.at_sym("=") || self.at_sym("+=") || self.at_sym("-=") {
+            let op = match self.next().kind {
+                TokKind::Sym(s) => s,
+                _ => unreachable!(),
+            };
+            // Check for `b = Db.get(Entity, ...)`
+            if op == "=" {
+                if let Expr::Name(ref binding) = expr {
+                    let rhs = self.parse_expr()?;
+                    if let Expr::Call(ref cname, ref args) = rhs {
+                        if cname.ends_with(".get") && args.len() == 2 {
+                            if let (Some(Expr::Name(ent_name)), Some(key)) = (args.first(), args.get(1)) {
+                                let reject = self.parse_optional_reject();
+                                self.skip_line();
+                                return Ok(Stmt::Lookup {
+                                    binding: binding.clone(),
+                                    entity: ent_name.clone(),
+                                    key: key.clone(),
+                                    reject,
+                                    span,
+                                });
+                            }
+                        } else if cname.chars().next().is_some_and(|c| c.is_ascii_uppercase()) && !cname.contains('.') {
+                            // Every field must be named; otherwise the values cannot be
+                            // attributed to fields, so the statement is left unmodelled.
+                            let names = std::mem::take(&mut self.last_arg_names);
+                            if names.len() == args.len() && names.iter().all(Option::is_some) {
+                                let fields = names
+                                    .into_iter()
+                                    .zip(args.iter())
+                                    .map(|(n, v)| (n.unwrap_or_default(), v.clone(), v.to_source()))
+                                    .collect();
+                                self.skip_line();
+                                return Ok(Stmt::Construct {
+                                    binding: binding.clone(),
+                                    entity: cname.clone(),
+                                    fields,
+                                    span,
+                                });
+                            }
+                            self.skip_line();
+                            return Ok(Stmt::Other {
+                                kind: "ConstructStatement".to_string(),
+                                span,
+                            });
+                        }
+                    }
+                    let source = rhs.to_source();
+                    self.skip_line();
+                    return Ok(Stmt::Assign {
+                        target: expr,
+                        op,
+                        value: rhs,
+                        source,
+                        span,
+                    });
+                }
+            }
+            let rhs = self.parse_expr()?;
+            let source = rhs.to_source();
+            self.skip_line();
+            return Ok(Stmt::Assign {
+                target: expr,
+                op,
+                value: rhs,
+                source,
+                span,
+            });
+        }
+        if let Expr::Call(ref cname, ref args) = expr {
+            if cname.ends_with(".save") {
+                let binding = match args.first() {
+                    Some(Expr::Name(n)) => Some(n.clone()),
+                    _ => None,
+                };
+                self.skip_line();
+                return Ok(Stmt::Save { binding, span });
+            }
+        }
+        // Unknown statement (`for ... {`, `match ...`): skip it with its body, balanced,
+        // so its closing brace cannot end the enclosing block. The prover treats
+        // `Stmt::Other` as needing Z3, so this never passes silently.
+        self.skip_block_or_line()?;
+        Ok(Stmt::Other {
+            kind: "ExprStatement".to_string(),
+            span,
+        })
+    }
+
+    fn parse_if_tail(&mut self, span: Span) -> Result<Stmt, ParseError> {
+        let cond = self.parse_expr()?;
+        let source = cond.to_source();
+        let brace = self.parse_block_start()?;
+        let mut then_body = Vec::new();
+        while !self.at_block_end(brace) {
+            self.skip_newlines();
+            if self.at_block_end(brace) {
+                break;
+            }
+            then_body.push(self.parse_stmt()?);
+        }
+        self.eat_block_end(brace)?;
+        self.skip_newlines();
+        let mut else_body = Vec::new();
+        if self.eat_ident("elif") {
+            let etok = self.peek().clone();
+            let espan = Span { line: etok.line, col: etok.col, end_line: etok.line, end_col: etok.col + 1 };
+            else_body.push(self.parse_if_tail(espan)?);
+        } else if self.eat_ident("else") {
+            if self.eat_ident("if") {
+                let etok = self.peek().clone();
+                let espan = Span { line: etok.line, col: etok.col, end_line: etok.line, end_col: etok.col + 1 };
+                else_body.push(self.parse_if_tail(espan)?);
+            } else {
+                let ebrace = self.parse_block_start()?;
+                while !self.at_block_end(ebrace) {
+                    self.skip_newlines();
+                    if self.at_block_end(ebrace) {
+                        break;
+                    }
+                    else_body.push(self.parse_stmt()?);
+                }
+                self.eat_block_end(ebrace)?;
+            }
+        }
+        Ok(Stmt::If {
+            condition: cond,
+            source,
+            then_body,
+            else_body,
+            span,
+        })
+    }
+}
+
+pub fn parse_source(source: &str) -> Result<Program, ParseError> {
+    let toks = tokenize(source)?;
+    let mut cursor = Cursor {
+        toks,
+        pos: 0,
+        unsupported: Vec::new(),
+        last_arg_names: Vec::new(),
+    };
+    cursor.parse_program()
+}

@@ -1,0 +1,615 @@
+{
+  "version": 1,
+  "doc": "docs/NATIVE_CLOSED_LOOP_SCOUT.md",
+  "max_attempts": 3,
+  "sprints": [
+    {
+      "id": "N1a",
+      "rung": "N1a",
+      "title": "AOT bump SYS_ALLOC + embed static_data",
+      "wedge": "tests/fixtures/native_n1a_static_alloc.lxb",
+      "test": "tests/test_wedge_native_aot.py::test_n1a_static_data_and_bump_alloc_native_matches_vm",
+      "use_flex": false,
+      "goal": "In src/language_x/vm/aot_compiler.py: (1) embed LXB static_data into the ELF mapped window so peek/poke of planted words works; (2) replace stub SYS_ALLOC (constant 0x600000) with a real bump allocator past code+static. Witness with a tiny hand-built LXB (or Instruction list): plant one static word, peek it, two SYS_ALLOCs with store/load round-trip, single-byte SYS_PRINT. Match Python VirtualMachine stdout int to native stdout byte (0..255). Still Python-staged AOT.",
+      "out_of_scope": "Full y0c_module_closed_loop.lxb native run; multi-word SYS_PRINT; zero-Python; Floor 11; Forge-in-Y; rebasing scratch@1.5e6 for the closed-loop driver"
+    },
+    {
+      "id": "N1b",
+      "rung": "N1b",
+      "title": "Native address window for pack/scratch-scale peeks",
+      "wedge": "tests/fixtures/native_n1b_high_addr.lxb",
+      "test": "tests/test_wedge_native_aot.py::test_n1b_high_linear_addr_native_matches_vm",
+      "use_flex": false,
+      "goal": "After N1a: either map a larger linear ELF window from VA 0 (or documented base) so programs can peek/poke at addresses like pack_base (~150k) and a mid-heap region, OR document + implement a thin relocate helper. Witness a tiny LXB that peeks a static word at a highish linear address and prints a byte. Keep N1a green.",
+      "out_of_scope": "Full closed-loop driver; word-width print; zero-Python"
+    },
+    {
+      "id": "N1c",
+      "rung": "N1c",
+      "title": "Word-width native print / capture",
+      "wedge": "tests/fixtures/native_n1c_word_print.lxb",
+      "test": "tests/test_wedge_native_aot.py::test_n1c_word_print_native_matches_vm",
+      "use_flex": false,
+      "goal": "Native capture of full i64 SYS_PRINT words (not only 1 byte) matching Python vm.stdout ints for a tiny LXB that prints several words >255. Prefer a harness helper (e.g. run_lxb_native_print_words) over breaking the existing 1-byte wedge. Keep N1a/N1b green.",
+      "out_of_scope": "Full C1 driver native; zero-Python"
+    },
+    {
+      "id": "N1d",
+      "rung": "N1d",
+      "title": "Tiny module-pipeline slice on native",
+      "wedge": "bootstrap/y0/native_wedge_n1d.ly",
+      "test": "tests/test_wedge_native_aot.py::test_n1d_tiny_module_slice_native",
+      "use_flex": false,
+      "goal": "Run a *tiny* declared module-pipeline slice (not full y0_codegen) through AOT native exec with static_data attached, capturing printed words or a sealed fingerprint vs Python LXBVM. Keep N1a–N1c green. Honesty: not full C1 / not zero-Python.",
+      "out_of_scope": "Full y0c_module_closed_loop.lxb end-to-end; Floor 11; Forge-in-Y; zero-Python install"
+    },
+    {
+      "id": "N2a",
+      "rung": "N2a",
+      "title": "AOT real tiny module-pipeline LXB (not fingerprint)",
+      "wedge": "bootstrap/y0/native_wedge_n1d.ly",
+      "test": "tests/test_wedge_native_aot.py::test_n2a_tiny_pipeline_lxb_native_matches_vm",
+      "use_flex": false,
+      "goal": "Retire the N1d fingerprint cheat: take the *actual* module-pipeline insn words for bootstrap/y0/native_wedge_n1d.ly via run_y0_self_host_module_pipeline_words + words_to_lxb (host still stages subject/static_data if needed), AOT with sys_print_words, OS-exec, and match Python VirtualMachine stdout (and/or eval 42) via run_lxb_native_print_words. Prefer fixing AOT SYS_ENC/SYS_ASSERT/stack if the real pipeline trips them — do not fall back to fingerprint. Keep N1a–N1d green. Still Python-staged AOT.",
+      "out_of_scope": "Full y0c_module_closed_loop.lxb end-to-end; N2b thicker slice; N2c driver smoke; zero-Python; Floor 11; Forge-in-Y"
+    },
+    {
+      "id": "N2b",
+      "rung": "N2b",
+      "title": "Thicker declared module/codegen slice on native",
+      "wedge": "bootstrap/y0/native_wedge_n2b.ly",
+      "test": "tests/test_wedge_native_aot.py::test_n2b_thicker_slice_native_matches_vm",
+      "use_flex": false,
+      "goal": "After N2a: a larger declared Y subject/slice (still not full y0_codegen / not frozen 37k driver) whose real pipeline LXB AOT-execs with sys_print_words and matches Python LXBVM capture. Keep N1a–N2a green.",
+      "out_of_scope": "Full closed-loop driver native; zero-Python; Floor 11"
+    },
+    {
+      "id": "N2c",
+      "rung": "N2c",
+      "title": "Frozen driver partial native smoke",
+      "wedge": "bootstrap/y0/artifacts/y0c_module_closed_loop.lxb",
+      "test": "tests/test_wedge_native_aot.py::test_n2c_frozen_driver_partial_native_smoke",
+      "use_flex": true,
+      "goal": "Frozen module driver + subject attach: partial native smoke (first printed words, sealed hash, and/or fail-closed SYS_ASSERT) vs Python VM. Honesty: not full C1-on-native / not zero-Python. Keep N2a–N2b green.",
+      "out_of_scope": "Claiming full C1 driver native end-to-end; zero-Python install; Floor 11; Forge-in-Y"
+    },
+    {
+      "id": "N3a",
+      "rung": "N3a",
+      "title": "Frozen driver + N2b-class subject on native",
+      "wedge": "bootstrap/y0/native_wedge_n2b.ly",
+      "test": "tests/test_wedge_native_aot.py::test_n3a_frozen_driver_n2b_subject_native_matches_vm",
+      "use_flex": false,
+      "goal": "Phase 1 of FULL_ROADMAP_TO_HOST_RETIREMENT: run frozen y0c_module_closed_loop.lxb with N2b-class subject (native_wedge_n2b.ly, thicker than n1d) via AOT sys_print_words; match Python VirtualMachine stdout and/or eval. Prefer real driver semantics over fingerprint cheats. Keep N1a–N2c green. Still Python-staged AOT.",
+      "out_of_scope": "Full y0_codegen.ly on native (N3c); N3b C1o slice; zero-Python; Floor 11; Forge-in-Y; claiming full C1 eval-on-native for all subjects"
+    },
+    {
+      "id": "N3b",
+      "rung": "N3b",
+      "title": "Frozen driver + codegen/C1o-scale slice on native",
+      "wedge": "bootstrap/y0/closed_loop_wedge_c1o_slice.ly",
+      "test": "tests/test_wedge_native_aot.py::test_n3b_frozen_driver_c1o_slice_native",
+      "use_flex": false,
+      "goal": "After N3a: frozen driver + declared codegen/C1o-scale subject on native AOT; same-bytes or sealed eval vs Python LXBVM closed-loop path. Keep N3a green.",
+      "out_of_scope": "Full y0_codegen.ly native (N3c); zero-Python; Floor 11"
+    },
+    {
+      "id": "N3c",
+      "rung": "N3c",
+      "title": "Frozen driver + full y0_codegen.ly closed-loop on native",
+      "wedge": "bootstrap/y0/y0_codegen.ly",
+      "test": "tests/test_wedge_native_aot.py::test_n3c_frozen_driver_full_codegen_native",
+      "use_flex": true,
+      "goal": "Frozen driver + full y0_codegen.ly closed-loop on native AOT: 30938 words (or sealed equivalent) match host C1 path / Python LXBVM. Phase 1 exit lamp. Honesty: still host-staged AOT — not zero-Python. Keep N3a–N3b green.",
+      "out_of_scope": "Zero-Python install; host retirement; Floor 11 growth; Forge-in-Y; claiming H4"
+    },
+    {
+      "id": "N3d",
+      "rung": "N3d",
+      "title": "Multi-fixture native closed-loop suite",
+      "wedge": "bootstrap/y0/closed_loop_wedge_c1x.ly",
+      "test": "tests/test_wedge_native_aot.py::test_n3d_native_closed_loop_multi_fixture",
+      "use_flex": true,
+      "goal": "After N3c: native twins or shared harness for prior closed-loop wedges (C1s–C1x class) under frozen driver AOT vs Python VM. Keep N3a–N3c green. Still not zero-Python.",
+      "out_of_scope": "Host retirement; Floor 11; Forge-in-Y; zero-Python install"
+    },
+    {
+      "id": "P2a",
+      "rung": "P2a",
+      "kind": "peel",
+      "title": "Auto-rebuild / freshness gate for frozen module driver",
+      "wedge": "bootstrap/y0/artifacts/y0c_module_closed_loop.lxb",
+      "test": "tests/test_module_closed_loop_driver_fresh.py::test_p2a_frozen_driver_source_hashes_match_meta",
+      "gate_tests": [
+        "tests/test_module_closed_loop_driver_fresh.py",
+        "tests/test_y0_codegen_seed.py::test_module_closed_loop_driver_meta_sealed"
+      ],
+      "use_flex": false,
+      "goal": "Phase 2 host peel (FULL_ROADMAP_TO_HOST_RETIREMENT P2a): make frozen y0c_module_closed_loop.lxb fail-closed when bootstrap sources drift. module_closed_loop_meta.json already records sha256_y0_codegen / sha256_y0_parse_expr / sha256_y0_parse_c1 — add a pytest that recomputes those hashes from the live .ly files and asserts equality with the sealed meta (and lxb sha if present). Optionally add a thin tooling helper or documented CI/flex one-liner that runs tooling/build_module_closed_loop_driver.py when hashes diverge (gate itself must be fail-closed, not silently rebuild in pytest). Keep existing seal test green. Still host-staged / not zero-Python.",
+      "out_of_scope": "P2b attach API; P2c denser encoding; Floor 11 growth; Forge-in-Y; zero-Python; claiming host retirement; rewriting AOT opcodes"
+    },
+    {
+      "id": "P2b",
+      "rung": "P2b",
+      "kind": "peel",
+      "title": "Minimal attach API: driver + subject → native words",
+      "wedge": "bootstrap/y0/native_wedge_n1d.ly",
+      "test": "tests/test_module_closed_loop_attach.py::test_p2b_load_driver_subject_native_words",
+      "gate_tests": [
+        "tests/test_module_closed_loop_attach.py",
+        "tests/test_module_closed_loop_driver_fresh.py"
+      ],
+      "use_flex": false,
+      "goal": "Phase 2 host peel P2b: one documented public entry that loads frozen module driver + subject text/entry_fid and returns native print-words (wrapping existing build_n2c_frozen_driver_lxb + run_frozen_driver_native_print_words / witness path). Prefer a single function in language_x.bootstrap or language_x.vm with a short docstring + pointer from docs/NATIVE_CLOSED_LOOP_SCOUT.md / CLOSED_LOOP_C1.md. Pytest must exercise the public entry (tiny subject ok). Keep P2a freshness green. Still Python-staged AOT attach — not zero-Python.",
+      "out_of_scope": "P2c denser encoding; Floor 11; Forge-in-Y; zero-Python install; host retirement; changing closed-loop semantics"
+    },
+    {
+      "id": "P2c",
+      "rung": "P2c",
+      "kind": "peel",
+      "title": "Denser subject encoding / drop residual plants",
+      "wedge": "bootstrap/y0/closed_loop_wedge_c1x.ly",
+      "test": "tests/test_module_closed_loop_attach.py::test_p2c_subject_encoding_no_residual_scratch_plants",
+      "gate_tests": [
+        "tests/test_module_closed_loop_attach.py",
+        "tests/test_module_closed_loop_driver_fresh.py"
+      ],
+      "use_flex": false,
+      "goal": "Phase 2 host peel P2c: audit residual host plants on the frozen-driver closed-loop path after C1x baked header; densify or document subject static_data encoding and drop any remaining scratch/plant ritual that is no longer load-bearing. Witness with pytest that the public attach API (P2b) still matches VM/native for a peel fixture without reintroducing plant_ascii / pack_base scratch plants. Prefer reversible thin choices. Keep P2a–P2b green. Honesty: still host attaches subject bytes — not zero-Python.",
+      "out_of_scope": "Floor 11 denser; Forge-in-Y; zero-Python; host retirement; claiming H4"
+    },
+    {
+      "id": "F11e",
+      "rung": "F11e",
+      "kind": "floor11",
+      "title": "Floor 11 denser: structural join + thin subset growth",
+      "wedge": "bootstrap/y0/closed_loop_wedge_f11e.ly",
+      "test": "tests/test_lx_in_y_self_host.py::test_f11e_structural_join_matches_host",
+      "gate_tests": [
+        "tests/test_lx_in_y_self_host.py"
+      ],
+      "use_flex": false,
+      "goal": "Phase 3 Floor 11 denser (FULL_ROADMAP F11e+): move beyond fingerprint-only for the declared LX-in-Y subset. (1) Keep F11a–F11d fingerprint joins green. (2) Add a structural join witness: Y parser emits a sealed structural digest (e.g. ordered kind-tag words or packed tags for system/entity/contract/seam/patch[/store]) that matches a host AST walk of the same wedge — not merely the scalar fingerprint. (3) Grow the declared subset by one thin language_x.lark form currently absent from lx_parser.ly (prefer `store Ident : Type` and/or entity field `name: Type`; document the declared subset in lx_parser.ly header). Wedge: bootstrap/y0/closed_loop_wedge_f11e.ly. Prefer reversible thin choices under M6g-B thin lock. Still host-staged ASCII/driver — not full language_x.lark / not zero-Python / not Forge-in-Y.",
+      "out_of_scope": "F11-parse (LX→Y IR without Lark); F11-emit-bridge; full Loom grammar; Forge-in-Y; zero-Python; host retirement; guarantee vocab expansion"
+    },
+    {
+      "id": "F11f",
+      "rung": "F11f",
+      "kind": "floor11",
+      "title": "Floor 11 parse: LX text → Y IR for sealed slice (no Lark for slice)",
+      "wedge": "bootstrap/y0/closed_loop_wedge_f11e.ly",
+      "test": "tests/test_lx_in_y_self_host.py::test_f11f_lx_to_y_ir_sealed_slice_no_host_lark",
+      "gate_tests": [
+        "tests/test_lx_in_y_self_host.py"
+      ],
+      "use_flex": false,
+      "goal": "Phase 3 F11-parse: for a sealed grammar slice (the F11e declared subset), produce Y-side IR / sealed words from LX text without calling host Lark parse_source for that slice witness. Differential vs a frozen expected IR/word dump is OK; host Lark may still exist in the repo but must not be on the witness path. Keep F11a–F11e green. Still host-staged driver/ASCII attach — not full Loom / not zero-Python install.",
+      "out_of_scope": "F11-emit-bridge; full language_x.lark; Forge-in-Y; zero-Python; host retirement"
+    },
+    {
+      "id": "F11g",
+      "rung": "F11g",
+      "kind": "floor11",
+      "title": "Floor 11 emit bridge: Y-parsed LX → one thin surface",
+      "wedge": "bootstrap/y0/closed_loop_wedge_f11e.ly",
+      "test": "tests/test_lx_in_y_self_host.py::test_f11g_y_parsed_lx_emits_one_thin_surface",
+      "gate_tests": [
+        "tests/test_lx_in_y_self_host.py"
+      ],
+      "use_flex": false,
+      "goal": "Phase 3 F11-emit-bridge: thin bridge from Y-parsed LX (F11f sealed slice) that either discharges one known trivial guarantee or emits one documented surface artifact (e.g. tiny JSON/TS stub or sealed word dump representing entities/stores). Prefer the smallest reversible surface. Keep F11a–F11f green. Honesty: not full Loom emitters / not zero-Python / not Forge-in-Y.",
+      "out_of_scope": "Full polyglot emitters; Forge-in-Y; zero-Python; host retirement; NL→Loom; guarantee vocab expansion"
+    },
+    {
+      "id": "F11h",
+      "rung": "F11h",
+      "kind": "floor11",
+      "title": "Floor 11 densify: stitch form + joins",
+      "wedge": "bootstrap/y0/closed_loop_wedge_f11h.ly",
+      "test": "tests/test_lx_in_y_self_host.py::test_f11h_stitch_fingerprint_and_structural_join",
+      "gate_tests": ["tests/test_lx_in_y_self_host.py"],
+      "use_flex": false,
+      "goal": "Lane A F11h: grow declared LX-in-Y subset by one language_x.lark form — thin `stitch Ident { Ident() }`. Extend fingerprint (+ 1000000*n_stitch) and structural kind-tag 8=stitch. Keep F11a–F11g green. Still host-staged — not full Loom.",
+      "out_of_scope": "F11i Clay IR; F11j emit; full grammar; Forge rewrite; zero-Python"
+    },
+    {
+      "id": "F11i",
+      "rung": "F11i",
+      "kind": "floor11",
+      "title": "Floor 11 Clay-tagged IR slice",
+      "wedge": "bootstrap/y0/closed_loop_wedge_f11h.ly",
+      "test": "tests/test_lx_in_y_self_host.py::test_f11i_clay_tagged_ir_slice",
+      "gate_tests": ["tests/test_lx_in_y_self_host.py"],
+      "use_flex": false,
+      "goal": "Lane A F11i: parse_lx_clay_ir emits magic 11013 + ADT-ish clay tags (20+kind) for sealed structural slice. Frozen dump witness. Not full Loom AST.",
+      "out_of_scope": "F11j host emit; polyglot emitters; zero-Python"
+    },
+    {
+      "id": "F11j",
+      "rung": "F11j",
+      "kind": "floor11",
+      "title": "Floor 11 one host-differential TS emit",
+      "wedge": "bootstrap/y0/closed_loop_wedge_f11h.ly",
+      "test": "tests/test_lx_in_y_self_host.py::test_f11j_y_parsed_lx_ts_stitch_differential",
+      "gate_tests": ["tests/test_lx_in_y_self_host.py"],
+      "use_flex": false,
+      "goal": "Lane A F11j: Y-parsed sealed LX emits thin stitch surface words (magic 11014) that match host TypeScript stitch stub shape for the wedge. Not polyglot suite.",
+      "out_of_scope": "Full emitters; zero-Python; guarantee vocab"
+    },
+    {
+      "id": "F11k",
+      "rung": "F11k",
+      "kind": "floor11",
+      "title": "Floor 11 attach peel helper",
+      "wedge": "bootstrap/y0/closed_loop_wedge_f11h.ly",
+      "test": "tests/test_lx_in_y_self_host.py::test_f11k_attach_helper_fingerprint",
+      "gate_tests": ["tests/test_lx_in_y_self_host.py"],
+      "use_flex": false,
+      "goal": "Lane A F11k: shared load_lx_in_y_words helper reduces plant-ASCII ritual; fingerprint join still green. Host-staged OK.",
+      "out_of_scope": "Zero-Python; host retirement"
+    },
+    {
+      "id": "Z0",
+      "rung": "Z0",
+      "kind": "forge",
+      "title": "Forge Z0 scout: declared subset + sealed oracle",
+      "wedge": "bootstrap/y0/z_subset_add.z",
+      "test": "tests/test_z_in_y_self_host.py::test_z0_declared_subset_host_oracle",
+      "gate_tests": ["tests/test_z_in_y_self_host.py"],
+      "use_flex": false,
+      "goal": "Lane B Z0: seal declared Z subset (module + pub fn 2-param return a+b) and host lower_z_to_y oracle JSON. No region/MMIO/asm.",
+      "out_of_scope": "Z1 Y lowerer; Z text parse-in-Y; zero-Python"
+    },
+    {
+      "id": "Z1",
+      "rung": "Z1",
+      "kind": "forge",
+      "title": "Forge Z1: Y lowerer over planted Z IR tags",
+      "wedge": "bootstrap/y0/z_subset_add.z",
+      "test": "tests/test_z_in_y_self_host.py::test_z1_y_lowerer_matches_host",
+      "gate_tests": ["tests/test_z_in_y_self_host.py"],
+      "use_flex": false,
+      "goal": "Lane B Z1: z_lower.ly walks planted Z IR tags and prints sealed lowered-Y fingerprint / char words matching host lower_z_to_y for Z0 fixture. Host still parses Z text.",
+      "out_of_scope": "Z text lexer in Y; full Forge; zero-Python"
+    },
+    {
+      "id": "Z1b",
+      "rung": "Z1b",
+      "kind": "forge",
+      "title": "Forge Z1b: region-arena subset differential",
+      "wedge": "bootstrap/y0/z_subset_region.z",
+      "test": "tests/test_z_in_y_self_host.py::test_z1b_region_lowerer_matches_host",
+      "gate_tests": ["tests/test_z_in_y_self_host.py"],
+      "use_flex": false,
+      "goal": "Lane B Z1b: region checkpoint/reset body kind in planted IR; Y lowerer matches host heap_ptr/heap_reset presence fingerprint.",
+      "out_of_scope": "MMIO/asm; zero-Python"
+    },
+    {
+      "id": "Z2",
+      "rung": "Z2",
+      "kind": "forge",
+      "title": "Forge Z2: patch weave differential",
+      "wedge": "bootstrap/y0/z_subset_add.z",
+      "test": "tests/test_z_in_y_self_host.py::test_z2_patch_weave_eval42",
+      "gate_tests": ["tests/test_z_in_y_self_host.py"],
+      "use_flex": false,
+      "goal": "Lane B Z2: patch/joint subset — host PatchEngine weave of Z0 fixture into base_ly evals 42; sealed witness. Non-blocking for merge.",
+      "out_of_scope": "Self-apply of lowerer; zero-Python"
+    },
+    {
+      "id": "P3a",
+      "rung": "P3a",
+      "kind": "peel",
+      "title": "P3a: sealed CLI exec prebuilt native without VirtualMachine",
+      "wedge": "bootstrap/y0/native_wedge_n1d.ly",
+      "test": "tests/test_host_retirement_peels.py::test_p3a_sealed_native_cli_no_vm",
+      "gate_tests": ["tests/test_host_retirement_peels.py"],
+      "use_flex": false,
+      "goal": "Lane B P3a: tooling/run_sealed_closed_loop_native.py AOT-builds once then OS-execs ELF; pytest path must not import VirtualMachine for the run step. H-ret1-shaped. Python may still build ELF.",
+      "out_of_scope": "H-ret2 non-Python install; Forge rewrite"
+    },
+    {
+      "id": "P3b",
+      "rung": "P3b",
+      "kind": "peel",
+      "title": "P3b: wrapper path without interactive pip session",
+      "wedge": "bootstrap/y0/native_wedge_n1d.ly",
+      "test": "tests/test_host_retirement_peels.py::test_p3b_wrapper_script_exists",
+      "gate_tests": ["tests/test_host_retirement_peels.py"],
+      "use_flex": false,
+      "goal": "Lane B P3b: tooling/skylang_sealed_native.sh wraps sealed native path for collaborators. Not full non-Python install (H-ret2).",
+      "out_of_scope": "H-ret2; H-ret3 catastrophe kernel"
+    },
+    {
+      "id": "H-ret2",
+      "rung": "H-ret2",
+      "kind": "peel",
+      "title": "H-ret2: sealed install/run without CPython",
+      "wedge": "bootstrap/y0/artifacts/hret2_sealed.elf",
+      "test": "tests/test_host_retirement_peels.py::test_hret2_sealed_run_without_cpython",
+      "gate_tests": ["tests/test_host_retirement_peels.py"],
+      "use_flex": false,
+      "goal": "Phase 5 H-ret2: collaborator CLI tooling/skylang_hret2 execs tiny C kernel (kernel/hret2_run.c) + sealed ELF. No CPython on the run path. Python may still AOT-rebuild the ELF. Honesty: sealed word-print subset only — not full Loom/Forge install, not CompCert.",
+      "out_of_scope": "Full zero-Python toolchain; H-ret3 full catastrophe kernel; CompCert proofs"
+    },
+    {
+      "id": "H-ret2b",
+      "rung": "H-ret2b",
+      "kind": "peel",
+      "title": "H-ret2b: sealed closed-loop n1d subject on C-kernel path",
+      "wedge": "bootstrap/y0/native_wedge_n1d.ly",
+      "test": "tests/test_host_retirement_peels.py::test_hret2b_closed_loop_n1d_without_cpython",
+      "gate_tests": ["tests/test_host_retirement_peels.py"],
+      "use_flex": false,
+      "goal": "Widen H-ret2 seal from tiny word-print to frozen y0c_module_closed_loop.lxb + native_wedge_n1d.ly AOT ELF. tooling/skylang_hret2 default execs C kernel on hret2_closed_loop.elf; 14 pipeline words eval 42. Python still AOT-rebuilds. Not full y0_codegen / not CompCert.",
+      "out_of_scope": "Full y0_codegen.ly on H-ret2 path; zero-Python AOT rebuild; CompCert"
+    },
+    {
+      "id": "H-ret2c",
+      "rung": "H-ret2c",
+      "kind": "peel",
+      "title": "H-ret2c: n2b subject on C-kernel path",
+      "wedge": "bootstrap/y0/native_wedge_n2b.ly",
+      "test": "tests/test_host_retirement_peels.py::test_hret2c_n2b_without_cpython",
+      "gate_tests": ["tests/test_host_retirement_peels.py"],
+      "use_flex": false,
+      "goal": "Frozen driver + native_wedge_n2b.ly AOT ELF via C kernel; 137 pipeline words eval 30. tooling/skylang_hret2 n2b. Python still AOT-rebuilds.",
+      "out_of_scope": "CompCert; Python-free AOT"
+    },
+    {
+      "id": "H-ret2d",
+      "rung": "H-ret2d",
+      "kind": "peel",
+      "title": "H-ret2d: C1o slice on C-kernel path",
+      "wedge": "bootstrap/y0/closed_loop_wedge_c1o_slice.ly",
+      "test": "tests/test_host_retirement_peels.py::test_hret2d_c1o_without_cpython",
+      "gate_tests": ["tests/test_host_retirement_peels.py"],
+      "use_flex": false,
+      "goal": "Frozen driver + C1o codegen slice AOT ELF via C kernel; 315 pipeline words. tooling/skylang_hret2 c1o.",
+      "out_of_scope": "CompCert; Python-free AOT"
+    },
+    {
+      "id": "H-ret2e",
+      "rung": "H-ret2e",
+      "kind": "peel",
+      "title": "H-ret2e: full y0_codegen.ly on C-kernel path",
+      "wedge": "bootstrap/y0/y0_codegen.ly",
+      "test": "tests/test_host_retirement_peels.py::test_hret2e_full_codegen_without_cpython",
+      "gate_tests": ["tests/test_host_retirement_peels.py"],
+      "use_flex": false,
+      "goal": "Frozen driver + full y0_codegen.ly AOT ELF via C kernel; 30938 pipeline words; sha256_words seal. tooling/skylang_hret2 codegen. Python still AOT-rebuilds. Not CompCert / not zero-Python install of Loom parse-prove.",
+      "out_of_scope": "CompCert; throwing away Python for Loom parse/prove; H-ret2 for arbitrary unpublished subjects"
+    },
+    {
+      "id": "H-ret3",
+      "rung": "H-ret3",
+      "kind": "peel",
+      "title": "H-ret3: witnessed sealed-subset rebuild",
+      "wedge": "kernel/hret2_run.c",
+      "test": "tests/test_host_retirement_peels.py::test_hret3_rebuild_script_witnesses_sealed_subset",
+      "gate_tests": ["tests/test_host_retirement_peels.py"],
+      "use_flex": false,
+      "goal": "Phase 5 H-ret3-shaped: tooling/rebuild_hret2.sh regenerates sealed ELF (Python AOT) + C kernel (cc) and the runner still prints expected words. Sealed subset only — not Forth/Lisp catastrophe of the whole stack, not CompCert.",
+      "out_of_scope": "Full-stack catastrophe kernel; CompCert; throwing away the Python host for Loom parse/prove"
+    },
+    {
+      "id": "H-ret2f",
+      "rung": "H-ret2f",
+      "kind": "peel",
+      "title": "H-ret2f: Floor 11 F11h wedge on C-kernel path",
+      "wedge": "bootstrap/y0/closed_loop_wedge_f11h.ly",
+      "test": "tests/test_host_retirement_peels.py::test_hret2f_lx_parser_f11h_without_cpython",
+      "gate_tests": ["tests/test_host_retirement_peels.py", "tests/test_lx_in_y_self_host.py"],
+      "use_flex": false,
+      "goal": "Phase 6 join: run Floor 11 parse of closed_loop_wedge_f11h.ly (LX ASCII) as a C-kernel ELF. Reuse F11k load_lx_in_y_words / host-compile of lx_parser.ly, AOT that LXB with planted ASCII (same layout as F11 tests), exec via kernel/hret2_run. Seal stdout fingerprint words vs host F11h path. Add tooling/skylang_hret2 f11. Copy H-ret2c/d ELF+meta pattern. Python still AOT-rebuilds. Keep prior H-ret2* green.",
+      "out_of_scope": "Full language_x.lark; zero-Python AOT; CompCert; throwing away host Lark for all Loom"
+    },
+    {
+      "id": "Z3",
+      "rung": "Z3",
+      "kind": "forge",
+      "title": "Forge Z3: Z0 text parse-in-Y (no host Lark on witness)",
+      "wedge": "bootstrap/y0/z_subset_add.z",
+      "test": "tests/test_z_in_y_self_host.py::test_z3_z_text_parse_in_y_matches_host_ir",
+      "gate_tests": ["tests/test_z_in_y_self_host.py"],
+      "use_flex": false,
+      "goal": "Lane B Z3: Y parses planted ASCII of z_subset_add.z (module + pub fn 2-param return a+b) and prints sealed Z IR tags matching host parse/plant (magic 12001, n_fns=1, kind=1, n_params=2, body_kind=1). Frozen dump witness; host Lark must not be on the witness path (mirror F11f). May extend z_lower.ly or add z_parse.ly under thin lock. Keep Z0–Z2 green.",
+      "out_of_scope": "Full language_z.lark; MMIO/asm; self-hosted Forge; zero-Python; Floor 11 rewrite"
+    },
+    {
+      "id": "F11l",
+      "rung": "F11l",
+      "kind": "floor11",
+      "title": "Floor 11 densify: stream form + joins",
+      "wedge": "bootstrap/y0/closed_loop_wedge_f11l.ly",
+      "test": "tests/test_lx_in_y_self_host.py::test_f11l_stream_fingerprint_and_structural_join",
+      "gate_tests": ["tests/test_lx_in_y_self_host.py"],
+      "use_flex": false,
+      "goal": "Lane A F11l: grow declared LX-in-Y subset by one language_x.lark form — thin `stream Ident : Type` (store-shaped). Extend fingerprint and structural kind-tag (new tag, do not collide 1–9). Keep F11a–F11k green. Still host-staged — not full Loom.",
+      "out_of_scope": "invariant expressions; invoke bodies; view; full grammar; zero-Python; guarantee vocab"
+    },
+    {
+      "id": "H-ret2g",
+      "rung": "H-ret2g",
+      "kind": "peel",
+      "title": "H-ret2g: Z3 z_parse.ly on C-kernel path",
+      "wedge": "bootstrap/y0/z_subset_add.z",
+      "test": "tests/test_host_retirement_peels.py::test_hret2g_z_parse_without_cpython",
+      "gate_tests": ["tests/test_host_retirement_peels.py", "tests/test_z_in_y_self_host.py"],
+      "use_flex": false,
+      "goal": "Phase 7 join: run Z3 z_parse.ly on planted z_subset_add.z ASCII as a C-kernel ELF. Copy H-ret2f write_f11_lx_parser pattern: host-compile z_parse.ly (+ y0_parse_expr / y0_parse_c1 as the Z3 test driver does), plant ASCII at Y0_PARSE_SRC_BASE, AOT, exec via kernel/hret2_run. Seal stdout vs frozen Z3 IR tags [12001, 1, 1, 2, 1]. Add tooling/skylang_hret2 zparse. Python still AOT-rebuilds. Keep prior H-ret2* and Z0–Z3 green.",
+      "out_of_scope": "Full language_z.lark; zero-Python AOT; CompCert; Z4 parse→lower join; Floor 11 rewrite"
+    },
+    {
+      "id": "Z4",
+      "rung": "Z4",
+      "kind": "forge",
+      "title": "Forge Z4: Z0 parse→lower join (no host IR plant)",
+      "wedge": "bootstrap/y0/z_subset_add.z",
+      "test": "tests/test_z_in_y_self_host.py::test_z4_parse_then_lower_matches_z1",
+      "gate_tests": ["tests/test_z_in_y_self_host.py"],
+      "use_flex": false,
+      "goal": "Lane B Z4: Y parses planted z_subset_add.z ASCII then lowers it (z_parse → z_lower) without host plant_z_ir_words / parse_z_source on the witness path. Print sealed lowerer words matching Z1 add shape [12002, 1, 1, 2, 1]. Frozen dump OK. Keep Z0–Z3 green. Thin lock. Host still stages ASCII/driver.",
+      "out_of_scope": "Full language_z.lark; MMIO/asm; self-hosted Forge; zero-Python; Floor 11 rewrite; region Z1b in this join"
+    },
+    {
+      "id": "F11m",
+      "rung": "F11m",
+      "kind": "floor11",
+      "title": "Floor 11 densify: seam invoke name-only + joins",
+      "wedge": "bootstrap/y0/closed_loop_wedge_f11m.ly",
+      "test": "tests/test_lx_in_y_self_host.py::test_f11m_invoke_fingerprint_and_structural_join",
+      "gate_tests": ["tests/test_lx_in_y_self_host.py"],
+      "use_flex": false,
+      "goal": "Lane A F11m: grow declared LX-in-Y subset by one language_x.lark form — thin `invoke Ident()` name-only inside seam onRun (no args/named_arg). Extend fingerprint and structural kind-tag (new tag, do not collide 1–10). Keep F11a–F11l green. Still host-staged — not full Loom.",
+      "out_of_scope": "invoke arguments/bodies; invariant expressions; view; full grammar; zero-Python; guarantee vocab"
+    },
+    {
+      "id": "H-ret2h",
+      "rung": "H-ret2h",
+      "kind": "peel",
+      "title": "H-ret2h: Z4 parse→lower on C-kernel path",
+      "wedge": "bootstrap/y0/z_subset_add.z",
+      "test": "tests/test_host_retirement_peels.py::test_hret2h_z4_parse_lower_without_cpython",
+      "gate_tests": ["tests/test_host_retirement_peels.py", "tests/test_z_in_y_self_host.py"],
+      "use_flex": false,
+      "goal": "Phase 8 join: run Z4 parse→lower (load_z4_in_y_words / z4 driver stitching z_parse.ly + z_lower.ly) on planted z_subset_add.z ASCII as a C-kernel ELF. Copy H-ret2g write_z_parse pattern. Seal stdout vs frozen Z4 lower words [12002, 1, 1, 2, 1]. Add tooling/skylang_hret2 z4. Python still AOT-rebuilds. Keep prior H-ret2* and Z0–Z4 green.",
+      "out_of_scope": "Full language_z.lark; zero-Python AOT; CompCert; Z1b region join; Floor 11 rewrite"
+    },
+    {
+      "id": "Z5",
+      "rung": "Z5",
+      "kind": "forge",
+      "title": "Forge Z5: Z1b region text parse-in-Y (no host Lark on witness)",
+      "wedge": "bootstrap/y0/z_subset_region.z",
+      "test": "tests/test_z_in_y_self_host.py::test_z5_region_text_parse_in_y_matches_host_ir",
+      "gate_tests": ["tests/test_z_in_y_self_host.py"],
+      "use_flex": false,
+      "goal": "Lane B Z5: Y parses planted ASCII of z_subset_region.z (module + pub fn 0-param + region Frame body) and prints sealed Z IR tags matching host plant shape [12001, 1, 1, 0, 2]. Frozen dump witness; host Lark must not be on the witness path (mirror Z3). Extend z_parse.ly under thin lock. Keep Z0–Z4 green.",
+      "out_of_scope": "Full language_z.lark; MMIO/asm; self-hosted Forge; zero-Python; Floor 11 rewrite; region parse→lower join"
+    },
+    {
+      "id": "F11n",
+      "rung": "F11n",
+      "kind": "floor11",
+      "title": "Floor 11 densify: surface form + joins",
+      "wedge": "bootstrap/y0/closed_loop_wedge_f11n.ly",
+      "test": "tests/test_lx_in_y_self_host.py::test_f11n_surface_fingerprint_and_structural_join",
+      "gate_tests": ["tests/test_lx_in_y_self_host.py"],
+      "use_flex": false,
+      "goal": "Lane A F11n: grow declared LX-in-Y subset by one language_x.lark form — thin `surface Ident : Ident { }` (empty props; host-parseable). Extend fingerprint and structural kind-tag (new tag, do not collide 1–11). Keep F11a–F11m green. Still host-staged — not full Loom.",
+      "out_of_scope": "surface_prop bodies; view; invariant expressions; invoke args; full grammar; zero-Python; guarantee vocab"
+    },
+    {
+      "id": "A-n1d",
+      "rung": "A-n1d",
+      "kind": "tcb_mvp",
+      "title": "Clay elf_gen ELF eval 42 (n1d-class 20+22)",
+      "wedge": "bootstrap/y0/native_wedge_n1d.ly",
+      "test": "tests/test_y0_elf_gen.py::test_a_n1d_y0_elf_gen_eval42_matches_host_aot",
+      "gate_tests": [
+        "tests/test_y0_elf_gen.py",
+        "tests/test_tcb_mvp_spec.py",
+        "tests/test_tcb_mvp_ladder.py"
+      ],
+      "use_flex": false,
+      "goal": "TCB MVP Mouth A (docs/TCB_MVP.md): Y0 trees emit ELF that OS-execs eval 42 for an n1d-class 20+22 program. Grow bootstrap/y0/y0_elf_gen.ly toward that fixture. Preferred insn shape: LOAD_IMM 20, LOAD_IMM 22, ADD, then witness 42 as process exit code 42 and/or stdout ASCII 42. Host aot_elf_from_instructions is an oracle (native run-match; bytes need not match). Reuse tests/test_y0_elf_gen.py helpers (_run_elf_gen_in_vm, _exec_elf). Keep A1–A2 green. Host-staged parse_clay / LXBVM for elf_gen is OK (Mouth B peels that). elf_gen VM runs are slow — cache the 42 ELF like _ok_y_elf. Do NOT treat N1–N3 LXB parity as this sprint.",
+      "out_of_scope": "N1 VM-linear embed; bump SYS_ALLOC; 2MiB image; sys_print_words unless this fixture cannot witness 42 without it; N3-complete LXB AOT-in-Y; A-seed native seed; Mouth B/C/D/F; Z3-in-Y; LXBVM-as-product; full language_x.lark; Phase 9 form densify; CompCert; claiming TCB MVP landed"
+    },
+    {
+      "id": "A-seed",
+      "rung": "A-seed",
+      "kind": "tcb_mvp",
+      "title": "Named Clay→ELF seed emits the 42 program",
+      "wedge": "bootstrap/y0/y0_elf_gen.ly",
+      "test": "tests/test_mouth_a4_elf_gen_seed.py::test_a_seed_emits_n1d_eval42_elf",
+      "gate_tests": [
+        "tests/test_mouth_a4_elf_gen_seed.py",
+        "tests/test_y0_elf_gen.py",
+        "tests/test_tcb_mvp_spec.py"
+      ],
+      "use_flex": false,
+      "goal": "TCB MVP Mouth A seed: one named Python AOT of the Clay emitter (extend tooling/build_elf_gen_seed.py / bootstrap/y0/artifacts/elf_gen_seed.elf). That seed must emit the A-n1d 42 ELF (OS-exec eval 42). Today's seed main returning 0 is not enough. Host aot_compiler.py is the one-time seed builder (named TCB / oracle), then the seed is the product emitter. Keep A-n1d green. Honesty: seed still built by Python — not A5 full rebuild-without-Python, not TCB MVP.",
+      "out_of_scope": "A5 H-ret3 true (rebuild_hret3 without aot_compiler); A6 S1==S0 of elf_gen; N3 LXB parity; Mouth B/C/D/F; Z3-in-Y; LXBVM-as-product; full grammar; Phase 9 densify; CompCert"
+    },
+    {
+      "id": "B1",
+      "rung": "B1",
+      "kind": "tcb_mvp",
+      "title": "Sealed lowered .ly on the Mouth A path without host parse_clay",
+      "wedge": "bootstrap/y0/native_wedge_n1d.ly",
+      "test": "tests/test_mouth_b_clay_text.py::test_b1_sealed_ly_feeds_mouth_a_without_host_parse_clay",
+      "gate_tests": [
+        "tests/test_mouth_b_clay_text.py",
+        "tests/test_y0_elf_gen.py",
+        "tests/test_tcb_mvp_spec.py"
+      ],
+      "use_flex": false,
+      "goal": "TCB MVP Mouth B: sealed .ly (the lowered MVP / n1d-class body) is parsed in Y and fed to Mouth A without host parse_clay on the product witness path. B0 file-attach (module_subject_static_data_from_path) already landed — do not redo it. B1 is read-from-disk inside the native image or kernel, or Y parse of the sealed .ly driving elf_gen. Host parse_clay may remain an oracle. Keep A-n1d green.",
+      "out_of_scope": "Full y0_parse of y0_codegen.ly; Mouth C/D/F; Z3-in-Y; LXBVM-as-product; full grammar; Phase 9 densify; claiming TCB MVP landed"
+    },
+    {
+      "id": "D1",
+      "rung": "D1",
+      "kind": "tcb_mvp",
+      "title": "Forge mvp.z feeds Clay compile to ELF eval 42",
+      "wedge": "bootstrap/y0/mvp/mvp.z",
+      "test": "tests/test_mouth_d_forge_feed.py::test_g1_z_clay_emit_fast_add_matches_host",
+      "gate_tests": [
+        "tests/test_mouth_d_forge_feed.py",
+        "tests/test_z_in_y_self_host.py",
+        "tests/test_tcb_mvp_spec.py"
+      ],
+      "use_flex": false,
+      "goal": "TCB MVP Mouth D (before denser Loom): bootstrap/y0/mvp/mvp.z (start from z_subset_add.z fast_add) → z_parse / z_lower → Clay that Mouth A compiles to ELF (eval 42 or fast_add(20,22)). Z4/Z5 sealed tags are not enough; they must feed compile. Host z_to_y.py oracle only. Always run Forge (identity wrap is OK; skipped Forge is not). Create mvp.z under bootstrap/y0/mvp/ if missing. Keep A-n1d green.",
+      "out_of_scope": "Full language_z.lark; Z3-in-Y; Mouth C Loom drive; Mouth F install; Phase 9 densify; claiming TCB MVP landed"
+    },
+    {
+      "id": "G2",
+      "rung": "G2",
+      "kind": "tcb_mvp",
+      "title": "elf_gen native Call2 fast_add(20, 22) exit 42",
+      "wedge": "bootstrap/y0/mvp/g2_call2.ly",
+      "test": "tests/test_g2_call2_elf_gen.py::test_g2_fast_add_call2_elf_eval42",
+      "gate_tests": [
+        "tests/test_g2_call2_elf_gen.py",
+        "tests/test_y0_elf_gen.py",
+        "tests/test_mouth_d_forge_feed.py",
+        "tests/test_tcb_mvp_spec.py"
+      ],
+      "use_flex": false,
+      "goal": "G2 machine-bearing: Forge f1 plus named main Call2 compiles through y0_elf_gen to a native ELF that exits 42. Not N3 LXB parity. Host-staged elf_gen VM. Keep A-n1d / B1 / G1 green.",
+      "out_of_scope": "G3 Loom stitch; H peel Python off compile; W tarball compiles; N3 LXB AOT-in-Y; claiming TCB MVP landed"
+    },
+    {
+      "id": "C1",
+      "rung": "C1",
+      "kind": "tcb_mvp",
+      "title": "Y-parsed mvp.lx drives Forge+Clay+ELF eval 42",
+      "wedge": "bootstrap/y0/mvp/mvp.lx",
+      "test": "tests/test_mouth_c_loom_load_bearing.py::test_c1_mvp_lx_drives_triad_elf_eval42",
+      "gate_tests": [
+        "tests/test_mouth_c_loom_load_bearing.py",
+        "tests/test_tcb_mvp_spec.py"
+      ],
+      "use_flex": false,
+      "goal": "TCB MVP Mouth C: Y-parsed bootstrap/y0/mvp/mvp.lx (Floor 11 subset; example shape in docs/TCB_MVP.md) drives Forge+Clay+ELF eval 42. F11i clay-tagged IR (11013) is the hinge; F11j TS stub (11014) is NOT the MVP emit. Host Lark oracle only. No new LX forms unless this fixture cannot be said. Create mvp.lx if missing (no invariant exprs, no view, no invoke args, ensure true). Fail closed if the .lx needs Z3. Keep D1 and A-n1d green.",
+      "out_of_scope": "Full language_x.lark; F11j as product emit; invariant expressions; view; Z3-in-Y; Mouth F; Phase 9 densify; claiming TCB MVP landed"
+    },
+    {
+      "id": "F1",
+      "rung": "F1",
+      "kind": "tcb_mvp",
+      "title": "MVP install tarball: kernel + seed + mvp sources + ELF CLI",
+      "wedge": "kernel/hret2_run.c",
+      "test": "tests/test_mouth_f_install_studio.py::test_f1_mvp_tarball_runs_sealed_elf_eval42",
+      "gate_tests": [
+        "tests/test_mouth_f_install_studio.py",
+        "tests/test_tcb_mvp_spec.py"
+      ],
+      "use_flex": false,
+      "goal": "TCB MVP Mouth F: tarball with tiny kernel, seed/self-built Clay→ELF image, mvp.lx / mvp.z / Clay sources, and a non-CPython CLI that runs the sealed ELF eval 42. pip optional. Studio NOT included. MVP install ≠ full Loom grammar. Keep C1/D1/A-n1d green. E3 remains locked (product witness must not import z3).",
+      "out_of_scope": "Studio in the tarball; full language_x.lark; CompCert; pip as the product TCB; Phase 9 densify; claiming host-stack replica complete"
+    }
+  ]
+}

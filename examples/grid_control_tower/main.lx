@@ -1,0 +1,39 @@
+import "./catalog.lx"
+import "./credit_ledger.lx"
+import "./depot_qc.lx"
+import "./fulfillment.lx"
+
+system HeliosGridControlTower {
+  dof: 1
+  record PackLine {
+    units: Quantity
+    unit_weight_kg: Quantity
+  }
+
+  record LoadPlan {
+    total_units: Quantity
+    total_weight_kg: Quantity
+    crate_count: Quantity
+  }
+
+  store Db: Relational<GridSKU, B2BAccount, DepotLot, GridOrder, ShipmentBatch>
+  stream LotEvents: EventQueue<DepotLot>
+  stream LedgerEvents: EventQueue<B2BAccount>
+  stream OrderEvents: EventQueue<GridOrder>
+  stream ShipmentEvents: EventQueue<ShipmentBatch>
+
+  forge Packing from "./packing.z" {
+    fn pack_crates(units: Quantity, unitWeightKg: Quantity, maxCrateKg: Quantity) -> Quantity
+      requires units >= 1 && units <= 10000 && unitWeightKg >= 1 && unitWeightKg <= 10000 && maxCrateKg >= unitWeightKg && maxCrateKg <= 100000
+      ensures result >= 1 && result <= units
+    fn tier_quote_minor(units: Quantity, unitPrice: Currency(USD), discountBps: Quantity) -> Currency(USD)
+      requires units >= 1 && units <= 10000 && unitPrice >= 0.01 && unitPrice <= 500000.00 && discountBps >= 0 && discountBps <= 2500
+      ensures result >= 0.00 && result <= units * unitPrice
+    fn plan_multi_line(lines: List<PackLine, 16>, maxCrateKg: Quantity) -> LoadPlan
+      requires lines.length >= 0 && lines.length <= 16 && maxCrateKg >= 1 && maxCrateKg <= 100000
+      ensures result.total_units >= 0 && result.total_weight_kg >= 0 && result.crate_count >= 1
+    unbounded fn bin_pack_crates(lines: List<PackLine, 16>, maxCrateKg: Quantity) -> Quantity
+      requires lines.length >= 0 && lines.length <= 16 && maxCrateKg >= 1 && maxCrateKg <= 100000
+      ensures result >= 0 && result <= lines.length
+  }
+}

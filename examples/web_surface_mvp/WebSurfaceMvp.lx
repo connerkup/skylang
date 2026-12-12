@@ -1,0 +1,86 @@
+system WebSurfaceMvp {
+  entity Product {
+    id: UUID
+    name: String
+    price: Currency(USD)
+    stock: Int
+
+    invariant NonNegativeStock: stock >= 0
+    invariant ValidPrice: price > 0.00
+    invariant PriceCeiling: price <= 1000000.00
+  }
+
+  entity Order {
+    id: UUID
+    customerEmail: Email
+    totalAmount: Currency(USD)
+    status: Enum(Pending, Fulfilled, Cancelled)
+
+    invariant NonNegativeTotal: totalAmount >= 0
+  }
+
+  store StoreDb: Relational<Product, Order>
+  stream OrderFulfillmentQueue: EventQueue<Order>
+
+  surface Web: Html {
+    path: "pages/index.html"
+    mode: ImportExport
+    authority: Shared
+  }
+
+  surface WebStyles: CSS {
+    path: "styles/global.css"
+    mode: ImportExport
+    authority: Shared
+  }
+
+  surface WebClient: Js {
+    path: "scripts/app.js"
+    mode: ImportExport
+    authority: Shared
+  }
+
+  contract Checkout(requestId: UUID, productId: UUID, quantity: Int, customerEmail: Email) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: requestId
+
+    onExecute {
+      item = StoreDb.get(Product, productId) else reject("PRODUCT_NOT_FOUND")
+
+      ensure quantity > 0 else reject("INVALID_QUANTITY")
+      ensure quantity <= 1000 else reject("QUANTITY_TOO_LARGE")
+      ensure item.stock >= quantity else reject("INSUFFICIENT_STOCK")
+
+      item.stock -= quantity
+      newOrder = Order(
+        id: UUID.generate(),
+        customerEmail: customerEmail,
+        totalAmount: item.price * quantity,
+        status: Pending
+      )
+
+      StoreDb.save(item, newOrder)
+      OrderFulfillmentQueue.emit(newOrder)
+    }
+  }
+
+  view CheckoutCard binds Checkout {
+    layout: checkoutRoot
+    style: WebStyles.classes.cardPrimary
+
+    input QuantitySelector {
+      min: 1
+      max: 10
+      step: 1
+    }
+
+    action SubmitButton {
+      label: "Complete Purchase"
+      onTap: execute(Checkout)
+    }
+
+    onError(INSUFFICIENT_STOCK) {
+      display: "Item is currently out of stock."
+    }
+  }
+}

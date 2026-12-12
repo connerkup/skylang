@@ -1,0 +1,23 @@
+{
+  "name": "skylang-academy",
+  "version": "1.3.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "sync-wasm": "node -e \"const fs=require('fs'),p=require('path'); fs.mkdirSync('public',{recursive:true}); fs.copyFileSync(p.resolve('..','rust','target','wasm32-unknown-unknown','release','skylang_wasm.wasm'), p.join('public','skylang_wasm.wasm'));\"",
+    "dev": "npm run sync-wasm && vite",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "build": "npm run sync-wasm && vite build"
+  },
+  "dependencies": {
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "^18.3.12",
+    "@types/react-dom": "^18.3.1",
+    "@vitejs/plugin-react": "^4.3.4",
+    "typescript": "^5.7.2",
+    "vite": "^6.0.5"
+  }
+}

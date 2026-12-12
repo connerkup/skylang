@@ -1,0 +1,8 @@
+module z.mem
+
+pub fn process() -> u64 {
+    region Frame {
+        let mut ptr: *u8 = 0;
+    }
+    return 0;
+}

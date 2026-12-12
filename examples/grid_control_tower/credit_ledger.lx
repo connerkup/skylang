@@ -1,0 +1,73 @@
+system HeliosGridControlTower {
+  principal Actor {
+    userId: UUID
+    orgId: UUID
+    role: Enum(WarehouseOp, QCInspector, CommercialDesk, Admin)
+  }
+
+  entity B2BAccount {
+    id: UUID
+    orgId: UUID
+    accountCode: String
+    creditLimit: Currency(USD)
+    exposure: Currency(USD)
+    creditHold: Bool
+
+    unique (accountCode)
+
+    invariant non_negative_exposure: exposure >= 0.00
+    invariant non_negative_limit: creditLimit >= 0.00
+    invariant within_credit_limit: exposure <= creditLimit
+  }
+
+  policy account_tenant_scope on B2BAccount: actor.orgId == row.orgId || actor.role == Admin
+
+  contract OpenB2BAccount(
+    actor: Actor,
+    requestId: UUID,
+    accountId: UUID,
+    orgId: UUID,
+    accountCode: String,
+    creditLimit: Currency(USD)
+  ) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: requestId
+
+    onExecute {
+      ensure actor.orgId == orgId || actor.role == Admin else reject("TENANT_MISMATCH")
+      ensure actor.role == Admin || actor.role == CommercialDesk else reject("FORBIDDEN_ROLE")
+      ensure creditLimit >= 0.00 else reject("INVALID_CREDIT_LIMIT")
+
+      acct = B2BAccount(
+        id: accountId,
+        orgId: orgId,
+        accountCode: accountCode,
+        creditLimit: creditLimit,
+        exposure: 0.00,
+        creditHold: false
+      )
+      Db.save(acct)
+    }
+  }
+
+  contract RecordPayment(
+    actor: Actor,
+    requestId: UUID,
+    accountId: UUID,
+    amount: Currency(USD)
+  ) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: requestId
+
+    onExecute {
+      acct = Db.get(B2BAccount, accountId) else reject("ACCOUNT_NOT_FOUND")
+      ensure actor.orgId == acct.orgId || actor.role == Admin else reject("TENANT_MISMATCH")
+      ensure actor.role == Admin || actor.role == CommercialDesk else reject("FORBIDDEN_ROLE")
+      ensure amount >= 0.01 && amount <= acct.exposure else reject("INVALID_PAYMENT")
+
+      acct.exposure -= amount
+      Db.save(acct)
+      LedgerEvents.emit(acct)
+    }
+  }
+}

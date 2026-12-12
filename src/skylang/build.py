@@ -1,0 +1,1286 @@
+"""Full-stack application builder for verified SkyLang systems (`skylang build`).
+
+Compiles a `.lx` program or multi-file project (halting fail-closed on any Z3,
+guarantees, Forge, or resolution failure) and emits a self-contained Node/Express +
+PostgreSQL 16 service (`server.ts`, `routers.ts`, `auth.ts`, `migrate.ts`,
+`outbox_worker.ts`, `infrastructure.ts`, `migrations/`, `wasm/*.wasm`,
+`Dockerfile`) plus a zero-dependency typed TypeScript + browser-Wasm SDK
+(`client.ts`).
+"""
+
+from __future__ import annotations
+
+import base64
+from dataclasses import dataclass, field
+import hashlib
+import json
+from pathlib import Path
+from typing import Any, Dict, List
+
+from skylang.clay.backend.wasm_compiler import compile_forge_module
+from skylang.loom.emitters.typescript import (
+    _emit_adt_decl,
+    _emit_principal_decl,
+    _emit_record_decl,
+    _emit_stitch_decl,
+    _router_name,
+    _ts_expr,
+    _ts_type,
+)
+from skylang.loom.ir.transition import _unwrap_list, _unwrap_optional, lower_system
+from skylang.project import compile_project
+
+
+@dataclass
+class BuildResult:
+    halted: bool
+    out_dir: str
+    system: str = ""
+    files: List[str] = field(default_factory=list)
+    diagnostics: List[Dict[str, Any]] = field(default_factory=list)
+    manifest: Dict[str, Any] = field(default_factory=dict)
+
+    def as_dict(self) -> Dict[str, Any]:
+        return {
+            "halted": self.halted,
+            "out_dir": self.out_dir,
+            "system": self.system,
+            "files": list(self.files),
+            "diagnostics": list(self.diagnostics),
+            "manifest": dict(self.manifest),
+        }
+
+
+def _camel_case(name: str) -> str:
+    if not name:
+        return name
+    return name[:1].lower() + name[1:]
+
+
+def _emit_infrastructure_ts() -> str:
+    return '''/**
+ * Runtime infrastructure wiring PostgreSQL (via knex) and the outbox broker.
+ */
+
+import knex from "knex";
+
+export const db = knex({
+  client: "pg",
+  connection: process.env.DATABASE_URL || "postgresql://lx:lx@127.0.0.1:5432/lx",
+  pool: { min: 0, max: 16 },
+});
+
+export const sentMessages: Array<Record<string, any>> = [];
+
+export const eventQueue = {
+  async send(message: Record<string, any>): Promise<void> {
+    sentMessages.push(message);
+    const webhookUrl = process.env.SKYLANG_WEBHOOK_URL;
+    if (webhookUrl && typeof fetch === "function") {
+      await fetch(webhookUrl, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(message),
+      });
+    }
+  },
+};
+
+export async function closeDb(): Promise<void> {
+  if (typeof (db as any).destroy === "function") {
+    await (db as any).destroy();
+  }
+}
+'''
+
+
+def _emit_auth_ts() -> str:
+    return '''/**
+ * Zero-dependency HS256 JWT authentication and Principal binding middleware.
+ */
+
+import { createHmac, timingSafeEqual } from "node:crypto";
+import type { RequestHandler } from "express";
+
+function b64UrlEncode(buf: Buffer | string): string {
+  const b = typeof buf === "string" ? Buffer.from(buf, "utf8") : buf;
+  return b.toString("base64").replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/g, "");
+}
+
+function b64UrlDecode(seg: string): Buffer {
+  let s = seg.replace(/-/g, "+").replace(/_/g, "/");
+  while (s.length % 4 !== 0) s += "=";
+  return Buffer.from(s, "base64");
+}
+
+export function signJwtHs256(
+  payload: Record<string, unknown>,
+  secret: string,
+  expiresInSec = 3600
+): string {
+  const now = Math.floor(Date.now() / 1000);
+  const fullPayload =
+    typeof payload.exp === "number"
+      ? { iat: now, ...payload }
+      : { iat: now, exp: now + expiresInSec, ...payload };
+  const hdr = b64UrlEncode(JSON.stringify({ alg: "HS256", typ: "JWT" }));
+  const body = b64UrlEncode(JSON.stringify(fullPayload));
+  const data = `${hdr}.${body}`;
+  const sig = createHmac("sha256", secret).update(data).digest();
+  return `${data}.${b64UrlEncode(sig)}`;
+}
+
+export function verifyJwtHs256(
+  token: string,
+  secret: string
+): Record<string, unknown> {
+  const parts = token.split(".");
+  if (parts.length !== 3) throw new Error("UNAUTHORIZED");
+  const [hdrB64, bodyB64, sigB64] = parts;
+  let hdr: any;
+  let claims: any;
+  try {
+    hdr = JSON.parse(b64UrlDecode(hdrB64).toString("utf8"));
+    claims = JSON.parse(b64UrlDecode(bodyB64).toString("utf8"));
+  } catch {
+    throw new Error("UNAUTHORIZED");
+  }
+  if (!hdr || hdr.alg !== "HS256" || !claims || typeof claims !== "object") {
+    throw new Error("UNAUTHORIZED");
+  }
+  const data = `${hdrB64}.${bodyB64}`;
+  const expected = createHmac("sha256", secret).update(data).digest();
+  const actual = b64UrlDecode(sigB64);
+  if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) {
+    throw new Error("UNAUTHORIZED");
+  }
+  if (typeof claims.exp === "number" && claims.exp < Math.floor(Date.now() / 1000)) {
+    throw new Error("UNAUTHORIZED");
+  }
+  return claims as Record<string, unknown>;
+}
+
+export function requirePrincipalMiddleware(
+  paramName: string,
+  requiredFields: string[],
+  getSecret: () => string,
+  isQuery = false
+): RequestHandler {
+  return (req, res, next) => {
+    const authHdr = req.headers.authorization;
+    if (typeof authHdr !== "string" || !authHdr.startsWith("Bearer ")) {
+      return res.status(401).json({ error: "UNAUTHORIZED" });
+    }
+    const token = authHdr.slice("Bearer ".length).trim();
+    let claims: Record<string, unknown>;
+    try {
+      claims = verifyJwtHs256(token, getSecret());
+    } catch {
+      return res.status(401).json({ error: "UNAUTHORIZED" });
+    }
+    for (const fld of requiredFields) {
+      if (claims[fld] === undefined || claims[fld] === null) {
+        return res.status(401).json({ error: "UNAUTHORIZED" });
+      }
+    }
+    if (isQuery) {
+      req.headers["x-skylang-actor"] = JSON.stringify(claims);
+    } else {
+      if (!req.body || typeof req.body !== "object") req.body = {};
+      req.body[paramName] = claims;
+    }
+    return next();
+  };
+}
+'''
+
+
+def _emit_migrate_ts() -> str:
+    return '''/**
+ * Idempotent PostgreSQL 16 migration runner.
+ */
+
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { Client } from "pg";
+
+export async function runMigrations(
+  databaseUrl = process.env.DATABASE_URL || "postgresql://lx:lx@127.0.0.1:5432/lx",
+  migrationsDir = path.join(__dirname, "migrations")
+): Promise<string[]> {
+  const client = new Client({ connectionString: databaseUrl });
+  await client.connect();
+  const appliedNow: string[] = [];
+  try {
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS _skylang_migrations (
+        name TEXT PRIMARY KEY,
+        applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
+      )
+    `);
+    const existing = await client.query<{ name: string }>(
+      "SELECT name FROM _skylang_migrations"
+    );
+    const seen = new Set(existing.rows.map((r) => r.name));
+    if (!fs.existsSync(migrationsDir)) return appliedNow;
+    const files = fs
+      .readdirSync(migrationsDir)
+      .filter((f) => f.endsWith(".sql"))
+      .sort();
+    for (const file of files) {
+      if (seen.has(file)) continue;
+      const sql = fs.readFileSync(path.join(migrationsDir, file), "utf8");
+      await client.query("BEGIN");
+      try {
+        await client.query(sql);
+        await client.query(
+          "INSERT INTO _skylang_migrations (name) VALUES ($1)",
+          [file]
+        );
+        await client.query("COMMIT");
+        appliedNow.push(file);
+      } catch (err) {
+        await client.query("ROLLBACK");
+        throw err;
+      }
+    }
+  } finally {
+    await client.end();
+  }
+  return appliedNow;
+}
+
+if (require.main === module) {
+  runMigrations()
+    .then((applied) => {
+      console.log(JSON.stringify({ applied }));
+    })
+    .catch((err) => {
+      console.error(err);
+      process.exit(1);
+    });
+}
+'''
+
+
+def _emit_outbox_worker_ts() -> str:
+    return '''/**
+ * Transactional outbox drain worker backed by PostgreSQL `lx_outbox`.
+ */
+
+import { db, eventQueue } from "./infrastructure";
+
+export async function drainOutboxOnce(
+  knexDb: any = db,
+  dispatch: (msg: Record<string, any>) => Promise<void> = (m) => eventQueue.send(m)
+): Promise<number> {
+  if (typeof knexDb?.raw !== "function") {
+    return 0;
+  }
+  const check = await knexDb.raw("SELECT to_regclass('lx_outbox') AS tbl");
+  const exists = check?.rows?.[0]?.tbl;
+  if (!exists) return 0;
+
+  let dispatched = 0;
+  await knexDb.transaction(async (trx: any) => {
+    const workerId = process.env.WORKER_ID || `outbox-${process.pid}`;
+    const res = await trx.raw(
+      `SELECT event_id, contract_name, idempotency_key, effect_name, payload, attempts
+       FROM lx_outbox
+       WHERE dispatched_at IS NULL AND (locked_until IS NULL OR locked_until < now())
+       ORDER BY created_at ASC
+       LIMIT 50
+       FOR UPDATE SKIP LOCKED`
+    );
+    const rows = res?.rows ?? [];
+    for (const row of rows) {
+      await trx("lx_outbox")
+        .where({ event_id: row.event_id })
+        .update({ locked_by: workerId, locked_until: trx.raw("now() + interval '30 seconds'") });
+      await dispatch({
+        event_id: row.event_id,
+        contract_name: row.contract_name,
+        idempotency_key: row.idempotency_key,
+        effect_name: row.effect_name,
+        payload: row.payload,
+      });
+      await trx("lx_outbox")
+        .where({ event_id: row.event_id })
+        .update({
+          dispatched_at: trx.fn.now(),
+          locked_by: null,
+          locked_until: null,
+          attempts: Number(row.attempts ?? 0) + 1,
+        });
+      dispatched += 1;
+    }
+  });
+  return dispatched;
+}
+
+export function startOutboxLoop(intervalMs = 2000): { stop: () => void } {
+  let stopped = false;
+  const timer = setInterval(() => {
+    if (!stopped) {
+      drainOutboxOnce().catch((err) => {
+        console.error("outbox drain error:", err);
+      });
+    }
+  }, intervalMs);
+  return {
+    stop: () => {
+      stopped = true;
+      clearInterval(timer);
+    },
+  };
+}
+'''
+
+
+def _emit_server_ts(
+    system: Any,
+    transitions_prog: Any,
+    openapi_obj: Dict[str, Any],
+    wasm_names: List[str],
+) -> str:
+    principals = {p.name: p for p in getattr(system, "principals", [])}
+    sys_transitions = [
+        t for t in getattr(transitions_prog, "transitions", []) if t.system == system.name
+    ]
+    sys_queries = [
+        q for q in getattr(transitions_prog, "queries", []) if q.system == system.name
+    ]
+
+    router_imports: List[str] = []
+    middleware_mounts: List[str] = []
+    router_mounts: List[str] = []
+    contract_names: List[str] = []
+    query_names: List[str] = []
+
+    for c in system.contracts:
+        rname = _router_name(c.name)
+        router_imports.append(rname)
+        contract_names.append(c.name)
+        tr = next((t for t in sys_transitions if t.contract == c.name), None)
+        if tr is not None and tr.principal_param is not None:
+            p_param, p_type = tr.principal_param
+            p_decl = principals.get(p_type)
+            req_fields = [f.name for f in p_decl.fields] if p_decl else []
+            req_json = json.dumps(req_fields)
+            middleware_mounts.append(
+                f'  app.post("/{c.name.lower()}", requirePrincipalMiddleware({json.dumps(p_param)}, {req_json}, getSecret, false));'
+            )
+        router_mounts.append(f"  app.use({rname});")
+
+    for q in getattr(system, "queries", []):
+        rname = _router_name(q.name)
+        router_imports.append(rname)
+        query_names.append(q.name)
+        qt = next((t for t in sys_queries if t.contract == q.name), None)
+        if qt is not None and qt.principal_param is not None:
+            p_param, p_type = qt.principal_param
+            p_decl = principals.get(p_type)
+            req_fields = [f.name for f in p_decl.fields] if p_decl else []
+            req_json = json.dumps(req_fields)
+            middleware_mounts.append(
+                f'  app.get("/{q.name.lower()}", requirePrincipalMiddleware({json.dumps(p_param)}, {req_json}, getSecret, true));'
+            )
+        router_mounts.append(f"  app.use({rname});")
+
+    seam_names: List[str] = []
+    seam_routes: List[str] = []
+    live_seams = [s for s in getattr(system, "seams", []) if getattr(s, "binds", None)]
+    for s in live_seams:
+        runner_cls = f"{s.name}Runner"
+        router_imports.append(runner_cls)
+        seam_names.append(s.name)
+        slug = _camel_case(s.name)
+        ctor_args = ", ".join(
+            f"(params.{p.name} ?? 0)" if p.type_name in {"Int", "Quantity", "Currency", "Timestamp"} else f"(params.{p.name} ?? '')"
+            for p in s.params
+        )
+        seam_routes.append(
+            f'''  const _sse_{s.name} = new Set<express.Response>();
+  app.get("/api/seams/{slug}/events", (_req, res) => {{
+    res.setHeader("content-type", "text/event-stream");
+    res.setHeader("cache-control", "no-cache");
+    res.setHeader("connection", "keep-alive");
+    res.write(": connected\\n\\n");
+    _sse_{s.name}.add(res);
+    _req.on("close", () => {{ _sse_{s.name}.delete(res); }});
+  }});
+  app.post("/api/seams/{slug}", async (req, res) => {{
+    try {{
+      const body = (req.body || {{}}) as Record<string, any>;
+      const event = body.event ?? body;
+      const params = (body.params || {{}}) as Record<string, any>;
+      if (!event || typeof event.type !== "string") {{
+        return res.status(400).json({{ ok: false, error: "INVALID_STITCH_EVENT" }});
+      }}
+      const runner = new {runner_cls}({ctor_args});
+      await runner.send(event);
+      const frame = `event: stitch\\ndata: ${{JSON.stringify({{ seam: {json.dumps(s.name)}, event, ok: true }})}}\\n\\n`;
+      for (const clientRes of _sse_{s.name}) {{
+        try {{ clientRes.write(frame); }} catch {{ _sse_{s.name}.delete(clientRes); }}
+      }}
+      return res.json({{ ok: true, seam: {json.dumps(s.name)}, eventType: event.type }});
+    }} catch (err: any) {{
+      const status = typeof err?.status === "number" ? err.status : 500;
+      return res.status(status).json({{ ok: false, error: err?.code || err?.message || "SEAM_FAILED" }});
+    }}
+  }});'''
+        )
+
+    openapi_literal = json.dumps(openapi_obj, indent=2)
+    mw_block = "\n".join(middleware_mounts)
+    if mw_block:
+        mw_block += "\n"
+    mounts_block = "\n".join(router_mounts)
+    if seam_routes:
+        seam_block = "\n" + "\n".join(seam_routes)
+    else:
+        seam_block = ""
+
+    workflow_names: List[str] = []
+    workflow_routes: List[str] = []
+    for wf in getattr(system, "workflows", []):
+        fn_name = f"run{wf.name}Workflow"
+        router_imports.append(fn_name)
+        workflow_names.append(wf.name)
+        slug = _camel_case(wf.name)
+        workflow_routes.append(
+            f'''  app.post("/api/workflows/{slug}", async (req, res) => {{
+    try {{
+      const rawBody = (req.body || {{}}) as Record<string, any>;
+      const {{ runId, crashAfterStep, ...wfInput }} = rawBody;
+      const out = await {fn_name}(wfInput as any, {{ runId, crashAfterStep }});
+      return res.json(out);
+    }} catch (err: any) {{
+      const status = typeof err?.status === "number" ? err.status : 500;
+      return res.status(status).json({{ ok: false, error: err?.code || err?.message || "WORKFLOW_FAILED" }});
+    }}
+  }});'''
+        )
+    if workflow_routes:
+        router_imports.append("resumePendingWorkflows")
+        workflow_routes.append(
+            '''  app.post("/api/workflows/resume", async (_req, res) => {
+    try {
+      const summary = await resumePendingWorkflows();
+      return res.json({ ok: true, ...summary });
+    } catch (err: any) {
+      return res.status(500).json({ ok: false, error: err?.code || err?.message || "RESUME_FAILED" });
+    }
+  });
+  app.get("/api/workflows/:runId", async (req, res) => {
+    try {
+      const run = await db("lx_workflow_runs").where({ run_id: req.params.runId }).first();
+      if (!run) return res.status(404).json({ ok: false, error: "WORKFLOW_RUN_NOT_FOUND" });
+      const steps = await db("lx_workflow_steps").where({ run_id: req.params.runId }).orderBy("step_index", "asc");
+      return res.json({ ok: true, run, steps });
+    } catch (err: any) {
+      return res.status(500).json({ ok: false, error: err?.message || "QUERY_FAILED" });
+    }
+  });'''
+        )
+        seam_block += "\n" + "\n".join(workflow_routes)
+    imports_csv = ", ".join(router_imports)
+
+    return f'''/**
+ * Production Express server generated by `skylang build`.
+ */
+
+import express from "express";
+import {{ randomBytes }} from "node:crypto";
+import {{ db }} from "./infrastructure";
+import {{
+  requirePrincipalMiddleware,
+  signJwtHs256,
+  verifyJwtHs256,
+}} from "./auth";
+import {{ {imports_csv} }} from "./routers";
+
+export {{ signJwtHs256, verifyJwtHs256 }};
+
+export const OPENAPI_SPEC = {openapi_literal};
+
+export function createApp(opts?: {{ jwtSecret?: string }}): express.Express {{
+  const app = express();
+  app.use(express.json());
+
+  const getSecret = () =>
+    opts?.jwtSecret || process.env.JWT_SECRET || "skylang-dev-secret";
+
+  const metrics = {{
+    httpRequests: 0,
+    durationMsSum: 0,
+    durationMsCount: 0,
+    invariantRejects: 0,
+    workflowRuns: 0,
+  }};
+
+  app.use((req, res, next) => {{
+    const t0 = Date.now();
+    const rawTp = String(req.headers["traceparent"] || "").trim();
+    const traceparent = rawTp || `00-${{randomBytes(16).toString("hex")}}-${{randomBytes(8).toString("hex")}}-01`;
+    res.setHeader("traceparent", traceparent);
+    res.on("finish", () => {{
+      const dur = Date.now() - t0;
+      metrics.httpRequests += 1;
+      metrics.durationMsSum += dur;
+      metrics.durationMsCount += 1;
+      if (res.statusCode >= 400 && res.statusCode < 500) metrics.invariantRejects += 1;
+      if (req.path.startsWith("/api/workflows/") && req.method === "POST") metrics.workflowRuns += 1;
+      if (process.env.SKYLANG_JSON_LOGS === "1") {{
+        console.log(JSON.stringify({{ ts: new Date().toISOString(), level: "info", traceparent, method: req.method, path: req.path, status: res.statusCode, duration_ms: dur }}));
+      }}
+    }});
+    next();
+  }});
+
+  app.get("/livez", (_req, res) => res.json({{ ok: true, live: true, system: {json.dumps(system.name)} }}));
+
+  app.get("/readyz", async (_req, res) => {{
+    try {{
+      if (typeof (db as any).raw === "function") {{
+        await (db as any).raw("SELECT 1");
+      }}
+      return res.json({{ ok: true, ready: true, system: {json.dumps(system.name)} }});
+    }} catch {{
+      return res.status(503).json({{ ok: false, ready: false, error: "DB_UNAVAILABLE" }});
+    }}
+  }});
+
+  app.get("/metrics", (_req, res) => {{
+    res.setHeader("Content-Type", "text/plain; version=0.0.4; charset=utf-8");
+    return res.send(
+      `# TYPE skylang_http_requests_total counter\n` +
+      `skylang_http_requests_total ${{metrics.httpRequests}}\n` +
+      `# TYPE skylang_contract_duration_ms_sum counter\n` +
+      `skylang_contract_duration_ms_sum ${{metrics.durationMsSum}}\n` +
+      `# TYPE skylang_contract_duration_ms_count counter\n` +
+      `skylang_contract_duration_ms_count ${{metrics.durationMsCount}}\n` +
+      `# TYPE skylang_invariant_rejects_total counter\n` +
+      `skylang_invariant_rejects_total ${{metrics.invariantRejects}}\n` +
+      `# TYPE skylang_workflow_runs_total counter\n` +
+      `skylang_workflow_runs_total ${{metrics.workflowRuns}}\n`
+    );
+  }});
+
+  app.get("/api/health", async (_req, res) => {{
+    try {{
+      if (typeof (db as any).raw === "function") {{
+        await (db as any).raw("SELECT 1");
+      }}
+      return res.json({{
+        ok: true,
+        system: {json.dumps(system.name)},
+        contracts: {json.dumps(contract_names)},
+        queries: {json.dumps(query_names)},
+        seams: {json.dumps(seam_names)},
+        workflows: {json.dumps(workflow_names)},
+        wasmModules: {json.dumps(wasm_names)},
+      }});
+    }} catch {{
+      return res.status(503).json({{ ok: false, error: "DB_UNAVAILABLE" }});
+    }}
+  }});
+
+  app.get("/api/openapi.json", (_req, res) => {{
+    return res.json(OPENAPI_SPEC);
+  }});
+
+{mw_block}{mounts_block}{seam_block}
+
+  return app;
+}}
+
+if (require.main === module) {{
+  const port = Number(process.env.PORT || 3000);
+  const app = createApp();
+  const srv = app.listen(port, () => {{
+    console.log(`SkyLang {system.name} listening on :${{port}}`);
+  }});
+  const shutdown = () => srv.close(() => process.exit(0));
+  process.on("SIGTERM", shutdown);
+  process.on("SIGINT", shutdown);
+}}
+'''
+
+
+def _emit_client_wasm_joint(joint: Any, records: Dict[str, Any]) -> str:
+    z_mod = getattr(joint, "resolved_z_module", None)
+    if z_mod is None:
+        return ""
+    wasm_bytes = compile_forge_module(z_mod)
+    b64 = base64.b64encode(wasm_bytes).decode("ascii")
+    methods: List[str] = []
+
+    for sig in joint.functions:
+        params_ts = ", ".join(f"{p.name}: {_ts_type(p.type_name)}" for p in sig.params)
+        ret_ts = _ts_type(sig.return_type)
+        has_composite_arg = any(
+            p.type_name in records or _unwrap_list(p.type_name) is not None
+            for p in sig.params
+        )
+        marshal_lines: List[str] = []
+        if has_composite_arg:
+            marshal_lines.append("      exports.reset_heap();")
+        wasm_args: List[str] = []
+        for p in sig.params:
+            if p.type_name in records:
+                rec = records[p.type_name]
+                ptr_var = f"_ptr_{p.name}"
+                view_var = f"_view_{p.name}"
+                base_var = f"_base_{p.name}"
+                n_fields = len(rec.fields)
+                marshal_lines.append(
+                    f"      const {ptr_var} = exports.alloc(BigInt({n_fields * 8}));"
+                )
+                marshal_lines.append(
+                    f"      const {view_var} = new BigInt64Array(memory.buffer);"
+                )
+                marshal_lines.append(
+                    f"      const {base_var} = Number({ptr_var} >> 3n);"
+                )
+                for idx, fld in enumerate(rec.fields):
+                    marshal_lines.append(
+                        f"      {view_var}[{base_var} + {idx}] = _toI64({p.name}.{fld.name});"
+                    )
+                wasm_args.append(ptr_var)
+            else:
+                list_info = _unwrap_list(p.type_name)
+                if list_info is not None:
+                    elem_t, _bound = list_info
+                    ptr_var = f"_ptr_{p.name}"
+                    len_var = f"_len_{p.name}"
+                    view_var = f"_view_{p.name}"
+                    marshal_lines.append(
+                        f"      const {len_var} = BigInt({p.name}.length);"
+                    )
+                    if elem_t in records:
+                        rec = records[elem_t]
+                        stride = len(rec.fields)
+                        marshal_lines.append(
+                            f"      const {ptr_var} = {p.name}.length > 0 ? exports.alloc(BigInt({p.name}.length * {stride} * 8)) : 0n;"
+                        )
+                        marshal_lines.append(
+                            f"      const {view_var} = new BigInt64Array(memory.buffer);"
+                        )
+                        marshal_lines.append(
+                            f"      for (let _i = 0; _i < {p.name}.length; _i++) {{"
+                        )
+                        marshal_lines.append(
+                            f"        const _base = Number({ptr_var} >> 3n) + _i * {stride};"
+                        )
+                        for idx, fld in enumerate(rec.fields):
+                            marshal_lines.append(
+                                f"        {view_var}[_base + {idx}] = _toI64({p.name}[_i].{fld.name});"
+                            )
+                        marshal_lines.append("      }")
+                    else:
+                        marshal_lines.append(
+                            f"      const {ptr_var} = {p.name}.length > 0 ? exports.alloc(BigInt({p.name}.length * 8)) : 0n;"
+                        )
+                        marshal_lines.append(
+                            f"      const {view_var} = new BigInt64Array(memory.buffer);"
+                        )
+                        marshal_lines.append(
+                            f"      for (let _i = 0; _i < {p.name}.length; _i++) {{"
+                        )
+                        marshal_lines.append(
+                            f"        {view_var}[Number({ptr_var} >> 3n) + _i] = _toI64({p.name}[_i]);"
+                        )
+                        marshal_lines.append("      }")
+                    wasm_args.extend([ptr_var, len_var])
+                else:
+                    wasm_args.append(f"_toI64({p.name})")
+
+        args_bi = ", ".join(wasm_args)
+        unmarshal_lines: List[str] = []
+        if sig.return_type in records:
+            rec = records[sig.return_type]
+            unmarshal_lines.append(
+                "      const _retView = new BigInt64Array(memory.buffer);"
+            )
+            unmarshal_lines.append("      const _retBase = Number(raw >> 3n);")
+            field_inits = []
+            for idx, fld in enumerate(rec.fields):
+                conv = (
+                    f"_retView[_retBase + {idx}] !== 0n"
+                    if fld.type_name == "Bool"
+                    else f"_fromI64(_retView[_retBase + {idx}])"
+                )
+                field_inits.append(f"{fld.name}: {conv}")
+            unmarshal_lines.append(
+                f"      const result: {ret_ts} = {{ {', '.join(field_inits)} }};"
+            )
+        elif sig.return_type == "Bool":
+            unmarshal_lines.append("      const result = raw !== 0n;")
+        else:
+            unmarshal_lines.append("      const result = _fromI64(raw);")
+
+        marshal_body = "\n".join(marshal_lines)
+        if marshal_body:
+            marshal_body += "\n"
+        unmarshal_body = "\n".join(unmarshal_lines)
+
+        post_checks = ""
+        if getattr(sig, "is_unbounded", False) and sig.ensures:
+            env_names = {p.name for p in sig.params} | {"result"}
+            checks = [
+                f'      if (!({_ts_expr(ens, env_names, set())})) throw new SkyLangApiError(500, "FORGE_POSTCONDITION_FAILED");'
+                for ens in sig.ensures
+            ]
+            post_checks = "\n" + "\n".join(checks)
+
+        methods.append(
+            f"    {sig.name}({params_ts}): {ret_ts} {{\n"
+            f"{marshal_body}"
+            f"      let raw: bigint;\n"
+            f"      try {{\n"
+            f"        raw = exports.{sig.name}({args_bi});\n"
+            f"      }} catch {{\n"
+            f'        throw new SkyLangApiError(500, "FORGE_FUEL_EXHAUSTED");\n'
+            f"      }}\n"
+            f"{unmarshal_body}{post_checks}\n"
+            f"      return result;\n"
+            f"    }}"
+        )
+
+    methods_body = ",\n".join(methods)
+    return f'''const _{joint.name}_WASM_B64 = "{b64}";
+
+export function create{joint.name}Wasm(wasmBytes?: Uint8Array) {{
+  const bytes = wasmBytes ?? _decodeBase64(_{joint.name}_WASM_B64);
+  const mod = new WebAssembly.Module(bytes as unknown as BufferSource);
+  const inst = new WebAssembly.Instance(mod);
+  const exports = inst.exports as unknown as Record<string, (...args: bigint[]) => bigint>;
+  const memory = inst.exports.memory as WebAssembly.Memory;
+  return {{
+{methods_body}
+  }};
+}}'''
+
+
+def _emit_client_ts(system: Any, transitions_prog: Any) -> str:
+    records = {r.name: r for r in getattr(system, "records", [])}
+    principals = {p.name: p for p in getattr(system, "principals", [])}
+    sys_transitions = [
+        t for t in getattr(transitions_prog, "transitions", []) if t.system == system.name
+    ]
+    sys_queries = [
+        q for q in getattr(transitions_prog, "queries", []) if q.system == system.name
+    ]
+
+    refinements = {r.name: r for r in getattr(system, "refinements", [])}
+    type_defs: List[str] = (
+        [_emit_record_decl(rec, refinements) for rec in getattr(system, "records", [])]
+        + [_emit_principal_decl(p, refinements) for p in getattr(system, "principals", [])]
+        + [_emit_adt_decl(a, refinements) for a in getattr(system, "adts", [])]
+        + [_emit_stitch_decl(st) for st in getattr(system, "stitches", [])]
+    )
+
+    client_methods: List[str] = []
+
+    def _emit_iface_and_method(op: Any, tr: Any, is_query: bool) -> None:
+        iface_name = f"{op.name}Input"
+        client_iface = f"{op.name}ClientInput"
+        p_param = tr.principal_param[0] if tr and tr.principal_param else None
+        fields_lines: List[str] = []
+        for param in op.params:
+            opt_inner = _unwrap_optional(param.type_name)
+            if opt_inner is not None:
+                fields_lines.append(f"  {param.name}?: {_ts_type(opt_inner, refinements)} | null;")
+            else:
+                fields_lines.append(f"  {param.name}: {_ts_type(param.type_name, refinements)};")
+        iface_body = "\n".join(fields_lines)
+        type_defs.append(f"export interface {iface_name} {{\n{iface_body}\n}}")
+        if p_param:
+            type_defs.append(
+                f'export type {client_iface} = Omit<{iface_name}, "{p_param}">;'
+            )
+            arg_type = client_iface
+        else:
+            arg_type = iface_name
+
+        method_name = _camel_case(op.name)
+        if is_query:
+            client_methods.append(
+                f"""    async {method_name}(input: {arg_type}): Promise<any> {{
+      const params = new URLSearchParams();
+      for (const [k, v] of Object.entries(input ?? {{}})) {{
+        if (v !== undefined && v !== null) params.set(k, String(v));
+      }}
+      const qs = params.toString();
+      return request("GET", "/{op.name.lower()}" + (qs ? "?" + qs : ""));
+    }}"""
+            )
+        else:
+            client_methods.append(
+                f"""    async {method_name}(input: {arg_type}): Promise<any> {{
+      return request("POST", "/{op.name.lower()}", input);
+    }}"""
+            )
+
+    for c in system.contracts:
+        tr = next((t for t in sys_transitions if t.contract == c.name), None)
+        _emit_iface_and_method(c, tr, is_query=False)
+    for q in getattr(system, "queries", []):
+        qt = next((t for t in sys_queries if t.contract == q.name), None)
+        _emit_iface_and_method(q, qt, is_query=True)
+    for s in getattr(system, "seams", []):
+        if getattr(s, "binds", None):
+            slug = _camel_case(s.name)
+            client_methods.append(
+                f"""    async send{s.name}(event: {s.binds}, params?: Record<string, unknown>): Promise<any> {{
+      return request("POST", "/api/seams/{slug}", {{ event, params: params ?? {{}} }});
+    }}"""
+            )
+    for wf in getattr(system, "workflows", []):
+        slug = _camel_case(wf.name)
+        wf_fields = "; ".join(f"{p.name}: {_ts_type(p.type_name, refinements)}" for p in wf.params)
+        type_defs.append(f"export interface {wf.name}WorkflowInput {{ {wf_fields}; }}")
+        client_methods.append(
+            f"""    async run{wf.name}(input: {wf.name}WorkflowInput & {{ runId?: string; crashAfterStep?: string }}): Promise<any> {{
+      return request("POST", "/api/workflows/{slug}", input);
+    }}"""
+        )
+    if getattr(system, "workflows", []):
+        client_methods.append(
+            """    async getWorkflowRun(runId: string): Promise<any> {
+      return request("GET", `/api/workflows/${encodeURIComponent(runId)}`);
+    }"""
+        )
+        client_methods.append(
+            """    async resumeWorkflows(): Promise<any> {
+      return request("POST", "/api/workflows/resume", {});
+    }"""
+        )
+
+    wasm_blocks = [
+        _emit_client_wasm_joint(j, records)
+        for j in getattr(system, "forge_joints", [])
+        if getattr(j, "resolved_z_module", None) is not None
+    ]
+    wasm_section = "\n\n".join(b for b in wasm_blocks if b)
+    if wasm_section:
+        wasm_section = "\n\n" + wasm_section
+
+    types_block = "\n\n".join(type_defs)
+    methods_block = ",\n".join(client_methods)
+
+    return f'''/**
+ * Zero-drift typed client SDK & browser-callable Wasm bindings generated by `skylang build`.
+ */
+
+{types_block}
+
+export class SkyLangApiError extends Error {{
+  readonly status: number;
+  readonly code: string;
+  constructor(status: number, code: string) {{
+    super(`HTTP ${{status}}: ${{code}}`);
+    this.status = status;
+    this.code = code;
+  }}
+}}
+
+function _decodeBase64(b64: string): Uint8Array {{
+  if (typeof Buffer !== "undefined") {{
+    return new Uint8Array(Buffer.from(b64, "base64"));
+  }}
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}}
+
+function _toI64(v: number | boolean): bigint {{
+  return typeof v === "boolean" ? (v ? 1n : 0n) : BigInt(Math.trunc(v));
+}}
+
+function _fromI64(v: bigint): number {{
+  const n = Number(v);
+  if (!Number.isSafeInteger(n)) {{
+    throw new SkyLangApiError(400, "ARITHMETIC_OVERFLOW");
+  }}
+  return n;
+}}
+
+export interface SkyLangClientOptions {{
+  baseUrl: string;
+  getToken?: () => string | null | Promise<string | null>;
+  fetchImpl?: typeof fetch;
+}}
+
+export function createClient(opts: SkyLangClientOptions) {{
+  const baseUrl = opts.baseUrl.replace(/\\/+$/g, "");
+  const fetchFn = opts.fetchImpl ?? fetch;
+
+  async function request(method: string, path: string, body?: unknown): Promise<any> {{
+    const headers: Record<string, string> = {{}};
+    if (opts.getToken) {{
+      const tok = await opts.getToken();
+      if (tok) headers["authorization"] = `Bearer ${{tok}}`;
+    }}
+    if (body !== undefined) {{
+      headers["content-type"] = "application/json";
+    }}
+    const res = await fetchFn(`${{baseUrl}}${{path}}`, {{
+      method,
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    }});
+    const payload = await res.json().catch(() => ({{}}));
+    if (!res.ok) {{
+      throw new SkyLangApiError(res.status, payload?.error || "REQUEST_FAILED");
+    }}
+    return payload;
+  }}
+
+  return {{
+    async health(): Promise<any> {{
+      return request("GET", "/api/health");
+    }},
+    async openapi(): Promise<any> {{
+      return request("GET", "/api/openapi.json");
+    }},
+{methods_block}
+  }};
+}}{wasm_section}
+'''
+
+
+def _emit_package_json(system_name: str) -> str:
+    pkg_name = f"skylang-{system_name.lower()}-service"
+    return json.dumps(
+        {
+            "name": pkg_name,
+            "version": "0.1.0",
+            "private": True,
+            "scripts": {
+                "build": "tsc",
+                "migrate": "node dist/migrate.js",
+                "start": "node dist/server.js",
+            },
+            "dependencies": {
+                "express": "^5.2.1",
+                "knex": "^3.3.0",
+                "pg": "^8.22.0",
+            },
+            "devDependencies": {
+                "@types/express": "^5.0.6",
+                "@types/node": "^26.1.1",
+                "typescript": "^5.9.3",
+            },
+        },
+        indent=2,
+    ) + "\n"
+
+
+def _emit_tsconfig_json() -> str:
+    return json.dumps(
+        {
+            "compilerOptions": {
+                "target": "ES2022",
+                "module": "commonjs",
+                "moduleResolution": "node",
+                "outDir": "dist",
+                "strict": False,
+                "esModuleInterop": True,
+                "skipLibCheck": True,
+                "types": ["node"],
+            },
+            "include": ["*.ts"],
+        },
+        indent=2,
+    ) + "\n"
+
+
+def _emit_dockerfile(*, has_ui: bool = False, has_py_manifest: bool = False) -> str:
+    py_stage = "RUN pip install --no-cache-dir -r fabrics/*/requirements.txt 2>/dev/null || true\n" if has_py_manifest else ""
+    ui_copy = "COPY --from=build /app/ui ./ui\n" if has_ui else ""
+    return f"""FROM node:20-alpine AS build
+WORKDIR /app
+COPY package.json tsconfig.json ./
+RUN npm install
+COPY . .
+RUN npx tsc
+
+FROM node:20-alpine
+WORKDIR /app
+ENV NODE_ENV=production
+COPY --from=build /app/package.json ./
+COPY --from=build /app/node_modules ./node_modules
+COPY --from=build /app/dist ./dist
+COPY --from=build /app/migrations ./migrations
+COPY --from=build /app/wasm ./wasm
+COPY --from=build /app/fabrics ./fabrics
+{ui_copy}{py_stage}EXPOSE 3000
+CMD ["node", "dist/server.js"]
+"""
+
+
+def _emit_docker_compose(has_workflows: bool) -> str:
+    wf_svc = """
+  workflow_worker:
+    build: .
+    command: ["node", "dist/workflow_worker.js"]
+    environment:
+      DATABASE_URL: postgresql://lx:lx@postgres:5432/lx
+    depends_on:
+      postgres:
+        condition: service_healthy
+""" if has_workflows else ""
+    return f"""services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: lx
+      POSTGRES_PASSWORD: lx
+      POSTGRES_DB: lx
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U lx -d lx"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+  api:
+    build: .
+    ports:
+      - "3000:3000"
+    environment:
+      DATABASE_URL: postgresql://lx:lx@postgres:5432/lx
+    depends_on:
+      postgres:
+        condition: service_healthy
+  outbox_worker:
+    build: .
+    command: ["node", "dist/outbox_worker.js"]
+    environment:
+      DATABASE_URL: postgresql://lx:lx@postgres:5432/lx
+    depends_on:
+      postgres:
+        condition: service_healthy{wf_svc}"""
+
+
+def build_project(
+    target: Path | str,
+    out_dir: Path | str,
+    *,
+    use_cache: bool = True,
+) -> BuildResult:
+    """Compile a verified SkyLang project and emit a deployable Node/PG16 service + SDK."""
+    out = Path(out_dir).resolve()
+    res, loaded = compile_project(target, run_surfaces=False, use_cache=use_cache)
+    if res.halted or loaded is None:
+        return BuildResult(
+            halted=True,
+            out_dir=str(out),
+            diagnostics=list(res.diagnostics),
+        )
+
+    system = loaded.program.systems[0]
+    lxd_diags: List[Dict[str, Any]] = []
+    for sys_item in loaded.program.systems:
+        if getattr(sys_item, "abstract_contracts", []):
+            names = ", ".join(c.name for c in sys_item.abstract_contracts)
+            lxd_diags.append(
+                {
+                    "stage": "dof",
+                    "code": "LXD002",
+                    "message": f"system {sys_item.name} retains unrealized abstract contract(s): {names}",
+                }
+            )
+        if getattr(sys_item, "dof_spec", None) == "open":
+            lxd_diags.append(
+                {
+                    "stage": "dof",
+                    "code": "LXD002",
+                    "message": f"system {sys_item.name} declares dof: open and cannot build until collapsed to a finite envelope",
+                }
+            )
+        for c in sys_item.contracts:
+            if getattr(c, "dof_spec", None) == "open":
+                lxd_diags.append(
+                    {
+                        "stage": "dof",
+                        "code": "LXD002",
+                        "message": f"contract {sys_item.name}/{c.name} declares dof: open and cannot build until collapsed",
+                    }
+                )
+    for scope_key, info in getattr(res.verify, "semantic_dof", {}).items():
+        if info.get("status") == "empty":
+            lxd_diags.append(
+                {
+                    "stage": "dof",
+                    "code": "LXD002",
+                    "message": f"{scope_key} has empty logical world set (DoF = 0)",
+                }
+            )
+    if lxd_diags:
+        return BuildResult(
+            halted=True,
+            out_dir=str(out),
+            system=system.name,
+            diagnostics=lxd_diags,
+        )
+
+    transitions_prog = lower_system(system)
+    # Build TransitionProgram wrapper for query + transition lookup
+    from skylang.loom.ir.transition import lower_program
+
+    prog_ir = lower_program(loaded.program)
+
+    out.mkdir(parents=True, exist_ok=True)
+    mig_dir = out / "migrations"
+    mig_dir.mkdir(parents=True, exist_ok=True)
+    wasm_dir = out / "wasm"
+    wasm_dir.mkdir(parents=True, exist_ok=True)
+
+    written: List[str] = []
+
+    def _write(rel: str, text: str) -> None:
+        p = out / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+        written.append(rel)
+
+    sql_text = res.emissions.get("sql", "")
+    _write("schema.sql", sql_text)
+
+    src_mig_dir = loaded.project_dir / "migrations"
+    src_migs = sorted(src_mig_dir.glob("*.sql")) if src_mig_dir.is_dir() else []
+    if src_migs:
+        for mf in src_migs:
+            _write(f"migrations/{mf.name}", mf.read_text(encoding="utf-8"))
+    else:
+        _write("migrations/0001_initial.sql", sql_text)
+
+    openapi_raw = res.emissions.get("openapi", "{}")
+    openapi_obj = json.loads(openapi_raw) if isinstance(openapi_raw, str) else openapi_raw
+    _write("openapi.json", json.dumps(openapi_obj, indent=2) + "\n")
+
+    wasm_digests: Dict[str, str] = {}
+    for jname, raw_wasm in res.emissions.get("forge_wasm", {}).items():
+        wbytes = bytes(raw_wasm) if isinstance(raw_wasm, (bytes, bytearray)) else base64.b64decode(raw_wasm)
+        wrel = f"wasm/{jname}.wasm"
+        (out / wrel).write_bytes(wbytes)
+        written.append(wrel)
+        wasm_digests[jname] = "sha256:" + hashlib.sha256(wbytes).hexdigest()
+
+    fabric_manifest: List[Dict[str, Any]] = []
+    for fd in getattr(system, "fabric_decls", []):
+        if fd.lang == "forge":
+            continue
+        meta = getattr(fd, "resolved_meta", None)
+        if meta is not None and Path(meta.source_path).is_file():
+            frel = f"fabrics/{fd.name}/{Path(meta.source_path).name}"
+            ftarget = out / frel
+            ftarget.parent.mkdir(parents=True, exist_ok=True)
+            ftarget.write_bytes(Path(meta.source_path).read_bytes())
+            written.append(frel)
+        m_path_str = str(getattr(meta, "extra", {}).get("manifest_path", "")) if meta else ""
+        if m_path_str and Path(m_path_str).is_file():
+            mrel = f"fabrics/{fd.name}/{Path(m_path_str).name}"
+            mtarget = out / mrel
+            mtarget.parent.mkdir(parents=True, exist_ok=True)
+            mtarget.write_bytes(Path(m_path_str).read_bytes())
+            written.append(mrel)
+        fabric_manifest.append(
+            {
+                "name": fd.name,
+                "lang": fd.lang,
+                "timeout_ms": fd.timeout_ms,
+                "pool_size": getattr(fd, "pool_size", 1),
+                "memory_mb": getattr(fd, "memory_mb", 256),
+                "persistent": bool(getattr(meta, "extra", {}).get("persistent", False)) if meta else False,
+                "sha256": getattr(meta, "source_sha256", ""),
+                "manifest_sha256": str(getattr(meta, "extra", {}).get("manifest_sha256", "")) if meta else "",
+                "functions": [fn.name for fn in fd.functions],
+            }
+        )
+
+    _write("infrastructure.ts", _emit_infrastructure_ts())
+    _write("routers.ts", res.emissions.get("typescript", ""))
+    _write("auth.ts", _emit_auth_ts())
+    _write("migrate.ts", _emit_migrate_ts())
+    _write("outbox_worker.ts", _emit_outbox_worker_ts())
+    if getattr(system, "workflows", []):
+        _write(
+            "workflow_worker.ts",
+            '''import { resumePendingWorkflows } from "./routers";
+
+async function main() {
+  const once = process.argv.includes("--once");
+  if (once) {
+    const res = await resumePendingWorkflows();
+    console.log(JSON.stringify(res));
+    return;
+  }
+  setInterval(() => {
+    resumePendingWorkflows().catch((err) => console.error("workflow_worker:", err));
+  }, 2000);
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+''',
+        )
+    _write(
+        "server.ts",
+        _emit_server_ts(system, prog_ir, openapi_obj, sorted(wasm_digests.keys())),
+    )
+    _write("client.ts", _emit_client_ts(system, prog_ir))
+    _write("package.json", _emit_package_json(system.name))
+    _write("tsconfig.json", _emit_tsconfig_json())
+    views = getattr(system, "views", [])
+    has_py_manifest = any(f.get("lang") == "python" and f.get("manifest_sha256") for f in fabric_manifest)
+    _write("Dockerfile", _emit_dockerfile(has_ui=bool(views), has_py_manifest=has_py_manifest))
+    _write("docker-compose.yml", _emit_docker_compose(bool(getattr(system, "workflows", []))))
+    if views:
+        from skylang.ui_emitter import emit_reactive_ui_files
+
+        for ui_rel, ui_content in emit_reactive_ui_files(system).items():
+            _write(ui_rel, ui_content)
+
+    if getattr(res.verify, "proof_certificate", None) is not None:
+        _write("proof_cert.json", json.dumps(res.verify.proof_certificate, indent=2) + "\n")
+
+    sys_dof = getattr(system, "dof_spec", None)
+    manifest = {
+        "system": system.name,
+        "refines": getattr(system, "refines", None),
+        "dof_spec": sys_dof if sys_dof is not None else 1,
+        "semantic_dof": dict(getattr(res.verify, "semantic_dof", {})),
+        "proof_tiers_summary": dict((getattr(res.verify, "proof_certificate", None) or {}).get("summary", {})),
+        "waivers": list(getattr(res.verify, "waivers", [])),
+        "contracts": [c.name for c in system.contracts],
+        "queries": [q.name for q in getattr(system, "queries", [])],
+        "seams": [s.name for s in getattr(system, "seams", []) if getattr(s, "binds", None)],
+        "workflows": [wf.name for wf in getattr(system, "workflows", [])],
+        "collapses": [
+            {"spec": col.spec_name, "target": col.target_name}
+            for col in getattr(system, "collapses", [])
+        ],
+        "outcomes": {
+            c.name: list(getattr(c, "outcomes", []))
+            for c in system.contracts
+            if getattr(c, "outcomes", [])
+        },
+        "ui": [v.name for v in views],
+        "fabrics": fabric_manifest,
+        "wasm": wasm_digests,
+        "files": sorted(written + ["build_manifest.json"]),
+    }
+    _write("build_manifest.json", json.dumps(manifest, indent=2) + "\n")
+
+    return BuildResult(
+        halted=False,
+        out_dir=str(out),
+        system=system.name,
+        files=sorted(written),
+        manifest=manifest,
+    )

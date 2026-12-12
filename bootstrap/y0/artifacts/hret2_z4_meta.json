@@ -1,0 +1,29 @@
+{
+  "rung": "H-ret2h",
+  "kind": "z4-parse-lower-z4",
+  "honesty": "Forge Z4 z_parse.ly + z_lower.ly driver + z_subset_add.z ASCII plants @ 1000000 AOT ELF. Run: tooling/skylang_hret2 z4 (no CPython). Python still AOT-rebuilds (prefer skylang-flex; Modal is x86_64 escape hatch). Not full language_z.lark / not CompCert.",
+  "subject": "bootstrap/y0/z_subset_add.z",
+  "entry_call": "parse_z_then_lower()",
+  "ascii_plant_base": 1000000,
+  "arch": "aarch64",
+  "pipeline_word_count": 5,
+  "host_sealed_lower_words": [
+    12002,
+    1,
+    1,
+    2,
+    1
+  ],
+  "sha256_words": "086b312ca28d1f1342c183dfafc89f882fe664c7f4dee4d4bd67211a72e93377",
+  "sha256_elf": "f70d199880feb44e2fb0e9310f96cd0ce91f8b6afefc6d9c3348ec07fb82001a",
+  "sha256_lxb": "b543bf5612bb833a5cfa692feb0d0ade3113ea6c59286973f9b10e8dd9295ced",
+  "elf_bytes": 3145848,
+  "lxb_bytes": 106420,
+  "expected_words": [
+    12002,
+    1,
+    1,
+    2,
+    1
+  ]
+}

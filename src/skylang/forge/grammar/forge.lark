@@ -1,0 +1,163 @@
+// Language Z (The Forge) — High-Performance Systems Language Grammar
+// Parser: LALR + contextual lexer. Zero conflicts required.
+
+start: z_module
+
+z_module: [module_decl] z_item*
+
+module_decl: "module" dotted_name
+
+z_item: register_decl
+      | struct_decl
+      | z_fn_decl
+      | forge_fn_decl
+      | const_decl
+
+// --- Hardware & Memory Layout Declarations -----------------------------------
+
+register_decl: "register" IDENT ":" type_ref [MMIO_ATTR "(" NUMBER ")" | REG_ATTR "(" STRING ")"] [";"]
+MMIO_ATTR: "@mmio"
+REG_ATTR: "@register"
+
+struct_decl: [struct_attribute] "struct" IDENT "{" struct_field* "}"
+!struct_attribute: "@align" "(" NUMBER ")" | "@packed"
+
+struct_field: [VISIBILITY] IDENT ":" type_ref [";"]
+VISIBILITY: "pub" | "priv"
+
+const_decl: "const" IDENT ":" type_ref "=" (expression | forge_call) [";"]
+forge_call: "forge" expression
+
+// --- Functions & Metaprogramming --------------------------------------------
+
+z_fn_decl: [VISIBILITY] [UNBOUNDED] "fn" IDENT "(" [z_param ("," z_param)*] ")" ["->" type_ref] z_contract_clause* "{" z_stmt* "}"
+forge_fn_decl: "forge" "fn" IDENT "(" [z_param ("," z_param)*] ")" ["->" type_ref] z_contract_clause* "{" z_stmt* "}"
+z_contract_clause: "requires" expression -> z_requires
+                 | "ensures" expression  -> z_ensures
+                 | "fuel" NUMBER         -> z_fuel
+UNBOUNDED: "unbounded"
+
+z_param: IDENT ":" type_ref
+
+// --- Statements -------------------------------------------------------------
+
+z_stmt: z_let_stmt
+      | z_assign_stmt
+      | z_if_stmt
+      | z_while_stmt
+      | z_for_stmt
+      | z_region_stmt
+      | z_unsafe_stmt
+      | z_return_stmt
+      | z_break_stmt
+      | z_continue_stmt
+      | z_asm_stmt
+      | z_expr_stmt
+
+z_block: "{" z_stmt* "}"
+z_if_stmt: "if" expression z_block ["else" z_block]
+
+z_let_stmt: [LINEAR] "let" [MUT] IDENT [":" type_ref] "=" expression [";"]
+LINEAR: "linear"
+MUT: "mut"
+
+z_assign_stmt: deref_or_target assign_op expression [";"]
+deref_or_target: MUL_OP postfix -> deref_target
+               | postfix      -> direct_target
+
+!assign_op: "+=" | "-=" | "*=" | "/=" | "&=" | "|=" | "^=" | "="
+
+z_loop_clause: "invariant" expression -> z_invariant
+             | "decreases" expression -> z_decreases
+z_while_stmt: "while" expression z_loop_clause* z_block
+z_for_stmt: "for" IDENT "in" expression ".." expression z_loop_clause* z_block
+z_break_stmt: "break" [";"]
+z_continue_stmt: "continue" [";"]
+
+z_region_stmt: "region" IDENT "{" z_stmt* "}"
+z_unsafe_stmt: "unsafe" "{" z_stmt* "}"
+z_return_stmt: "return" [expression] [";"]
+z_asm_stmt: ASM_KW "(" STRING ")" [";"]
+ASM_KW.2: "asm!"
+z_expr_stmt: expression [";"]
+
+// --- Types & Expressions ---------------------------------------------------
+
+type_ref: MUL_OP ["mut"] type_ref           -> type_pointer
+        | "[" type_ref ";" NUMBER "]"         -> type_array
+        | IDENT                               -> type_ident
+
+?expression: logic_or
+
+?logic_or: logic_and
+         | logic_or LOGIC_OR logic_and         -> binop
+
+?logic_and: bitwise_or
+          | logic_and LOGIC_AND bitwise_or    -> binop
+
+?bitwise_or: bitwise_xor
+           | bitwise_or "|" bitwise_xor       -> binop
+
+?bitwise_xor: bitwise_and
+            | bitwise_xor "^" bitwise_and     -> binop
+
+?bitwise_and: shift_expr
+            | bitwise_and "&" shift_expr      -> binop
+
+?shift_expr: comparison
+           | shift_expr SHIFT_OP comparison   -> binop
+
+?comparison: sum
+           | sum COMP_OP sum                  -> binop
+
+?sum: product
+    | sum PLUS product                        -> binop
+    | sum MINUS product                       -> binop
+
+?product: cast_expr
+        | product MUL_OP cast_expr            -> binop
+        | product DIV_MOD_OP cast_expr        -> binop
+
+?cast_expr: unary
+          | "cast" "<" type_ref ">" "(" expression ")" -> cast
+
+?unary: postfix
+      | MUL_OP unary                          -> deref
+      | "&" unary                             -> ref_of
+      | NOT_OP unary                          -> not_op
+      | MINUS unary                           -> neg_op
+
+?postfix: atom
+        | postfix "." IDENT                   -> field_access
+        | postfix "[" expression "]"          -> index_access
+        | postfix "(" [expression ("," expression)*] ")" -> call
+
+?atom: NUMBER                                 -> number
+     | STRING                                 -> string
+     | IDENT                                  -> name
+     | "(" expression ")"
+
+dotted_name: IDENT ("." IDENT)*
+
+// --- Terminals --------------------------------------------------------------
+
+LOGIC_OR: "||"
+LOGIC_AND: "&&"
+SHIFT_OP: "<<" | ">>"
+COMP_OP: ">=" | "<=" | "==" | "!=" | ">" | "<"
+PLUS: "+"
+MINUS: "-"
+MUL_OP: "*"
+DIV_MOD_OP: "/" | "%"
+NOT_OP: "!"
+
+IDENT: /[A-Za-z_][A-Za-z0-9_]*/
+NUMBER: /0x[0-9A-Fa-f]+|\d+(\.\d+)?/
+STRING: /"(\\.|[^"\\])*"/
+
+COMMENT: /\/\/[^\n]*/
+BLOCK_COMMENT: /\/\*([^*]|\*(?!\/))*\*\//
+
+%ignore /[ \t\f\r\n]+/
+%ignore COMMENT
+%ignore BLOCK_COMMENT

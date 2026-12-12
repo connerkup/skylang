@@ -1,0 +1,16 @@
+{
+  "rung": "H-ret2",
+  "kind": "tiny-word-print",
+  "honesty": "Python AOT-builds this ELF; collaborator run path is kernel/hret2_run + tooling/skylang_hret2 tiny (no CPython).",
+  "arch": "aarch64",
+  "expected_words": [
+    300,
+    1000,
+    65536,
+    42
+  ],
+  "sha256_elf": "57c4405b043cd20c5642d301b4cc8fba49486e5fd744266d49648f8800a26ed3",
+  "sha256_lxb": "99c4361ea6d56dc5a8ff41b6620ece9ce2f6a845e0520066f7279e0bdbb1c79d",
+  "elf_bytes": 3145848,
+  "lxb_bytes": 72
+}

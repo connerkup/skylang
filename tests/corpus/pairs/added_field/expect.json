@@ -1,0 +1,18 @@
+{
+  "schema": "language_x.corpus.v0.1",
+  "kind": "pair",
+  "profile": "contract_baseline",
+  "system": "Probe",
+  "contract": "Adjust",
+  "note": "Adding an entity field is a refinement: equivalent on the shared projection, with the new axis reported as a signature extension.",
+  "expect": {
+    "adjudicable": true,
+    "relation": "equivalent",
+    "signature_delta": {
+      "added": ["post:Item#0.label"],
+      "removed": [],
+      "reject_added": [],
+      "reject_removed": []
+    }
+  }
+}

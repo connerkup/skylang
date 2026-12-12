@@ -1,0 +1,191 @@
+system HeliosGridControlTower {
+  entity GridOrder {
+    id: UUID
+    orgId: UUID
+    accountId: ref<B2BAccount>
+    lotId: ref<DepotLot>
+    skuId: ref<GridSKU>
+    orderedQty: Quantity
+    shippedQty: Quantity
+    crateCount: Quantity
+    quotedTotal: Currency(USD)
+    status: Enum(Allocated, PartialShipped, Fulfilled, Cancelled)
+
+    index (orgId, status)
+
+    transitions status {
+      Allocated -> PartialShipped | Fulfilled | Cancelled
+      PartialShipped -> Fulfilled | Cancelled
+    }
+
+    invariant positive_ordered: orderedQty >= 1 && orderedQty <= 10000
+    invariant bounded_shipped: shippedQty >= 0 && shippedQty <= orderedQty
+    invariant positive_crates: crateCount >= 1
+    invariant non_negative_quote: quotedTotal >= 0.00
+  }
+
+  entity ShipmentBatch {
+    id: UUID
+    orgId: UUID
+    orderId: ref<GridOrder>
+    lotId: ref<DepotLot>
+    qty: Quantity
+    crateCount: Quantity
+    dispatchedAt: Timestamp
+
+    invariant positive_batch_qty: qty >= 1
+    invariant positive_batch_crates: crateCount >= 1
+  }
+
+  policy order_tenant_scope on GridOrder: actor.orgId == row.orgId || actor.role == Admin
+  policy shipment_tenant_scope on ShipmentBatch: actor.orgId == row.orgId || actor.role == Admin
+
+  relation order_org_integrity on GridOrder(accountId -> B2BAccount, lotId -> DepotLot):
+    row.orgId == accountId.orgId && accountId.orgId == lotId.orgId
+
+  contract CreateGridOrder(
+    actor: Actor,
+    requestId: UUID,
+    orderId: UUID,
+    accountId: UUID,
+    lotId: UUID,
+    qty: Quantity
+  ) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: requestId
+
+    onExecute {
+      acct = Db.get(B2BAccount, accountId) else reject("ACCOUNT_NOT_FOUND")
+      lot = Db.get(DepotLot, lotId) else reject("LOT_NOT_FOUND")
+      sku = Db.get(GridSKU, lot.skuId) else reject("SKU_NOT_FOUND")
+
+      ensure actor.orgId == acct.orgId || actor.role == Admin else reject("TENANT_MISMATCH")
+      ensure actor.orgId == lot.orgId || actor.role == Admin else reject("TENANT_MISMATCH")
+      ensure acct.orgId == lot.orgId else reject("CROSS_ORG_LOT")
+      ensure actor.role == CommercialDesk || actor.role == Admin else reject("FORBIDDEN_ROLE")
+      ensure !acct.creditHold else reject("ACCOUNT_ON_HOLD")
+      ensure lot.qcStatus == Cleared else reject("LOT_NOT_CLEARED")
+      ensure qty >= 1 && qty <= 10000 else reject("INVALID_QTY")
+      ensure qty <= lot.available else reject("INSUFFICIENT_AVAILABLE")
+
+      let crates = Packing.pack_crates(qty, sku.unitWeightKg, sku.maxCrateKg)
+      let quote = Packing.tier_quote_minor(qty, sku.unitPrice, sku.tierDiscountBps)
+      ensure crates >= 1 else reject("BAD_CRATE_COUNT")
+      ensure quote >= 0.00 && quote <= acct.creditLimit - acct.exposure else reject("CREDIT_LIMIT_EXCEEDED")
+      ensure lot.allocated <= 9007199254740991 - qty else reject("OVERFLOW")
+
+      lot.available -= qty
+      lot.allocated += qty
+      acct.exposure += quote
+
+      order = GridOrder(
+        id: orderId,
+        orgId: acct.orgId,
+        accountId: acct.id,
+        lotId: lot.id,
+        skuId: sku.id,
+        orderedQty: qty,
+        shippedQty: 0,
+        crateCount: crates,
+        quotedTotal: quote,
+        status: Allocated
+      )
+      Db.save(acct)
+      Db.save(lot)
+      Db.save(order)
+      OrderEvents.emit(order)
+    }
+  }
+
+  contract ShipOrderBatch(
+    actor: Actor,
+    requestId: UUID,
+    batchId: UUID,
+    orderId: UUID,
+    shipQty: Quantity
+  ) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: requestId
+
+    onExecute {
+      order = Db.get(GridOrder, orderId) else reject("ORDER_NOT_FOUND")
+      lot = Db.get(DepotLot, order.lotId) else reject("LOT_NOT_FOUND")
+      sku = Db.get(GridSKU, order.skuId) else reject("SKU_NOT_FOUND")
+
+      ensure actor.orgId == order.orgId || actor.role == Admin else reject("TENANT_MISMATCH")
+      ensure actor.orgId == lot.orgId || actor.role == Admin else reject("TENANT_MISMATCH")
+      ensure actor.role == WarehouseOp || actor.role == Admin else reject("FORBIDDEN_ROLE")
+      ensure order.status == Allocated || order.status == PartialShipped else reject("ORDER_NOT_SHIPPABLE")
+      ensure shipQty >= 1 && shipQty <= 10000 else reject("INVALID_SHIP_QTY")
+      ensure shipQty <= order.orderedQty - order.shippedQty else reject("OVER_SHIP")
+      ensure shipQty <= lot.allocated && shipQty <= lot.onHand else reject("LOT_UNDERFLOW")
+
+      let batchCrates = Packing.pack_crates(shipQty, sku.unitWeightKg, sku.maxCrateKg)
+      ensure batchCrates >= 1 else reject("BAD_CRATE_COUNT")
+
+      lot.allocated -= shipQty
+      lot.onHand -= shipQty
+      order.shippedQty += shipQty
+      if order.shippedQty == order.orderedQty {
+        order.status = Fulfilled
+      } else {
+        order.status = PartialShipped
+      }
+
+      batch = ShipmentBatch(
+        id: batchId,
+        orgId: order.orgId,
+        orderId: order.id,
+        lotId: lot.id,
+        qty: shipQty,
+        crateCount: batchCrates,
+        dispatchedAt: Clock.now()
+      )
+      Db.save(lot)
+      Db.save(order)
+      Db.save(batch)
+      ShipmentEvents.emit(batch)
+    }
+  }
+
+  contract CancelGridOrder(
+    actor: Actor,
+    requestId: UUID,
+    orderId: UUID
+  ) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: requestId
+
+    onExecute {
+      order = Db.get(GridOrder, orderId) else reject("ORDER_NOT_FOUND")
+      acct = Db.get(B2BAccount, order.accountId) else reject("ACCOUNT_NOT_FOUND")
+      lot = Db.get(DepotLot, order.lotId) else reject("LOT_NOT_FOUND")
+
+      ensure actor.orgId == order.orgId || actor.role == Admin else reject("TENANT_MISMATCH")
+      ensure actor.orgId == acct.orgId || actor.role == Admin else reject("TENANT_MISMATCH")
+      ensure actor.orgId == lot.orgId || actor.role == Admin else reject("TENANT_MISMATCH")
+      ensure actor.role == CommercialDesk || actor.role == Admin else reject("FORBIDDEN_ROLE")
+      ensure order.status == Allocated && order.shippedQty == 0 else reject("CANNOT_CANCEL")
+      ensure lot.qcStatus == Cleared else reject("LOT_NOT_CLEARED")
+      ensure order.orderedQty <= lot.allocated else reject("LOT_UNDERFLOW")
+      ensure lot.available <= 9007199254740991 - order.orderedQty else reject("OVERFLOW")
+      ensure order.quotedTotal <= acct.exposure else reject("EXPOSURE_UNDERFLOW")
+
+      lot.allocated -= order.orderedQty
+      lot.available += order.orderedQty
+      acct.exposure -= order.quotedTotal
+      order.status = Cancelled
+
+      Db.save(acct)
+      Db.save(lot)
+      Db.save(order)
+      OrderEvents.emit(order)
+    }
+  }
+
+  query ListOrgOrders(actor: Actor, targetOrgId: UUID) -> List<GridOrder, 16> {
+    ensure actor.orgId == targetOrgId || actor.role == Admin else reject("TENANT_MISMATCH")
+    rows = Db.where(GridOrder, row => row.orgId == targetOrgId, limit: 16)
+    return rows
+  }
+}

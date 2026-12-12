@@ -1,0 +1,12 @@
+// Medusa G4 Plane A hinge — Floor-11-shaped name for the available joint.
+// Product Clay is sealed plane_a/available_call2.ly (Call2 Sub), not this file.
+// Does not claim golden.lx on the machine path. See plane_a/g4_seal.json.
+system ReserveAvailable {
+  entity Level { stocked: Int }
+  store S : Level
+  contract Available() {
+    onExecute {
+      ensure true else reject("x")
+    }
+  }
+}

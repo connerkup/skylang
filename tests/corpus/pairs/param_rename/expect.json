@@ -1,0 +1,12 @@
+{
+  "schema": "language_x.corpus.v0.1",
+  "kind": "pair",
+  "profile": "contract_baseline",
+  "system": "Probe",
+  "contract": "Adjust",
+  "note": "Request-surface vocabulary cannot be projected: free variables are the quantification domain, so an unalignable rename must fail closed rather than report an artifact relation.",
+  "expect": {
+    "adjudicable": false,
+    "failure_codes": ["LXW006"]
+  }
+}

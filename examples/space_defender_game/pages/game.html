@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Language X Space Defender Game</title>
+  <link rel="stylesheet" href="../styles/game.css">
+  <script defer src="../scripts/engine.js"></script>
+</head>
+<body>
+  <!-- @lx:owned GameCanvasRoot -->
+  <div class="arcadeContainer" id="gameCanvasContainer">
+    <h2>Space Defender LX Engine</h2>
+
+    <div class="hudOverlay">
+      <div class="hudItem hudHealth">HP: <span id="hudHealthVal">100%</span></div>
+      <div class="hudItem hudScore">SCORE: <span id="hudScoreVal">0</span></div>
+    </div>
+
+    <canvas id="gameCanvas" width="800" height="500"></canvas>
+
+    <div class="controlsInfo">
+      Controls: <b>A / D</b> or <b>Left / Right Arrows</b> to move. <b>SPACE</b> or <b>W</b> to Fire Laser. <b>R</b> to Respawn.
+    </div>
+
+    <div data-lx-error="PLAYER_DESTROYED" hidden style="color: #f43f5e; font-weight: bold; margin-top: 10px;">
+      GAME OVER: Player ship destroyed!
+    </div>
+  </div>
+  <!-- @lx:end -->
+</body>
+</html>

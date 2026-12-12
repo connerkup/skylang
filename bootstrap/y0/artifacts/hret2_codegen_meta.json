@@ -1,0 +1,25 @@
+{
+  "rung": "H-ret2e",
+  "kind": "closed-loop-codegen",
+  "honesty": "Frozen y0c_module_closed_loop.lxb + y0_codegen.ly AOT ELF. Run: tooling/skylang_hret2 <elf> (no CPython). Python still AOT-rebuilds (prefer skylang-flex; Modal is x86_64 escape hatch). Not CompCert.",
+  "subject": "bootstrap/y0/y0_codegen.ly",
+  "entry_fid": 235,
+  "arch": "aarch64",
+  "pipeline_word_count": 30938,
+  "pipeline_eval": null,
+  "sha256_words": "72bab417525f2ea9968a46cad4d590cd9582cbcfae0ad41eca1095a333a8d716",
+  "first3": [
+    2952820841,
+    2438987776,
+    2186280960
+  ],
+  "last3": [
+    2186280960,
+    2433024000,
+    822083584
+  ],
+  "sha256_elf": "13a90614adf5dbb5f720a9a91c1980ea9f8488b4e17a7638bd2578f5fe0e5f0f",
+  "sha256_lxb": "389e81d3f17d17f0a187b0418ea4cef18063c368631e68375364346bee69823f",
+  "elf_bytes": 3145848,
+  "lxb_bytes": 504952
+}

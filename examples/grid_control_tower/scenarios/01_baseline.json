@@ -1,0 +1,11 @@
+{
+  "id": "01_baseline",
+  "title": "Baseline Verified Control Tower",
+  "description": "All 5 modules, Forge .z kernels, RBAC/tenant policies, and Z3 invariants pass cleanly.",
+  "expected_status": "pass",
+  "expected_code": null,
+  "files": {},
+  "delete_files": [
+    "transitions/add_reserve_floor.lx"
+  ]
+}

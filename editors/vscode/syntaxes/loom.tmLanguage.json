@@ -1,0 +1,70 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Loom",
+  "scopeName": "source.loom",
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#numbers" },
+    { "include": "#keywords" },
+    { "include": "#types" },
+    { "include": "#guarantees" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.number-sign.loom",
+          "match": "#.*$"
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.double.loom",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            {
+              "name": "constant.character.escape.loom",
+              "match": "\\\\."
+            }
+          ]
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.loom",
+          "match": "\\b[0-9]+(\\.[0-9]+)?\\b"
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.loom",
+          "match": "\\b(system|dof|entity|invariant|unique|index|store|enum|adt|contract|guarantee|require|workflow|surface|fabric|forge|import|from|stitch|seam|refines|on|emit|step|compensate|invoke|else|if|else|return|let|auth|roles|manifest|pool_size|memory_mb)\\b"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "storage.type.loom",
+          "match": "\\b(UUID|String|Quantity|Money|Boolean|Timestamp|JSON|Int|Float|Relational)\\b"
+        }
+      ]
+    },
+    "guarantees": {
+      "patterns": [
+        {
+          "name": "entity.name.tag.loom",
+          "match": "\\b(Atomic|Idempotent|ReadOnly|Durable|Monotonic)\\b"
+        }
+      ]
+    }
+  }
+}

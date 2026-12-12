@@ -1,0 +1,52 @@
+system HeliosGridControlTower {
+  entity GridSKU {
+    id: UUID
+    skuCode: String
+    partClass: String
+    unitWeightKg: Quantity
+    maxCrateKg: Quantity
+    unitPrice: Currency(USD)
+    tierDiscountBps: Quantity
+
+    unique (skuCode)
+
+    invariant positive_weight: unitWeightKg >= 1 && unitWeightKg <= 10000
+    invariant valid_crate_limit: maxCrateKg >= unitWeightKg && maxCrateKg <= 100000
+    invariant bounded_price: unitPrice >= 0.01 && unitPrice <= 500000.00
+    invariant bounded_discount: tierDiscountBps >= 0 && tierDiscountBps <= 2500
+  }
+
+  contract RegisterSKU(
+    actor: Actor,
+    requestId: UUID,
+    skuId: UUID,
+    skuCode: String,
+    partClass: String,
+    unitWeightKg: Quantity,
+    maxCrateKg: Quantity,
+    unitPrice: Currency(USD),
+    tierDiscountBps: Quantity
+  ) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: requestId
+
+    onExecute {
+      ensure actor.role == Admin || actor.role == CommercialDesk else reject("FORBIDDEN_ROLE")
+      ensure unitWeightKg >= 1 && unitWeightKg <= 10000 else reject("INVALID_WEIGHT")
+      ensure maxCrateKg >= unitWeightKg && maxCrateKg <= 100000 else reject("INVALID_CRATE_LIMIT")
+      ensure unitPrice >= 0.01 && unitPrice <= 500000.00 else reject("INVALID_PRICE")
+      ensure tierDiscountBps >= 0 && tierDiscountBps <= 2500 else reject("INVALID_DISCOUNT")
+
+      sku = GridSKU(
+        id: skuId,
+        skuCode: skuCode,
+        partClass: partClass,
+        unitWeightKg: unitWeightKg,
+        maxCrateKg: maxCrateKg,
+        unitPrice: unitPrice,
+        tierDiscountBps: tierDiscountBps
+      )
+      Db.save(sku)
+    }
+  }
+}

@@ -1,0 +1,1180 @@
+{
+  "schema": "language_x.recon.v0.1",
+  "goal": "measurement-only liftability recon; no lifting, no WorldDiff, no grammar changes",
+  "unit": "transaction-scoped mutator",
+  "n_repos": 29,
+  "scan": {
+    "files_scanned": 26768,
+    "parse_failures": 0,
+    "parse_failure_rate": 0.0,
+    "repos": [
+      {
+        "repo": "saleor/saleor",
+        "language": "python",
+        "files_scanned": 2864,
+        "parse_failures": 0,
+        "n_candidates": 189,
+        "error": null
+      },
+      {
+        "repo": "django-oscar/django-oscar",
+        "language": "python",
+        "files_scanned": 628,
+        "parse_failures": 0,
+        "n_candidates": 10,
+        "error": null
+      },
+      {
+        "repo": "mozilla/addons-server",
+        "language": "python",
+        "files_scanned": 712,
+        "parse_failures": 0,
+        "n_candidates": 22,
+        "error": null
+      },
+      {
+        "repo": "wagtail/wagtail",
+        "language": "python",
+        "files_scanned": 980,
+        "parse_failures": 0,
+        "n_candidates": 29,
+        "error": null
+      },
+      {
+        "repo": "netbox-community/netbox",
+        "language": "python",
+        "files_scanned": 937,
+        "parse_failures": 0,
+        "n_candidates": 19,
+        "error": null
+      },
+      {
+        "repo": "getredash/redash",
+        "language": "python",
+        "files_scanned": 263,
+        "parse_failures": 0,
+        "n_candidates": 0,
+        "error": null
+      },
+      {
+        "repo": "apache/superset",
+        "language": "python",
+        "files_scanned": 2028,
+        "parse_failures": 0,
+        "n_candidates": 34,
+        "error": null
+      },
+      {
+        "repo": "cookiecutter/cookiecutter-django",
+        "language": "python",
+        "files_scanned": 11,
+        "parse_failures": 0,
+        "n_candidates": 0,
+        "error": null
+      },
+      {
+        "repo": "fastapi-practices/fastapi-best-architecture",
+        "language": "python",
+        "files_scanned": 299,
+        "parse_failures": 0,
+        "n_candidates": 9,
+        "error": null
+      },
+      {
+        "repo": "grillazz/fastapi-sqlalchemy-asyncpg",
+        "language": "python",
+        "files_scanned": 61,
+        "parse_failures": 0,
+        "n_candidates": 1,
+        "error": null
+      },
+      {
+        "repo": "pallets-eco/flask-admin",
+        "language": "python",
+        "files_scanned": 168,
+        "parse_failures": 0,
+        "n_candidates": 1,
+        "error": null
+      },
+      {
+        "repo": "brocoders/nestjs-boilerplate",
+        "language": "typescript",
+        "files_scanned": 187,
+        "parse_failures": 0,
+        "n_candidates": 0,
+        "error": null
+      },
+      {
+        "repo": "wenqiyun/nest-admin",
+        "language": "typescript",
+        "files_scanned": 122,
+        "parse_failures": 0,
+        "n_candidates": 21,
+        "error": null
+      },
+      {
+        "repo": "notiz-dev/nestjs-prisma-starter",
+        "language": "typescript",
+        "files_scanned": 49,
+        "parse_failures": 0,
+        "n_candidates": 0,
+        "error": null
+      },
+      {
+        "repo": "gothinkster/node-express-prisma-v1-official-app",
+        "language": "typescript",
+        "files_scanned": 29,
+        "parse_failures": 0,
+        "n_candidates": 0,
+        "error": null
+      },
+      {
+        "repo": "mkosir/typeorm-express-typescript",
+        "language": "typescript",
+        "files_scanned": 44,
+        "parse_failures": 0,
+        "n_candidates": 0,
+        "error": null
+      },
+      {
+        "repo": "NarHakobyan/awesome-nest-boilerplate",
+        "language": "typescript",
+        "files_scanned": 103,
+        "parse_failures": 0,
+        "n_candidates": 1,
+        "error": null
+      },
+      {
+        "repo": "samchon/shopping-backend",
+        "language": "typescript",
+        "files_scanned": 553,
+        "parse_failures": 0,
+        "n_candidates": 0,
+        "error": null
+      },
+      {
+        "repo": "payloadcms/payload",
+        "language": "typescript",
+        "files_scanned": 6757,
+        "parse_failures": 0,
+        "n_candidates": 2,
+        "error": null
+      },
+      {
+        "repo": "hasura/graphql-engine",
+        "language": "typescript",
+        "files_scanned": 3530,
+        "parse_failures": 0,
+        "n_candidates": 0,
+        "error": null
+      },
+      {
+        "repo": "calcom/cal.diy",
+        "language": "typescript",
+        "files_scanned": 5007,
+        "parse_failures": 0,
+        "n_candidates": 26,
+        "error": null
+      },
+      {
+        "repo": "awesto/django-shop",
+        "language": "python",
+        "files_scanned": 149,
+        "parse_failures": 0,
+        "n_candidates": 4,
+        "error": null
+      },
+      {
+        "repo": "etianen/django-reversion",
+        "language": "python",
+        "files_scanned": 34,
+        "parse_failures": 0,
+        "n_candidates": 3,
+        "error": null
+      },
+      {
+        "repo": "django-helpdesk/django-helpdesk",
+        "language": "python",
+        "files_scanned": 87,
+        "parse_failures": 0,
+        "n_candidates": 0,
+        "error": null
+      },
+      {
+        "repo": "Fantomas42/django-blog-zinnia",
+        "language": "python",
+        "files_scanned": 138,
+        "parse_failures": 0,
+        "n_candidates": 0,
+        "error": null
+      },
+      {
+        "repo": "openwisp/openwisp-users",
+        "language": "python",
+        "files_scanned": 78,
+        "parse_failures": 0,
+        "n_candidates": 3,
+        "error": null
+      },
+      {
+        "repo": "pinax/django-user-accounts",
+        "language": "python",
+        "files_scanned": 40,
+        "parse_failures": 0,
+        "n_candidates": 1,
+        "error": null
+      },
+      {
+        "repo": "jazzband/django-two-factor-auth",
+        "language": "python",
+        "files_scanned": 103,
+        "parse_failures": 0,
+        "n_candidates": 0,
+        "error": null
+      },
+      {
+        "repo": "mozilla/kitsune",
+        "language": "python",
+        "files_scanned": 807,
+        "parse_failures": 0,
+        "n_candidates": 11,
+        "error": null
+      }
+    ]
+  },
+  "mix": {
+    "repos": [
+      {
+        "repo": "saleor/saleor",
+        "sha": "e3f3b439ca8ff38be297de305227791e6c85adb8",
+        "license": "bsd-3-clause",
+        "language": "Python",
+        "framework": "django",
+        "domain": "ecommerce",
+        "candidates": 189
+      },
+      {
+        "repo": "django-oscar/django-oscar",
+        "sha": "87d6cd37c3a4005abbf894383c154145d072949b",
+        "license": "bsd-3-clause",
+        "language": "Python",
+        "framework": "django",
+        "domain": "ecommerce",
+        "candidates": 10
+      },
+      {
+        "repo": "mozilla/addons-server",
+        "sha": "6e575970d163ddb37452091f7fdc204c382e47ff",
+        "license": "bsd-3-clause",
+        "language": "Python",
+        "framework": "django",
+        "domain": "marketplace",
+        "candidates": 22
+      },
+      {
+        "repo": "wagtail/wagtail",
+        "sha": "b44fb68b293b51b485c66bbf5cd5e54e70f191bc",
+        "license": "bsd-3-clause",
+        "language": "Python",
+        "framework": "django",
+        "domain": "cms",
+        "candidates": 29
+      },
+      {
+        "repo": "netbox-community/netbox",
+        "sha": "ba5018a3b41fd56afa9ade886861e241d12793bd",
+        "license": "apache-2.0",
+        "language": "Python",
+        "framework": "django",
+        "domain": "infra",
+        "candidates": 19
+      },
+      {
+        "repo": "getredash/redash",
+        "sha": "9e66f81673c482d9ae6c425afe009644114605d0",
+        "license": "bsd-2-clause",
+        "language": "Python",
+        "framework": "sqlalchemy",
+        "domain": "analytics",
+        "candidates": 0
+      },
+      {
+        "repo": "apache/superset",
+        "sha": "e1ffa53d9b4926f2ac7fe8c83c5f890fd621f3c8",
+        "license": "apache-2.0",
+        "language": "Python",
+        "framework": "sqlalchemy",
+        "domain": "analytics",
+        "candidates": 34
+      },
+      {
+        "repo": "cookiecutter/cookiecutter-django",
+        "sha": "bdc6a843a98841d2215041d3aeff8edf0296c157",
+        "license": "bsd-3-clause",
+        "language": "Python",
+        "framework": "django",
+        "domain": "template",
+        "candidates": 0
+      },
+      {
+        "repo": "fastapi-practices/fastapi-best-architecture",
+        "sha": "8e5c3798531db5616e553a572a1dfa72719a1759",
+        "license": "mit",
+        "language": "Python",
+        "framework": "sqlalchemy",
+        "domain": "api",
+        "candidates": 9
+      },
+      {
+        "repo": "grillazz/fastapi-sqlalchemy-asyncpg",
+        "sha": "13186a7af68aa15309f05450d57c885018e95e7a",
+        "license": "mit",
+        "language": "Python",
+        "framework": "sqlalchemy",
+        "domain": "api",
+        "candidates": 1
+      },
+      {
+        "repo": "pallets-eco/flask-admin",
+        "sha": "4c24e9ad6c9a60a9ac34e3b08ca07c3c70ca181f",
+        "license": "bsd-3-clause",
+        "language": "Python",
+        "framework": "sqlalchemy",
+        "domain": "admin",
+        "candidates": 1
+      },
+      {
+        "repo": "brocoders/nestjs-boilerplate",
+        "sha": "549cc37a3925ab87a4e61b45efb3b86d2d8e234e",
+        "license": "mit",
+        "language": "TypeScript",
+        "framework": "typeorm",
+        "domain": "api",
+        "candidates": 0
+      },
+      {
+        "repo": "wenqiyun/nest-admin",
+        "sha": "5ffff670a70400ee205035b0df932b9f668ed72f",
+        "license": "mit",
+        "language": "TypeScript",
+        "framework": "typeorm",
+        "domain": "admin",
+        "candidates": 21
+      },
+      {
+        "repo": "notiz-dev/nestjs-prisma-starter",
+        "sha": "225e5a906865df237a681c1ad228a3ecf2909326",
+        "license": "mit",
+        "language": "TypeScript",
+        "framework": "prisma",
+        "domain": "api",
+        "candidates": 0
+      },
+      {
+        "repo": "gothinkster/node-express-prisma-v1-official-app",
+        "sha": "6ac99ea5aeadc4e001dd4d6933c2e269f878a969",
+        "license": "mit",
+        "language": "TypeScript",
+        "framework": "prisma",
+        "domain": "api",
+        "candidates": 0
+      },
+      {
+        "repo": "mkosir/typeorm-express-typescript",
+        "sha": "117f6647c5aabf97b5d40af060106230a103c714",
+        "license": "mit",
+        "language": "TypeScript",
+        "framework": "typeorm",
+        "domain": "api",
+        "candidates": 0
+      },
+      {
+        "repo": "NarHakobyan/awesome-nest-boilerplate",
+        "sha": "8f1c0a8cded54a198ddbc23922aa755922d2b155",
+        "license": "mit",
+        "language": "TypeScript",
+        "framework": "typeorm",
+        "domain": "api",
+        "candidates": 1
+      },
+      {
+        "repo": "samchon/shopping-backend",
+        "sha": "3a11cedf634ccc312a8f49f3917dc87cb908972f",
+        "license": "mit",
+        "language": "TypeScript",
+        "framework": "prisma",
+        "domain": "ecommerce",
+        "candidates": 0
+      },
+      {
+        "repo": "payloadcms/payload",
+        "sha": "f47e78924371a03a41cbbcbbf2b05b4a92803689",
+        "license": "mit",
+        "language": "TypeScript",
+        "framework": "other",
+        "domain": "cms",
+        "candidates": 2
+      },
+      {
+        "repo": "hasura/graphql-engine",
+        "sha": "f824d4d19aa1e2acdf403ecdcc66e4ae1160eab2",
+        "license": "apache-2.0",
+        "language": "TypeScript",
+        "framework": "other",
+        "domain": "api",
+        "candidates": 0
+      },
+      {
+        "repo": "calcom/cal.diy",
+        "sha": "3894f37e14eae5082770f35ff1fde72110c0e6b6",
+        "license": "mit",
+        "language": "TypeScript",
+        "framework": "prisma",
+        "domain": "scheduling",
+        "candidates": 26
+      },
+      {
+        "repo": "awesto/django-shop",
+        "sha": "13d9a77aff7eede74a5f363c1d540e005d88dbcd",
+        "license": "bsd-3-clause",
+        "language": "Python",
+        "framework": "django",
+        "domain": "ecommerce",
+        "candidates": 4
+      },
+      {
+        "repo": "etianen/django-reversion",
+        "sha": "cc6d5b96c683a4a637321e00db8649728ce26e3c",
+        "license": "bsd-3-clause",
+        "language": "Python",
+        "framework": "django",
+        "domain": "devtools",
+        "candidates": 3
+      },
+      {
+        "repo": "django-helpdesk/django-helpdesk",
+        "sha": "4c83753e2dd78fcdbfba5a847664c09f2cb4556d",
+        "license": "bsd-3-clause",
+        "language": "Python",
+        "framework": "django",
+        "domain": "support",
+        "candidates": 0
+      },
+      {
+        "repo": "Fantomas42/django-blog-zinnia",
+        "sha": "881101a9d1d455b2fc581d6f4ae0947cdd8126c6",
+        "license": "bsd-3-clause",
+        "language": "Python",
+        "framework": "django",
+        "domain": "cms",
+        "candidates": 0
+      },
+      {
+        "repo": "openwisp/openwisp-users",
+        "sha": "3b6653d8593a1bf3eaa9bbfec7cc963aee9c1b70",
+        "license": "bsd-3-clause",
+        "language": "Python",
+        "framework": "django",
+        "domain": "infra",
+        "candidates": 3
+      },
+      {
+        "repo": "pinax/django-user-accounts",
+        "sha": "2365a3ee302be783e6a17878ba1286b0367256cc",
+        "license": "mit",
+        "language": "Python",
+        "framework": "django",
+        "domain": "auth",
+        "candidates": 1
+      },
+      {
+        "repo": "jazzband/django-two-factor-auth",
+        "sha": "91f528cd220d70a4ff332e9786bc212e2713c012",
+        "license": "mit",
+        "language": "Python",
+        "framework": "django",
+        "domain": "auth",
+        "candidates": 0
+      },
+      {
+        "repo": "mozilla/kitsune",
+        "sha": "d3877542c7b4b4a5fdd5ba3275fd8a9464ecc36e",
+        "license": "bsd-3-clause",
+        "language": "Python",
+        "framework": "django",
+        "domain": "support",
+        "candidates": 11
+      }
+    ],
+    "by_framework": {
+      "django": 291,
+      "sqlalchemy": 45,
+      "typeorm": 22,
+      "other": 2,
+      "prisma": 26
+    },
+    "by_domain": {
+      "ecommerce": 203,
+      "marketplace": 22,
+      "cms": 31,
+      "infra": 22,
+      "analytics": 34,
+      "api": 11,
+      "admin": 22,
+      "scheduling": 26,
+      "devtools": 3,
+      "auth": 1,
+      "support": 11
+    },
+    "by_language": {
+      "python": 336,
+      "typescript": 50
+    }
+  },
+  "metrics": {
+    "n_candidates": 386,
+    "shape_compatible": 20,
+    "shape_compatible_share": 0.0518,
+    "near_miss_histogram": {
+      "0": 20,
+      "1": 64,
+      "2": 80,
+      "3": 65,
+      "4": 55,
+      "5": 47,
+      "6": 31,
+      "7": 14,
+      "8": 9,
+      "9": 1
+    },
+    "guard_shape_split": {
+      "mid_body_branch": 253,
+      "none": 108,
+      "precondition": 25
+    },
+    "blocking_frequency": {
+      "branching_divergent": 253,
+      "optional_null": 212,
+      "set_query": 174,
+      "iteration": 143,
+      "exception_control": 108,
+      "string_manip": 68,
+      "bulk_ops": 61,
+      "async_concurrency": 60,
+      "raw_sql": 39,
+      "locking": 36,
+      "time": 30,
+      "external_io": 28,
+      "aggregate_join": 27
+    },
+    "marginal_unlock_curve": [
+      {
+        "k": 1,
+        "constructs": [
+          "async_concurrency"
+        ],
+        "unlocks": 25,
+        "share": 0.0648
+      },
+      {
+        "k": 1,
+        "constructs": [
+          "set_query"
+        ],
+        "unlocks": 16,
+        "share": 0.0415
+      },
+      {
+        "k": 1,
+        "constructs": [
+          "branching_divergent"
+        ],
+        "unlocks": 10,
+        "share": 0.0259
+      },
+      {
+        "k": 1,
+        "constructs": [
+          "raw_sql"
+        ],
+        "unlocks": 5,
+        "share": 0.013
+      },
+      {
+        "k": 1,
+        "constructs": [
+          "optional_null"
+        ],
+        "unlocks": 4,
+        "share": 0.0104
+      },
+      {
+        "k": 1,
+        "constructs": [
+          "iteration"
+        ],
+        "unlocks": 2,
+        "share": 0.0052
+      },
+      {
+        "k": 1,
+        "constructs": [
+          "bulk_ops"
+        ],
+        "unlocks": 1,
+        "share": 0.0026
+      },
+      {
+        "k": 1,
+        "constructs": [
+          "exception_control"
+        ],
+        "unlocks": 1,
+        "share": 0.0026
+      },
+      {
+        "k": 2,
+        "constructs": [
+          "branching_divergent",
+          "optional_null"
+        ],
+        "unlocks": 33,
+        "share": 0.0855
+      },
+      {
+        "k": 2,
+        "constructs": [
+          "raw_sql",
+          "set_query"
+        ],
+        "unlocks": 5,
+        "share": 0.013
+      },
+      {
+        "k": 2,
+        "constructs": [
+          "async_concurrency",
+          "branching_divergent"
+        ],
+        "unlocks": 4,
+        "share": 0.0104
+      },
+      {
+        "k": 2,
+        "constructs": [
+          "iteration",
+          "set_query"
+        ],
+        "unlocks": 4,
+        "share": 0.0104
+      },
+      {
+        "k": 2,
+        "constructs": [
+          "optional_null",
+          "set_query"
+        ],
+        "unlocks": 4,
+        "share": 0.0104
+      },
+      {
+        "k": 2,
+        "constructs": [
+          "raw_sql",
+          "string_manip"
+        ],
+        "unlocks": 4,
+        "share": 0.0104
+      },
+      {
+        "k": 2,
+        "constructs": [
+          "branching_divergent",
+          "exception_control"
+        ],
+        "unlocks": 3,
+        "share": 0.0078
+      },
+      {
+        "k": 2,
+        "constructs": [
+          "branching_divergent",
+          "set_query"
+        ],
+        "unlocks": 3,
+        "share": 0.0078
+      },
+      {
+        "k": 2,
+        "constructs": [
+          "iteration",
+          "optional_null"
+        ],
+        "unlocks": 3,
+        "share": 0.0078
+      },
+      {
+        "k": 2,
+        "constructs": [
+          "async_concurrency",
+          "external_io"
+        ],
+        "unlocks": 2,
+        "share": 0.0052
+      },
+      {
+        "k": 2,
+        "constructs": [
+          "async_concurrency",
+          "time"
+        ],
+        "unlocks": 2,
+        "share": 0.0052
+      },
+      {
+        "k": 2,
+        "constructs": [
+          "exception_control",
+          "optional_null"
+        ],
+        "unlocks": 2,
+        "share": 0.0052
+      },
+      {
+        "k": 2,
+        "constructs": [
+          "locking",
+          "set_query"
+        ],
+        "unlocks": 2,
+        "share": 0.0052
+      },
+      {
+        "k": 2,
+        "constructs": [
+          "optional_null",
+          "raw_sql"
+        ],
+        "unlocks": 2,
+        "share": 0.0052
+      },
+      {
+        "k": 2,
+        "constructs": [
+          "async_concurrency",
+          "bulk_ops"
+        ],
+        "unlocks": 1,
+        "share": 0.0026
+      },
+      {
+        "k": 3,
+        "constructs": [
+          "branching_divergent",
+          "exception_control",
+          "optional_null"
+        ],
+        "unlocks": 13,
+        "share": 0.0337
+      },
+      {
+        "k": 3,
+        "constructs": [
+          "branching_divergent",
+          "iteration",
+          "optional_null"
+        ],
+        "unlocks": 8,
+        "share": 0.0207
+      },
+      {
+        "k": 3,
+        "constructs": [
+          "branching_divergent",
+          "iteration",
+          "set_query"
+        ],
+        "unlocks": 5,
+        "share": 0.013
+      },
+      {
+        "k": 3,
+        "constructs": [
+          "branching_divergent",
+          "optional_null",
+          "set_query"
+        ],
+        "unlocks": 5,
+        "share": 0.013
+      },
+      {
+        "k": 3,
+        "constructs": [
+          "iteration",
+          "optional_null",
+          "set_query"
+        ],
+        "unlocks": 4,
+        "share": 0.0104
+      },
+      {
+        "k": 3,
+        "constructs": [
+          "async_concurrency",
+          "branching_divergent",
+          "bulk_ops"
+        ],
+        "unlocks": 3,
+        "share": 0.0078
+      },
+      {
+        "k": 3,
+        "constructs": [
+          "bulk_ops",
+          "iteration",
+          "set_query"
+        ],
+        "unlocks": 3,
+        "share": 0.0078
+      },
+      {
+        "k": 3,
+        "constructs": [
+          "async_concurrency",
+          "branching_divergent",
+          "optional_null"
+        ],
+        "unlocks": 2,
+        "share": 0.0052
+      },
+      {
+        "k": 3,
+        "constructs": [
+          "async_concurrency",
+          "bulk_ops",
+          "time"
+        ],
+        "unlocks": 2,
+        "share": 0.0052
+      },
+      {
+        "k": 3,
+        "constructs": [
+          "branching_divergent",
+          "exception_control",
+          "time"
+        ],
+        "unlocks": 2,
+        "share": 0.0052
+      },
+      {
+        "k": 3,
+        "constructs": [
+          "branching_divergent",
+          "locking",
+          "optional_null"
+        ],
+        "unlocks": 2,
+        "share": 0.0052
+      },
+      {
+        "k": 3,
+        "constructs": [
+          "async_concurrency",
+          "branching_divergent",
+          "exception_control"
+        ],
+        "unlocks": 1,
+        "share": 0.0026
+      },
+      {
+        "k": 3,
+        "constructs": [
+          "async_concurrency",
+          "exception_control",
+          "string_manip"
+        ],
+        "unlocks": 1,
+        "share": 0.0026
+      },
+      {
+        "k": 3,
+        "constructs": [
+          "branching_divergent",
+          "bulk_ops",
+          "iteration"
+        ],
+        "unlocks": 1,
+        "share": 0.0026
+      },
+      {
+        "k": 3,
+        "constructs": [
+          "branching_divergent",
+          "exception_control",
+          "string_manip"
+        ],
+        "unlocks": 1,
+        "share": 0.0026
+      }
+    ],
+    "top5_singles": [
+      {
+        "k": 1,
+        "constructs": [
+          "async_concurrency"
+        ],
+        "unlocks": 25,
+        "share": 0.0648
+      },
+      {
+        "k": 1,
+        "constructs": [
+          "set_query"
+        ],
+        "unlocks": 16,
+        "share": 0.0415
+      },
+      {
+        "k": 1,
+        "constructs": [
+          "branching_divergent"
+        ],
+        "unlocks": 10,
+        "share": 0.0259
+      },
+      {
+        "k": 1,
+        "constructs": [
+          "raw_sql"
+        ],
+        "unlocks": 5,
+        "share": 0.013
+      },
+      {
+        "k": 1,
+        "constructs": [
+          "optional_null"
+        ],
+        "unlocks": 4,
+        "share": 0.0104
+      }
+    ]
+  },
+  "ground_truth": {
+    "n": 33,
+    "tp": 24,
+    "fp": 1,
+    "tn": 8,
+    "fn": 0,
+    "precision": 0.96,
+    "recall": 1.0
+  },
+  "ground_truth_details": [
+    {
+      "candidate_id": "ab7980f4f7e8259d",
+      "predicted": true,
+      "actual": true,
+      "notes": "verified: explicit txn boundary + durable write"
+    },
+    {
+      "candidate_id": "04fd7044c88dabef",
+      "predicted": true,
+      "actual": true,
+      "notes": "verified: explicit txn boundary + durable write"
+    },
+    {
+      "candidate_id": "fb35688e7cb7b11d",
+      "predicted": true,
+      "actual": true,
+      "notes": "verified: explicit txn boundary + durable write"
+    },
+    {
+      "candidate_id": "e388b718924f954a",
+      "predicted": true,
+      "actual": true,
+      "notes": "verified: explicit txn boundary + durable write"
+    },
+    {
+      "candidate_id": "187168b0d5c380f7",
+      "predicted": true,
+      "actual": true,
+      "notes": "verified: explicit txn boundary + durable write"
+    },
+    {
+      "candidate_id": "cab1aa05e4b85d0d",
+      "predicted": true,
+      "actual": false,
+      "notes": "FALSE POSITIVE: connect() assigns beginTransaction / uses deleteMany in monkeypatch; not a txn-scoped domain mutator"
+    },
+    {
+      "candidate_id": "17d73d852724c891",
+      "predicted": true,
+      "actual": true,
+      "notes": "verified: explicit txn boundary + durable write"
+    },
+    {
+      "candidate_id": "ca8299085928695c",
+      "predicted": true,
+      "actual": true,
+      "notes": "verified: explicit txn boundary + durable write"
+    },
+    {
+      "candidate_id": "b5bcacd20b1813b0",
+      "predicted": true,
+      "actual": true,
+      "notes": "verified: explicit txn boundary + durable write"
+    },
+    {
+      "candidate_id": "7a48465b9bbee625",
+      "predicted": true,
+      "actual": true,
+      "notes": "verified: explicit txn boundary + durable write"
+    },
+    {
+      "candidate_id": "0a4d59d6fc4367bb",
+      "predicted": true,
+      "actual": true,
+      "notes": "verified: explicit txn boundary + durable write"
+    },
+    {
+      "candidate_id": "16631c24c20143a6",
+      "predicted": true,
+      "actual": true,
+      "notes": "verified: explicit txn boundary + durable write"
+    },
+    {
+      "candidate_id": "5cbdc9110ce5bf98",
+      "predicted": true,
+      "actual": true,
+      "notes": "verified: explicit txn boundary + durable write"
+    },
+    {
+      "candidate_id": "83c560d00b86cac3",
+      "predicted": true,
+      "actual": true,
+      "notes": "verified: explicit txn boundary + durable write"
+    },
+    {
+      "candidate_id": "7277239d4347f6cd",
+      "predicted": true,
+      "actual": true,
+      "notes": "verified: explicit txn boundary + durable write"
+    },
+    {
+      "candidate_id": "6eaf4e17e0201388",
+      "predicted": true,
+      "actual": true,
+      "notes": "verified: explicit txn boundary + durable write"
+    },
+    {
+      "candidate_id": "28b9f2475e27e6fb",
+      "predicted": true,
+      "actual": true,
+      "notes": "verified: explicit txn boundary + durable write"
+    },
+    {
+      "candidate_id": "52f92e25161ea3e6",
+      "predicted": true,
+      "actual": true,
+      "notes": "verified: explicit txn boundary + durable write"
+    },
+    {
+      "candidate_id": "b1ffa392effab9d0",
+      "predicted": true,
+      "actual": true,
+      "notes": "verified: explicit txn boundary + durable write"
+    },
+    {
+      "candidate_id": "96e72573d37b4ebb",
+      "predicted": true,
+      "actual": true,
+      "notes": "verified: explicit txn boundary + durable write"
+    },
+    {
+      "candidate_id": "5d933682bd2577cc",
+      "predicted": true,
+      "actual": true,
+      "notes": "verified: explicit txn boundary + durable write"
+    },
+    {
+      "candidate_id": "7f3926f15de54381",
+      "predicted": true,
+      "actual": true,
+      "notes": "verified: explicit txn boundary + durable write"
+    },
+    {
+      "candidate_id": "276aa31c9d88c4f1",
+      "predicted": true,
+      "actual": true,
+      "notes": "verified: explicit txn boundary + durable write"
+    },
+    {
+      "candidate_id": "5a29018ecc4a879f",
+      "predicted": true,
+      "actual": true,
+      "notes": "verified: explicit txn boundary + durable write"
+    },
+    {
+      "candidate_id": "8019746fa0fded69",
+      "predicted": true,
+      "actual": true,
+      "notes": "verified: explicit txn boundary + durable write"
+    },
+    {
+      "candidate_id": "09ce238241a96b1a",
+      "predicted": false,
+      "actual": false,
+      "notes": "read-only helper"
+    },
+    {
+      "candidate_id": "11a637715e064929",
+      "predicted": false,
+      "actual": false,
+      "notes": "no durable write"
+    },
+    {
+      "candidate_id": "4c1bd68188a24b36",
+      "predicted": false,
+      "actual": false,
+      "notes": "pure util"
+    },
+    {
+      "candidate_id": "d6dc4833ee88c442",
+      "predicted": false,
+      "actual": false,
+      "notes": "IndexedDB, not SQL txn"
+    },
+    {
+      "candidate_id": "fb81263fb435578f",
+      "predicted": false,
+      "actual": false,
+      "notes": "read-only finder"
+    },
+    {
+      "candidate_id": "c694af389d738e17",
+      "predicted": false,
+      "actual": false,
+      "notes": "no writes"
+    },
+    {
+      "candidate_id": "73aef5d180ab9c82",
+      "predicted": false,
+      "actual": false,
+      "notes": "read-only"
+    },
+    {
+      "candidate_id": "51cac8f282c5f4b4",
+      "predicted": false,
+      "actual": false,
+      "notes": "no writes"
+    }
+  ],
+  "limits": [
+    "Detectors are heuristic AST/shape matchers, not semantic analyzers.",
+    "Branching is conservatively classified as mid_body_branch; some are pure preconditions.",
+    "Framework coverage is stratified but not a random sample of GitHub.",
+    "ORM write-method names are allowlisted; unusual APIs are under-counted.",
+    "No .lx is generated; shape_compatible \u2260 proven liftable."
+  ]
+}

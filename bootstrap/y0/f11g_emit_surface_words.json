@@ -1,0 +1,8 @@
+{
+  "wedge": "closed_loop_wedge_f11e.ly",
+  "magic": 11012,
+  "n_store": 1,
+  "n_entity": 1,
+  "surface": [6, 9, 6, 2, 3, 7, 5, 3],
+  "emit_surface_words": [11012, 1, 1, 6, 9, 6, 2, 3, 7, 5, 3]
+}

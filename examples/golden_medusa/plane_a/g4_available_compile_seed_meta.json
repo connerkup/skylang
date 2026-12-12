@@ -1,0 +1,12 @@
+{
+  "kind": "golden-medusa-g4-available-compile-seed",
+  "source": "bootstrap/y0/y0_elf_gen.ly + examples/golden_medusa/plane_a/available_call2_insn_words.json",
+  "host_arch": "aarch64",
+  "bytes": 3145848,
+  "subject_slot": 200000,
+  "word_count": 59,
+  "words_sha256": "095396c1d1a2dc49d20c5104e1577cdaeae070f1c65e3f959aef8af987faab19",
+  "entry_fid": 1,
+  "eval": 42,
+  "honesty": "Host module pipeline + parse_clay + aot_compiler built this ELF once. Native main compiles sealed available Call2 words to an eval-42 product ELF on stdout. Not Floor 11 densify / not golden.lx on machine path / not Medusa parity."
+}

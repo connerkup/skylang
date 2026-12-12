@@ -1,0 +1,259 @@
+{
+  "required_gap_kinds": [
+    "cart_surface_area",
+    "order_module"
+  ],
+  "closed_gaps": [
+    {
+      "kind": "reservation_line_link",
+      "closed_at": "2026-08-17",
+      "note": "Reservation.cartLineId persisted; maps Medusa ReservationItem.line_item_id"
+    },
+    {
+      "kind": "backorder_flag",
+      "closed_at": "2026-08-17",
+      "note": "Variant/Reservation.allowBackorder Int(0|1) mapped; INSUFFICIENT_AVAILABLE still fail-closed (behavioral soft-OR held \u2014 proof gate)"
+    },
+    {
+      "kind": "inventory_item_indirection",
+      "closed_at": "2026-08-17",
+      "note": "InventoryLevel.inventoryItemId \u2192 InventoryItem.variantId (Medusa item indirection)"
+    },
+    {
+      "kind": "location_model",
+      "closed_at": "2026-08-17",
+      "note": "StockLocation entity; ReserveStock resolves InventoryLevel.locationId"
+    },
+    {
+      "kind": "soft_delete",
+      "closed_at": "2026-08-17",
+      "note": "Variant.deleted Int(0|1); ReserveStock rejects deleted variants (thin deleted_at)"
+    },
+    {
+      "kind": "metadata_json",
+      "closed_at": "2026-08-17",
+      "note": "metadata: String on InventoryLevel + Reservation (thin JSON stand-in)"
+    },
+    {
+      "kind": "money_bignumber",
+      "closed_at": "2026-08-17",
+      "note": "Currency (money) already in tower; Quantity landed for Medusa bigNumber stock counts — golden.lx uses Quantity for stocked/reserved/line qty"
+    }
+  ],
+  "gap_templates": {
+    "order_module": "Expressiveness: pinned order module vs reserve-only spine — Order/OrderLineItem oracle models vendored; needs Order/placement vocabulary Loom can say and emit/seal honestly for 1-1.",
+    "cart_surface_area": "Expressiveness: Medusa LineItem (unit_price, tax, adjustments, snapshots) vs CartLine qty+variant — needs richer Loom entity/contract surface for 1-1.",
+    "reservation_line_link": "Spine: Medusa ReservationItem.line_item_id is nullable text; golden ReserveStock takes cartLineId as arg but Reservation entity has no line link field.",
+    "metadata_json": "Spine: Medusa metadata JSON on levels/reservations/lines; omitted in golden.lx.",
+    "backorder_flag": "Spine: Medusa allow_backorder on reservation/variant; golden fail-closes on insufficient available only.",
+    "money_bignumber": "Expressiveness (closed): Medusa bigNumber — Currency covers money; Quantity covers exact stock counts beyond Int.",
+    "location_model": "Spine: Medusa InventoryLevel.location_id + stock-location module; golden uses UUID locationId without StockLocation entity.",
+    "soft_delete": "Spine: Medusa models use soft-delete indexes (deleted_at); Loom entities have no soft-delete.",
+    "inventory_item_indirection": "Spine: Medusa levels belong to InventoryItem; golden attaches variantId on InventoryLevel directly."
+  },
+  "field_inventory": {
+    "enabled": true,
+    "ignore_fields": ["id"],
+    "note": "Auto-extract every model.* field from pin oracle files; compare to golden.lx (schema-model diff only)."
+  },
+  "field_probes": [],
+  "gap_classes": {
+    "spine": "Thin Loom missing a mappable Medusa detail the current language can already say (autofab apply/SDK).",
+    "expressiveness": "SkyLang/Loom not yet expressive enough for an honest 1-1 of this Medusa detail; closing needs language/emitter (and maybe Plane A) growth — not only golden.lx patches. Aspiration: recreate Medusa-class kernels 1-1.",
+    "probe": "Informational unmapped oracle field needles from scout probes."
+  },
+  "gap_kind_class": {
+    "money_bignumber": "expressiveness",
+    "cart_surface_area": "expressiveness",
+    "order_module": "expressiveness",
+    "location_model": "spine",
+    "soft_delete": "spine",
+    "inventory_item_indirection": "spine",
+    "reservation_line_link": "spine",
+    "metadata_json": "spine",
+    "backorder_flag": "spine",
+    "oracle_fields_unmapped": "probe"
+  },
+  "covered_checks": [
+    {
+      "id": "stocked",
+      "oracle": [
+        "inventory",
+        "inventory-level.ts"
+      ],
+      "oracle_token": "stocked_quantity",
+      "loom_token": "stockedQuantity",
+      "detail": "InventoryLevel.stockedQuantity \u2194 stocked_quantity"
+    },
+    {
+      "id": "reserved",
+      "oracle": [
+        "inventory",
+        "inventory-level.ts"
+      ],
+      "oracle_token": "reserved_quantity",
+      "loom_token": "reservedQuantity",
+      "detail": "InventoryLevel.reservedQuantity \u2194 reserved_quantity"
+    },
+    {
+      "id": "available",
+      "oracle": [
+        "inventory",
+        "inventory-level.ts"
+      ],
+      "oracle_token": "available_quantity",
+      "loom_token": "INSUFFICIENT_AVAILABLE",
+      "detail": "available \u2248 stocked - reserved (Medusa computed available_quantity; Loom enforces via ensure, not a stored field)"
+    },
+    {
+      "id": "reservation_qty",
+      "oracle": [
+        "inventory",
+        "reservation-item.ts"
+      ],
+      "oracle_token": "quantity",
+      "loom_token": "entity Reservation",
+      "detail": "Reservation.quantity \u2194 ReservationItem.quantity"
+    },
+    {
+      "id": "cart_qty",
+      "oracle": [
+        "cart",
+        "line-item.ts"
+      ],
+      "oracle_token": "quantity",
+      "loom_token": "entity CartLine",
+      "detail": "CartLine.quantity \u2194 cart LineItem.quantity"
+    },
+    {
+      "id": "variant_sku",
+      "oracle": [
+        "product",
+        "product-variant.ts"
+      ],
+      "oracle_token": "sku",
+      "loom_token": "entity Variant",
+      "detail": "Variant.sku \u2194 ProductVariant.sku"
+    },
+    {
+      "id": "reservation_line",
+      "oracle": [
+        "inventory",
+        "reservation-item.ts"
+      ],
+      "oracle_token": "line_item_id",
+      "loom_token": "cartLineId",
+      "detail": "Reservation.cartLineId \u2194 ReservationItem.line_item_id"
+    },
+    {
+      "id": "variant_backorder",
+      "oracle": [
+        "product",
+        "product-variant.ts"
+      ],
+      "oracle_token": "allow_backorder",
+      "loom_token": "allowBackorder",
+      "detail": "Variant.allowBackorder \u2194 ProductVariant.allow_backorder (fields; bypass held)"
+    },
+    {
+      "id": "reservation_backorder",
+      "oracle": [
+        "inventory",
+        "reservation-item.ts"
+      ],
+      "oracle_token": "allow_backorder",
+      "loom_token": "allowBackorder",
+      "detail": "Reservation.allowBackorder \u2194 ReservationItem.allow_backorder (fields; bypass held)"
+    },
+    {
+      "id": "inventory_item",
+      "oracle": [
+        "inventory",
+        "inventory-item.ts"
+      ],
+      "oracle_token": "InventoryItem",
+      "loom_token": "entity InventoryItem",
+      "detail": "InventoryItem entity \u2194 Medusa InventoryItem module model"
+    },
+    {
+      "id": "level_item_id",
+      "oracle": [
+        "inventory",
+        "inventory-level.ts"
+      ],
+      "oracle_token": "inventory_item",
+      "loom_token": "inventoryItemId",
+      "detail": "InventoryLevel.inventoryItemId \u2194 InventoryLevel.inventory_item"
+    },
+    {
+      "id": "stock_location",
+      "oracle": [
+        "inventory",
+        "inventory-level.ts"
+      ],
+      "oracle_token": "location_id",
+      "loom_token": "entity StockLocation",
+      "detail": "StockLocation + level.locationId \u2194 InventoryLevel.location_id"
+    },
+    {
+      "id": "variant_deleted",
+      "oracle": [
+        "product",
+        "product-variant.ts"
+      ],
+      "oracle_token": "deleted_at",
+      "loom_token": "deleted",
+      "detail": "Variant.deleted \u2194 soft-delete deleted_at posture (thin Int bit)"
+    },
+    {
+      "id": "level_metadata",
+      "oracle": [
+        "inventory",
+        "inventory-level.ts"
+      ],
+      "oracle_token": "metadata",
+      "loom_token": "metadata",
+      "detail": "InventoryLevel.metadata \u2194 oracle metadata (String stand-in for JSON)"
+    },
+    {
+      "id": "reservation_metadata",
+      "oracle": [
+        "inventory",
+        "reservation-item.ts"
+      ],
+      "oracle_token": "metadata",
+      "loom_token": "metadata",
+      "detail": "Reservation.metadata ↔ ReservationItem.metadata (String stand-in)"
+    },
+    {
+      "id": "stock_quantity",
+      "oracle": [
+        "inventory",
+        "inventory-level.ts"
+      ],
+      "oracle_token": "bigNumber",
+      "loom_token": "Quantity",
+      "detail": "InventoryLevel stocked/reserved Quantity ↔ Medusa bigNumber stock counts (Currency covers money)"
+    },
+    {
+      "id": "stock_location_oracle",
+      "oracle": [
+        "stock-location",
+        "stock-location.ts"
+      ],
+      "oracle_token": "StockLocation",
+      "loom_token": "entity StockLocation",
+      "detail": "StockLocation entity ↔ stock-location module StockLocation model"
+    },
+    {
+      "id": "order_oracle_present",
+      "oracle": [
+        "order",
+        "order.ts"
+      ],
+      "oracle_token": "Order",
+      "loom_token": "ReserveStock",
+      "detail": "Order model oracle vendored (loom still reserve-only — expressiveness hold)"
+    }
+  ]
+}

@@ -1,0 +1,32 @@
+{
+  "ok": true,
+  "builder": "local",
+  "call3": {
+    "name": "y0c_codegen_call3",
+    "ctor_chars": 46941,
+    "subject_words": 31649,
+    "headroom_int16": 1119,
+    "secs_ir": 0.63,
+    "secs_emit": 100.6,
+    "builder": "local",
+    "sha256": "b389826ce86df2dd9486219a92fe75cb11669df48a85ec7c712f914a68335301",
+    "lxb_bytes": 126616,
+    "secs_run": 0.44,
+    "match": true,
+    "got_n": 68,
+    "expect_n": 68,
+    "ok": true
+  },
+  "plant": {
+    "name": "y0c_codegen_plant",
+    "ctor_chars": 46606,
+    "subject_words": 30976,
+    "headroom_int16": 1792,
+    "secs_ir": 0.2,
+    "secs_emit": 94.98,
+    "builder": "local",
+    "sha256": "8d1e7ef657eb7e8452cf3d9e1c1ab43b355776c2eb878b4ba843d8fb053b699e",
+    "lxb_bytes": 123924,
+    "ok": true
+  }
+}

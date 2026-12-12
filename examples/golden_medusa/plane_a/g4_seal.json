@@ -1,0 +1,25 @@
+{
+  "rung": "G4",
+  "plane": "A",
+  "subject": "medusa",
+  "pin": "examples/golden_medusa/pin.json",
+  "critical_command": "ReserveStock",
+  "sealed_joint": "available",
+  "correspondence": {
+    "plane_b": "examples/golden_medusa/golden.lx — ReserveStock ensure (stockedQuantity - reservedQuantity) >= quantity",
+    "plane_a_clay": "examples/golden_medusa/plane_a/available_call2.ly — Call2 Sub(stocked, reserved)",
+    "plane_a_hinge": "examples/golden_medusa/plane_a/reserve_hinge.lx — Floor-11-shaped name only",
+    "fixture": "available(50, 8) → eval 42"
+  },
+  "witness": {
+    "words": "available_call2_insn_words.json",
+    "seed": "g4_available_compile_seed.elf",
+    "path": "named seed OS-exec → product ELF exit 42 (no fresh AOT / no LXBVM)"
+  },
+  "does_not_claim": [
+    "golden.lx through Floor 11 / W / mvp_compile_seed",
+    "Medusa product parity",
+    "Order / Cart / full inventory workflows in ELF",
+    "Forge Z subtract densify (Clay sealed directly)"
+  ]
+}

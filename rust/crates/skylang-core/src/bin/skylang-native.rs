@@ -1,0 +1,233 @@
+//! Unified native Rust CLI (`skylang-native`) for verify-cert, check, parse, lsp, and bench.
+
+use std::env;
+use std::fs;
+use std::process;
+use std::time::Instant;
+
+use skylang_core::constructive::verify_program_constructive;
+use skylang_core::lsp::run_stdio_lsp;
+use skylang_core::parser::parse_source;
+use skylang_core::summary::frontend_summary;
+use skylang_e3::certificate::verify_proof_certificate;
+use skylang_e3::json::{parse_json, to_canonical_json, JsonValue};
+
+fn cmd_verify_cert(args: &[String]) -> i32 {
+    let mut cert_path: Option<String> = None;
+    let mut strict = false;
+    let mut json_out = false;
+    for a in args {
+        match a.as_str() {
+            "--strict-no-oracle" => strict = true,
+            "--json" => json_out = true,
+            _ => cert_path = Some(a.clone()),
+        }
+    }
+    let Some(path) = cert_path else {
+        eprintln!("Usage: skylang-native verify-cert <cert.json> [--strict-no-oracle] [--json]");
+        return 2;
+    };
+    let raw = match fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("failed to read {path}: {e}");
+            return 1;
+        }
+    };
+    let parsed = match parse_json(&raw) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("invalid JSON: {e}");
+            return 1;
+        }
+    };
+    let res = verify_proof_certificate(&parsed, strict, None);
+    if json_out {
+        println!("{}", to_canonical_json(&res.to_json()));
+    } else if res.ok {
+        println!("VERIFY_OK checked={} oracle={}", res.checked_count, res.oracle_count);
+    } else {
+        eprintln!("VERIFY_FAIL {}", res.reason);
+    }
+    if res.ok { 0 } else { 1 }
+}
+
+fn cmd_check(args: &[String]) -> i32 {
+    let mut file_path: Option<String> = None;
+    let mut emit_cert: Option<String> = None;
+    let mut json_out = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => json_out = true,
+            "--emit-cert" => {
+                i += 1;
+                if i < args.len() {
+                    emit_cert = Some(args[i].clone());
+                }
+            }
+            s if !s.starts_with('-') => file_path = Some(s.to_string()),
+            _ => {}
+        }
+        i += 1;
+    }
+    let Some(path) = file_path else {
+        eprintln!("Usage: skylang-native check <file.lx> [--json] [--emit-cert <path>]");
+        return 2;
+    };
+    let src = match fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("failed to read {path}: {e}");
+            return 2;
+        }
+    };
+    match parse_source(&src) {
+        Err(perr) => {
+            if json_out {
+                println!(
+                    "{{\"passed\":false,\"halted\":true,\"diagnostics\":[{{\"code\":{},\"message\":{},\"line\":{},\"col\":{}}}]}}",
+                    to_canonical_json(&JsonValue::Str(perr.code)),
+                    to_canonical_json(&JsonValue::Str(perr.message)),
+                    perr.line,
+                    perr.col
+                );
+            } else {
+                eprintln!("{}:{}:{}: {}", perr.code, perr.line, perr.col, perr.message);
+            }
+            2
+        }
+        Ok(prog) => {
+            let rep = verify_program_constructive(&prog);
+            if let (Some(cert_out), Some(cert)) = (emit_cert, &rep.proof_certificate) {
+                if let Err(e) = fs::write(&cert_out, to_canonical_json(cert)) {
+                    eprintln!("failed to write cert {cert_out}: {e}");
+                    return 2;
+                }
+            }
+            if json_out {
+                println!("{}", to_canonical_json(&rep.to_json()));
+            } else {
+                println!(
+                    "halted={} passed={} obligations={}",
+                    rep.halted, rep.passed, rep.obligations_count
+                );
+                for d in &rep.diagnostics {
+                    println!("  {}: {}", d.code, d.message);
+                }
+            }
+            if rep.passed { 0 } else { 2 }
+        }
+    }
+}
+
+/// `parse <file.lx> --json`: structural summary for the v1.3 parity harness
+/// (`tooling/frontend_parity.py`). On a parse error prints `{"error": {...}}` and exits 2.
+fn cmd_parse(args: &[String]) -> i32 {
+    let Some(path) = args.iter().find(|a| !a.starts_with('-')) else {
+        eprintln!("Usage: skylang-native parse <file.lx> --json [--ir]");
+        return 2;
+    };
+    let src = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("failed to read {path}: {e}");
+            return 2;
+        }
+    };
+    match parse_source(&src) {
+        Ok(prog) => {
+            if args.iter().any(|a| a == "--ir") {
+                // Canonical contract IR (E3 v2 source binding); `null` without a system.
+                let ir = skylang_core::contract_ir::contract_ir(&prog).unwrap_or(JsonValue::Null);
+                println!("{}", to_canonical_json(&ir));
+            } else {
+                println!("{}", to_canonical_json(&frontend_summary(&prog)));
+            }
+            0
+        }
+        Err(perr) => {
+            let mut err = std::collections::BTreeMap::new();
+            err.insert("code".to_string(), JsonValue::Str(perr.code));
+            err.insert("message".to_string(), JsonValue::Str(perr.message));
+            err.insert("line".to_string(), JsonValue::Int(perr.line as i128));
+            err.insert("col".to_string(), JsonValue::Int(perr.col as i128));
+            let mut top = std::collections::BTreeMap::new();
+            top.insert("error".to_string(), JsonValue::Object(err));
+            println!("{}", to_canonical_json(&JsonValue::Object(top)));
+            2
+        }
+    }
+}
+
+fn cmd_bench(args: &[String]) -> i32 {
+    let mut file_path: Option<String> = None;
+    let mut iters: usize = 20;
+    let mut json_out = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => json_out = true,
+            "--iterations" => {
+                i += 1;
+                if i < args.len() {
+                    iters = args[i].parse().unwrap_or(20).max(1);
+                }
+            }
+            s if !s.starts_with('-') => file_path = Some(s.to_string()),
+            _ => {}
+        }
+        i += 1;
+    }
+    let Some(path) = file_path else {
+        eprintln!("Usage: skylang-native bench <file.lx> [--iterations N] [--json]");
+        return 2;
+    };
+    let src = match fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("failed to read {path}: {e}");
+            return 2;
+        }
+    };
+    let mut times_ms = Vec::with_capacity(iters);
+    for _ in 0..iters {
+        let t0 = Instant::now();
+        let prog = parse_source(&src).expect("valid bench file");
+        let rep = verify_program_constructive(&prog);
+        assert!(rep.passed, "bench file must pass E3");
+        times_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    times_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let median = times_ms[times_ms.len() / 2];
+    let min_v = times_ms[0];
+    let max_v = times_ms[times_ms.len() - 1];
+    if json_out {
+        println!(
+            "{{\"iterations\":{iters},\"median_ms\":{median:.4},\"min_ms\":{min_v:.4},\"max_ms\":{max_v:.4}}}"
+        );
+    } else {
+        println!("skylang-native E3 parse+verify ({iters} runs): median={median:.4}ms min={min_v:.4}ms max={max_v:.4}ms");
+    }
+    0
+}
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.is_empty() {
+        eprintln!("Usage: skylang-native <verify-cert|check|parse|lsp|bench> ...");
+        process::exit(2);
+    }
+    let code = match args[0].as_str() {
+        "verify-cert" => cmd_verify_cert(&args[1..]),
+        "check" => cmd_check(&args[1..]),
+        "parse" => cmd_parse(&args[1..]),
+        "lsp" => run_stdio_lsp(),
+        "bench" => cmd_bench(&args[1..]),
+        other => {
+            eprintln!("unknown subcommand: {other}");
+            2
+        }
+    };
+    process::exit(code);
+}
