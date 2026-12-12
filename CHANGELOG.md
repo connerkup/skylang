@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **CLI onboarding DX (`skylang init` & `skylang doctor`):**
+  - Added `skylang init [dir]` (`loom-forge` default template with Forge `.z` + Loom policies/transitions/invariants, plus pure constructive `e3` template) producing projects that pass `skylang check`, `skylang build`, and `skylang verify-cert` out of the box.
+  - Added `skylang doctor` (`--strict`, `--json`) checking Python, Lark, Z3, Node, Rust/Cargo/wasm32, native binaries (`skylang-native`/`skylang-verify`), and PostgreSQL with actionable diagnostics.
 - **E3 v2 Charter item C2 (`ir_non_vacuity`) & E3 v2 checker re-lock:**
   - Bumped Contract IR schema to `skylang.contract_ir.v1.4` with canonical `"relations"` encoding (`[name, entity, [[fk_field, target_entity], ...], predicate_expr]`) across Python (`contract_ir.py`) and Rust (`skylang-core`), verified byte-identical on all 20 examples and multi-file projects.
   - Added pure ground non-vacuity checking (`check_ir_non_vacuity`, `non_vacuity.entity`, `non_vacuity.relation.<name>`) in both `kernel_e3/certificate.py` (873/900 code lines) and `skylang-e3/src/certificate.rs` (1,556/1,600 code lines).

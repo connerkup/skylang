@@ -443,6 +443,39 @@ def _cmd_build(args: argparse.Namespace) -> int:
     return 2 if rep.halted else 0
 
 
+def _cmd_init(args: argparse.Namespace) -> int:
+    from skylang.cli_dx import init_project
+
+    try:
+        res = init_project(
+            args.dir,
+            name=args.name,
+            template=args.template,
+            force=bool(args.force),
+        )
+    except (FileExistsError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(f"initialized {res['system']} ({res['template']}) -> {res['dir']}")
+        for rel in res["files"]:
+            print(f"  created {rel}")
+    return 0
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    from skylang.cli_dx import format_doctor_report, run_doctor
+
+    rep = run_doctor(strict=bool(args.strict))
+    if args.json:
+        print(json.dumps(rep, indent=2))
+    else:
+        print(format_doctor_report(rep))
+    return 0 if rep["ok"] else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="skylang", description="SkyLang compiler, proof cache, lockfile, and workbench"
@@ -568,6 +601,19 @@ def main(argv: list[str] | None = None) -> int:
     lsp_parser.add_argument("--native", action="store_true", help="Delegate to the zero-dependency Rust skylang-native LSP server")
     lsp_parser.set_defaults(func=_cmd_lsp)
 
+    init_parser = sub.add_parser("init", help="Scaffold a verified SkyLang starter project")
+    init_parser.add_argument("dir", type=Path, nargs="?", default=Path("."), help="Target directory (default: current directory)")
+    init_parser.add_argument("--name", default=None, help="System identifier (default: PascalCase directory name)")
+    init_parser.add_argument("--template", choices=["loom-forge", "e3"], default="loom-forge", help="Project template (default: loom-forge)")
+    init_parser.add_argument("--force", action="store_true", help="Overwrite existing scaffold files")
+    init_parser.add_argument("--json", action="store_true", help="Print JSON summary")
+    init_parser.set_defaults(func=_cmd_init)
+
+    doctor_parser = sub.add_parser("doctor", help="Check Python, Z3, Node, Rust/Cargo/wasm32, and PostgreSQL toolchains")
+    doctor_parser.add_argument("--strict", action="store_true", help="Fail if any optional toolchain check is not ok")
+    doctor_parser.add_argument("--json", action="store_true", help="Print JSON diagnostics")
+    doctor_parser.set_defaults(func=_cmd_doctor)
+
     # Back-compat: `skylang path.lx` behaves like compile.
     if argv is None:
         argv = sys.argv[1:]
@@ -585,6 +631,8 @@ def main(argv: list[str] | None = None) -> int:
         "studio",
         "build",
         "lsp",
+        "init",
+        "doctor",
         "-h",
         "--help",
     }:
