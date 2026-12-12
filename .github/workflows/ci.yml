@@ -40,9 +40,10 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
 
-      - name: Cargo test, release + wasm32 build, Academy build & differential parity
+      - name: Cargo test, publish dry-run, release + wasm32 build, Academy build & differential parity
         run: |
           cargo test --manifest-path rust/Cargo.toml --workspace
+          cargo publish --dry-run --manifest-path rust/Cargo.toml --workspace
           cargo build --release --manifest-path rust/Cargo.toml --workspace
           cargo build --release --target wasm32-unknown-unknown --manifest-path rust/Cargo.toml -p skylang-wasm
           npm --prefix academy ci
@@ -132,6 +133,7 @@ jobs:
             tests/test_auditor_m4_z3_trace.py \
             tests/test_project_lockfile_cache.py \
             tests/test_cli_init_doctor.py \
+            tests/test_release_packaging.py \
             tests/test_v09_e3_kernel.py \
             tests/test_e3_v2_budgets.py \
             tests/test_e3_fail_closed_unmodelled.py \
@@ -141,6 +143,10 @@ jobs:
             tests/test_v10_deterministic_collapse.py \
             tests/test_v10_lsp_server.py \
             tests/test_v13_e3_equality_goal.py
+
+      - name: Build Python sdist and wheel
+        run: |
+          python -m build --outdir /tmp/skylang-dist
 
       - name: Run 5-act Laser Forge flagship showcase
         run: |
@@ -180,6 +186,10 @@ jobs:
           npm --prefix studio run typecheck
           npm --prefix studio run build
           npm --prefix editors/vscode run compile
+
+      - name: Package VS Code extension (.vsix)
+        working-directory: editors/vscode
+        run: npx --yes @vscode/vsce package --out /tmp/skylang-vscode.vsix
 
       - name: TypeScript compiler checks, Studio API & transactional Node runtime tests
         run: |

@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Packaging & release automation (`#5`):**
+  - Added `repository.workspace`, `homepage.workspace`, `keywords`, `categories`, and pinned intra-workspace versions on `skylang-e3`, `skylang-core`, and `skylang-wasm` plus `editors/vscode/{LICENSE,.vscodeignore}` so `cargo publish --dry-run --workspace`, `python -m build`, and `@vscode/vsce package` verify continuously in `.github/workflows/ci.yml`.
+  - Added tag-triggered `.github/workflows/release.yml` (PyPI OIDC Trusted Publishing, ordered crates.io upload, VS Code Marketplace upload, GitHub Release assets + `SHA256SUMS.txt`), `tooling/check_release_versions.py`, `docs/RELEASE_PROCESS.md`, and `tests/test_release_packaging.py`.
 - **CLI onboarding DX (`skylang init` & `skylang doctor`):**
   - Added `skylang init [dir]` (`loom-forge` default template with Forge `.z` + Loom policies/transitions/invariants, plus pure constructive `e3` template) producing projects that pass `skylang check`, `skylang build`, and `skylang verify-cert` out of the box.
   - Added `skylang doctor` (`--strict`, `--json`) checking Python, Lark, Z3, Node, Rust/Cargo/wasm32, native binaries (`skylang-native`/`skylang-verify`), and PostgreSQL with actionable diagnostics.

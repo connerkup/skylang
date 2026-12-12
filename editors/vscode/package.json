@@ -78,6 +78,7 @@
     "typescript": "^5.4.0"
   },
   "scripts": {
-    "compile": "tsc -p ./"
+    "compile": "tsc -p ./",
+    "package": "npx --yes @vscode/vsce package --out skylang-vscode.vsix"
   }
 }

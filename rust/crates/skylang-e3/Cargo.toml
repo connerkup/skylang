@@ -3,6 +3,10 @@ name = "skylang-e3"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords = ["verification", "formal-methods", "proof-checker", "zero-dependencies"]
+categories = ["compilers", "mathematics"]
 description = "Zero-dependency constructive proof certificate verifier for SkyLang (E3)."
 
 [[bin]]
