@@ -9,11 +9,16 @@ use skylang_e3::json::{parse_json, to_canonical_json, JsonValue};
 use crate::ast::{Program, Span};
 use crate::constructive::{verify_program_constructive, NativeCheckReport};
 use crate::parser::parse_source;
+use crate::project::{canon_path, load_project_from_disk_with_overrides};
 
 struct DocState {
     uri: String,
     text: String,
+    entry_module: String,
+    own_program: Option<Program>,
     program: Option<Program>,
+    symbol_spans: BTreeMap<String, (String, Span)>,
+    module_disk_paths: BTreeMap<String, PathBuf>,
     report: Option<NativeCheckReport>,
     diagnostics: Vec<JsonValue>,
 }
@@ -61,62 +66,146 @@ fn span_to_range(span: Span) -> JsonValue {
     JsonValue::Object(r)
 }
 
-fn analyze(uri: &str, text: &str) -> DocState {
-    match parse_source(text) {
+fn make_diag(code: String, message: String, span: Span) -> JsonValue {
+    let mut d = BTreeMap::new();
+    d.insert("range".to_string(), span_to_range(span));
+    d.insert("severity".to_string(), JsonValue::Int(1));
+    d.insert("code".to_string(), JsonValue::Str(code));
+    d.insert(
+        "source".to_string(),
+        JsonValue::Str("skylang-native".to_string()),
+    );
+    d.insert("message".to_string(), JsonValue::Str(message));
+    JsonValue::Object(d)
+}
+
+fn diags_from_report(rep: &NativeCheckReport) -> Vec<JsonValue> {
+    rep.diagnostics
+        .iter()
+        .map(|diag| {
+            make_diag(
+                diag.code.clone(),
+                diag.message.clone(),
+                Span {
+                    line: diag.line,
+                    col: diag.col,
+                    end_line: diag.line,
+                    end_col: diag.col + 1,
+                },
+            )
+        })
+        .collect()
+}
+
+fn analyze(uri: &str, text: &str, open_docs: &BTreeMap<String, DocState>) -> DocState {
+    let own_prog = match parse_source(text) {
+        Ok(p) => p,
         Err(perr) => {
-            let mut d = BTreeMap::new();
-            d.insert(
-                "range".to_string(),
-                span_to_range(Span {
+            let d = make_diag(
+                perr.code,
+                perr.message,
+                Span {
                     line: perr.line,
                     col: perr.col,
                     end_line: perr.line,
                     end_col: perr.col + 1,
-                }),
+                },
             );
-            d.insert("severity".to_string(), JsonValue::Int(1));
-            d.insert("code".to_string(), JsonValue::Str(perr.code));
-            d.insert("source".to_string(), JsonValue::Str("skylang-native".to_string()));
-            d.insert("message".to_string(), JsonValue::Str(perr.message));
-            DocState {
+            return DocState {
                 uri: uri.to_string(),
                 text: text.to_string(),
+                entry_module: String::new(),
+                own_program: None,
                 program: None,
+                symbol_spans: BTreeMap::new(),
+                module_disk_paths: BTreeMap::new(),
                 report: None,
-                diagnostics: vec![JsonValue::Object(d)],
+                diagnostics: vec![d],
+            };
+        }
+    };
+
+    if !own_prog.imports.is_empty() {
+        if let Some(doc_path) = uri_to_path(uri) {
+            let mut overrides = BTreeMap::new();
+            for (other_uri, doc) in open_docs {
+                if other_uri != uri {
+                    if let Some(p) = uri_to_path(other_uri) {
+                        overrides.insert(canon_path(&p), doc.text.clone());
+                    }
+                }
+            }
+            overrides.insert(canon_path(&doc_path), text.to_string());
+            let entry_name = doc_path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            match load_project_from_disk_with_overrides(&doc_path, &overrides) {
+                Ok(loaded) => {
+                    let rep = verify_program_constructive(&loaded.program);
+                    let diags = diags_from_report(&rep);
+                    return DocState {
+                        uri: uri.to_string(),
+                        text: text.to_string(),
+                        entry_module: loaded.entry,
+                        own_program: Some(own_prog),
+                        program: Some(loaded.program),
+                        symbol_spans: loaded.symbol_spans,
+                        module_disk_paths: loaded.module_disk_paths,
+                        report: Some(rep),
+                        diagnostics: diags,
+                    };
+                }
+                Err(perr) => {
+                    let in_entry = perr.file.as_deref() == Some(entry_name.as_str());
+                    let span = if in_entry {
+                        Span {
+                            line: perr.line,
+                            col: perr.col,
+                            end_line: perr.line,
+                            end_col: perr.col + 1,
+                        }
+                    } else {
+                        own_prog
+                            .imports
+                            .first()
+                            .map(|(_, s)| *s)
+                            .unwrap_or_else(Span::zero)
+                    };
+                    let msg = match &perr.file {
+                        Some(f) if !in_entry => {
+                            format!("[{f}:{}:{}] {}", perr.line, perr.col, perr.message)
+                        }
+                        _ => perr.message,
+                    };
+                    return DocState {
+                        uri: uri.to_string(),
+                        text: text.to_string(),
+                        entry_module: entry_name,
+                        own_program: Some(own_prog),
+                        program: None,
+                        symbol_spans: BTreeMap::new(),
+                        module_disk_paths: BTreeMap::new(),
+                        report: None,
+                        diagnostics: vec![make_diag(perr.code, msg, span)],
+                    };
+                }
             }
         }
-        Ok(prog) => {
-            let rep = verify_program_constructive(&prog);
-            let diags = rep
-                .diagnostics
-                .iter()
-                .map(|diag| {
-                    let mut d = BTreeMap::new();
-                    d.insert(
-                        "range".to_string(),
-                        span_to_range(Span {
-                            line: diag.line,
-                            col: diag.col,
-                            end_line: diag.line,
-                            end_col: diag.col + 1,
-                        }),
-                    );
-                    d.insert("severity".to_string(), JsonValue::Int(1));
-                    d.insert("code".to_string(), JsonValue::Str(diag.code.clone()));
-                    d.insert("source".to_string(), JsonValue::Str("skylang-native".to_string()));
-                    d.insert("message".to_string(), JsonValue::Str(diag.message.clone()));
-                    JsonValue::Object(d)
-                })
-                .collect();
-            DocState {
-                uri: uri.to_string(),
-                text: text.to_string(),
-                program: Some(prog),
-                report: Some(rep),
-                diagnostics: diags,
-            }
-        }
+    }
+
+    let rep = verify_program_constructive(&own_prog);
+    let diags = diags_from_report(&rep);
+    DocState {
+        uri: uri.to_string(),
+        text: text.to_string(),
+        entry_module: String::new(),
+        own_program: Some(own_prog.clone()),
+        program: Some(own_prog),
+        symbol_spans: BTreeMap::new(),
+        module_disk_paths: BTreeMap::new(),
+        report: Some(rep),
+        diagnostics: diags,
     }
 }
 
@@ -145,6 +234,16 @@ fn token_at(text: &str, line: usize, character: usize) -> Option<String> {
     Some(row[start..end].to_string())
 }
 
+fn origin_suffix(doc: &DocState, kind: &str, name: &str) -> String {
+    let key = format!("{kind}:{name}");
+    if let Some((mod_key, _)) = doc.symbol_spans.get(&key) {
+        if !doc.entry_module.is_empty() && mod_key != &doc.entry_module {
+            return format!("\n- defined in: `{mod_key}`");
+        }
+    }
+    String::new()
+}
+
 fn hover_at(doc: &DocState, line: usize, ch: usize) -> JsonValue {
     let Some(token) = token_at(&doc.text, line, ch) else {
         return JsonValue::Null;
@@ -164,6 +263,49 @@ fn hover_at(doc: &DocState, line: usize, ch: usize) -> JsonValue {
             );
             return markdown_hover(md);
         }
+        for pr in &sys.principals {
+            if pr.name == token {
+                let fields: Vec<String> = pr
+                    .fields
+                    .iter()
+                    .map(|f| format!("`{}: {}`", f.name, f.type_name))
+                    .collect();
+                let md = format!(
+                    "**principal `{}`**\n- fields: {}{}",
+                    pr.name,
+                    if fields.is_empty() { "none".to_string() } else { fields.join(", ") },
+                    origin_suffix(doc, "principal", &pr.name)
+                );
+                return markdown_hover(md);
+            }
+        }
+        for rf in &sys.refinements {
+            if rf.name == token {
+                let md = format!(
+                    "**refine `{}: {}`**\n- where `{}`{}",
+                    rf.name,
+                    rf.base_type,
+                    rf.predicate.to_source(),
+                    origin_suffix(doc, "refinement", &rf.name)
+                );
+                return markdown_hover(md);
+            }
+        }
+        for pol in &sys.policies {
+            if pol.name == token {
+                let target = match &pol.field {
+                    Some(f) => format!("{}.{f}", pol.entity),
+                    None => pol.entity.clone(),
+                };
+                let md = format!(
+                    "**policy `{}` on `{target}`**\n- rule: `{}`{}",
+                    pol.name,
+                    pol.expr.to_source(),
+                    origin_suffix(doc, "policy", &pol.name)
+                );
+                return markdown_hover(md);
+            }
+        }
         for ent in &sys.entities {
             if ent.name == token {
                 let fields: Vec<String> = ent
@@ -173,10 +315,23 @@ fn hover_at(doc: &DocState, line: usize, ch: usize) -> JsonValue {
                     .collect();
                 let invs: Vec<String> = ent.invariants.iter().map(|i| format!("`{}`", i.name)).collect();
                 let md = format!(
-                    "**entity `{}`**\n- fields: {}\n- invariants: {}",
+                    "**entity `{}`**\n- fields: {}\n- invariants: {}{}",
                     ent.name,
                     if fields.is_empty() { "none".to_string() } else { fields.join(", ") },
-                    if invs.is_empty() { "none".to_string() } else { invs.join(", ") }
+                    if invs.is_empty() { "none".to_string() } else { invs.join(", ") },
+                    origin_suffix(doc, "entity", &ent.name)
+                );
+                return markdown_hover(md);
+            }
+        }
+        for st in &sys.stores {
+            if st.name == token {
+                let md = format!(
+                    "**store `{}`**: `{}<{}>`{}",
+                    st.name,
+                    st.kind,
+                    st.entity,
+                    origin_suffix(doc, "store", &st.name)
                 );
                 return markdown_hover(md);
             }
@@ -189,11 +344,12 @@ fn hover_at(doc: &DocState, line: usize, ch: usize) -> JsonValue {
                     .map(|p| format!("{}: {}", p.name, p.type_name))
                     .collect();
                 let md = format!(
-                    "**contract `{}({})`**\n- guarantees: `{}`\n- E3 native: `{}`",
+                    "**contract `{}({})`**\n- guarantees: `{}`\n- E3 native: `{}`{}",
                     con.name,
                     ps.join(", "),
                     if con.guarantees.is_empty() { "none".to_string() } else { con.guarantees.join(", ") },
-                    if passed { "proved_by_construction" } else { "unverified" }
+                    if passed { "proved_by_construction" } else { "unverified" },
+                    origin_suffix(doc, "contract", &con.name)
                 );
                 return markdown_hover(md);
             }
@@ -234,6 +390,35 @@ fn definition_at(doc: &DocState, line: usize, ch: usize) -> JsonValue {
     let Some(token) = token_at(&doc.text, line, ch) else {
         return JsonValue::Array(Vec::new());
     };
+    if !doc.symbol_spans.is_empty() {
+        let mut locs = Vec::new();
+        for kind in [
+            "entity",
+            "principal",
+            "refinement",
+            "policy",
+            "store",
+            "contract",
+            "record",
+            "adt",
+            "def",
+            "relation",
+            "system",
+        ] {
+            let key = format!("{kind}:{token}");
+            if let Some((mod_key, span)) = doc.symbol_spans.get(&key) {
+                let target_uri = doc
+                    .module_disk_paths
+                    .get(mod_key)
+                    .map(|p| path_to_uri(p))
+                    .unwrap_or_else(|| doc.uri.clone());
+                locs.push(location(&target_uri, *span));
+            }
+        }
+        if !locs.is_empty() {
+            return JsonValue::Array(locs);
+        }
+    }
     let Some(ref prog) = doc.program else {
         return JsonValue::Array(Vec::new());
     };
@@ -241,6 +426,16 @@ fn definition_at(doc: &DocState, line: usize, ch: usize) -> JsonValue {
     for sys in &prog.systems {
         if sys.name == token {
             locs.push(location(&doc.uri, sys.span));
+        }
+        for pr in &sys.principals {
+            if pr.name == token {
+                locs.push(location(&doc.uri, pr.span));
+            }
+        }
+        for rf in &sys.refinements {
+            if rf.name == token {
+                locs.push(location(&doc.uri, rf.span));
+            }
         }
         for ent in &sys.entities {
             if ent.name == token {
@@ -269,7 +464,7 @@ fn location(uri: &str, span: Span) -> JsonValue {
 }
 
 fn doc_symbols(doc: &DocState) -> JsonValue {
-    let Some(ref prog) = doc.program else {
+    let Some(prog) = doc.own_program.as_ref().or(doc.program.as_ref()) else {
         return JsonValue::Array(Vec::new());
     };
     let mut out = Vec::new();
@@ -394,6 +589,29 @@ fn send_diagnostics<W: Write>(writer: &mut W, uri: &str, diags: Vec<JsonValue>) 
     write_lsp_message(writer, &JsonValue::Object(m))
 }
 
+fn refresh_importing_docs<W: Write>(
+    changed_uri: &str,
+    docs: &mut BTreeMap<String, DocState>,
+    writer: &mut W,
+) {
+    let dependents: Vec<(String, String)> = docs
+        .iter()
+        .filter(|(u, d)| {
+            u.as_str() != changed_uri
+                && d.own_program
+                    .as_ref()
+                    .is_some_and(|p| !p.imports.is_empty())
+        })
+        .map(|(u, d)| (u.clone(), d.text.clone()))
+        .collect();
+    for (dep_uri, dep_text) in dependents {
+        let st = analyze(&dep_uri, &dep_text, docs);
+        let diags = st.diagnostics.clone();
+        docs.insert(dep_uri.clone(), st);
+        let _ = send_diagnostics(writer, &dep_uri, diags);
+    }
+}
+
 pub fn run_stdio_lsp() -> i32 {
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -447,10 +665,11 @@ pub fn run_stdio_lsp() -> i32 {
                     let uri = td.get("uri").and_then(JsonValue::as_str).unwrap_or("");
                     let text = td.get("text").and_then(JsonValue::as_str).unwrap_or("");
                     if !uri.is_empty() {
-                        let st = analyze(uri, text);
+                        let st = analyze(uri, text, &docs);
                         let diags = st.diagnostics.clone();
                         docs.insert(uri.to_string(), st);
                         let _ = send_diagnostics(&mut writer, uri, diags);
+                        refresh_importing_docs(uri, &mut docs, &mut writer);
                     }
                 }
             }
@@ -468,10 +687,11 @@ pub fn run_stdio_lsp() -> i32 {
                     .and_then(JsonValue::as_str);
                 if !uri.is_empty() {
                     if let Some(t) = text {
-                        let st = analyze(uri, t);
+                        let st = analyze(uri, t, &docs);
                         let diags = st.diagnostics.clone();
                         docs.insert(uri.to_string(), st);
                         let _ = send_diagnostics(&mut writer, uri, diags);
+                        refresh_importing_docs(uri, &mut docs, &mut writer);
                     }
                 }
             }
@@ -483,6 +703,7 @@ pub fn run_stdio_lsp() -> i32 {
                 {
                     docs.remove(uri);
                     let _ = send_diagnostics(&mut writer, uri, Vec::new());
+                    refresh_importing_docs(uri, &mut docs, &mut writer);
                 }
             }
             "textDocument/hover" => {

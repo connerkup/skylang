@@ -1,13 +1,17 @@
 //! Unified native Rust CLI (`skylang-native`) for verify-cert, check, parse, lsp, and bench.
 
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
+use std::path::Path;
 use std::process;
 use std::time::Instant;
 
+use skylang_core::ast::Program;
 use skylang_core::constructive::verify_program_constructive;
 use skylang_core::lsp::run_stdio_lsp;
 use skylang_core::parser::parse_source;
+use skylang_core::project::{load_project_from_disk, ProjectError};
 use skylang_core::summary::frontend_summary;
 use skylang_e3::certificate::verify_proof_certificate;
 use skylang_e3::json::{parse_json, to_canonical_json, JsonValue};
@@ -52,14 +56,39 @@ fn cmd_verify_cert(args: &[String]) -> i32 {
     if res.ok { 0 } else { 1 }
 }
 
+fn error_diag_json(err: &ProjectError) -> JsonValue {
+    let mut dm = BTreeMap::new();
+    dm.insert("code".to_string(), JsonValue::Str(err.code.clone()));
+    dm.insert("message".to_string(), JsonValue::Str(err.message.clone()));
+    dm.insert("line".to_string(), JsonValue::Int(err.line as i128));
+    dm.insert("col".to_string(), JsonValue::Int(err.col as i128));
+    if let Some(ref f) = err.file {
+        dm.insert("file".to_string(), JsonValue::Str(f.clone()));
+    }
+    JsonValue::Object(dm)
+}
+
+fn load_single_file(path: &str) -> Result<Program, ProjectError> {
+    let src = fs::read_to_string(path).map_err(|e| ProjectError {
+        code: "LXP001".to_string(),
+        message: format!("failed to read {path}: {e}"),
+        file: Some(path.to_string()),
+        line: 1,
+        col: 1,
+    })?;
+    parse_source(&src).map_err(|e| ProjectError::from_parse(Some(path.to_string()), e))
+}
+
 fn cmd_check(args: &[String]) -> i32 {
     let mut file_path: Option<String> = None;
     let mut emit_cert: Option<String> = None;
     let mut json_out = false;
+    let mut no_imports = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--json" => json_out = true,
+            "--no-imports" => no_imports = true,
             "--emit-cert" => {
                 i += 1;
                 if i < args.len() {
@@ -72,28 +101,28 @@ fn cmd_check(args: &[String]) -> i32 {
         i += 1;
     }
     let Some(path) = file_path else {
-        eprintln!("Usage: skylang-native check <file.lx> [--json] [--emit-cert <path>]");
+        eprintln!("Usage: skylang-native check <file.lx|dir> [--no-imports] [--json] [--emit-cert <path>]");
         return 2;
     };
-    let src = match fs::read_to_string(&path) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("failed to read {path}: {e}");
-            return 2;
-        }
+    let loaded = if no_imports {
+        load_single_file(&path)
+    } else {
+        load_project_from_disk(Path::new(&path)).map(|p| p.program)
     };
-    match parse_source(&src) {
+    match loaded {
         Err(perr) => {
             if json_out {
-                println!(
-                    "{{\"passed\":false,\"halted\":true,\"diagnostics\":[{{\"code\":{},\"message\":{},\"line\":{},\"col\":{}}}]}}",
-                    to_canonical_json(&JsonValue::Str(perr.code)),
-                    to_canonical_json(&JsonValue::Str(perr.message)),
-                    perr.line,
-                    perr.col
+                let mut out = BTreeMap::new();
+                out.insert("passed".to_string(), JsonValue::Bool(false));
+                out.insert("halted".to_string(), JsonValue::Bool(true));
+                out.insert(
+                    "diagnostics".to_string(),
+                    JsonValue::Array(vec![error_diag_json(&perr)]),
                 );
+                println!("{}", to_canonical_json(&JsonValue::Object(out)));
             } else {
-                eprintln!("{}:{}:{}: {}", perr.code, perr.line, perr.col, perr.message);
+                let loc = perr.file.as_deref().unwrap_or(&path);
+                eprintln!("{}:{}:{}:{}: {}", perr.code, loc, perr.line, perr.col, perr.message);
             }
             2
         }
@@ -121,21 +150,21 @@ fn cmd_check(args: &[String]) -> i32 {
     }
 }
 
-/// `parse <file.lx> --json`: structural summary for the v1.3 parity harness
-/// (`tooling/frontend_parity.py`). On a parse error prints `{"error": {...}}` and exits 2.
+/// `parse <file.lx|dir> [--project] --json [--ir]`: structural summary or contract IR.
+/// Single-file mode is preserved when `--project` is omitted and the path is a file so
+/// single-file parity harnesses (`tooling/frontend_parity.py`) keep inspecting raw `imports`.
 fn cmd_parse(args: &[String]) -> i32 {
     let Some(path) = args.iter().find(|a| !a.starts_with('-')) else {
-        eprintln!("Usage: skylang-native parse <file.lx> --json [--ir]");
+        eprintln!("Usage: skylang-native parse <file.lx|dir> [--project] --json [--ir]");
         return 2;
     };
-    let src = match fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("failed to read {path}: {e}");
-            return 2;
-        }
+    let resolve_project = args.iter().any(|a| a == "--project") || Path::new(path).is_dir();
+    let loaded = if resolve_project {
+        load_project_from_disk(Path::new(path)).map(|p| p.program)
+    } else {
+        load_single_file(path)
     };
-    match parse_source(&src) {
+    match loaded {
         Ok(prog) => {
             if args.iter().any(|a| a == "--ir") {
                 // Canonical contract IR (E3 v2 source binding); `null` without a system.
@@ -147,13 +176,8 @@ fn cmd_parse(args: &[String]) -> i32 {
             0
         }
         Err(perr) => {
-            let mut err = std::collections::BTreeMap::new();
-            err.insert("code".to_string(), JsonValue::Str(perr.code));
-            err.insert("message".to_string(), JsonValue::Str(perr.message));
-            err.insert("line".to_string(), JsonValue::Int(perr.line as i128));
-            err.insert("col".to_string(), JsonValue::Int(perr.col as i128));
-            let mut top = std::collections::BTreeMap::new();
-            top.insert("error".to_string(), JsonValue::Object(err));
+            let mut top = BTreeMap::new();
+            top.insert("error".to_string(), error_diag_json(&perr));
             println!("{}", to_canonical_json(&JsonValue::Object(top)));
             2
         }

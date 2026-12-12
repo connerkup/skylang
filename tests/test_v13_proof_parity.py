@@ -25,9 +25,10 @@ from proof_parity import compare_file  # noqa: E402
 pytestmark = pytest.mark.skipif(not NATIVE_BIN.exists(), reason="build rust/target/release/skylang-native first")
 
 _AGREE = {"status": "agree"}
-# Python halts in resolution/lowering when these are compiled alone: project modules whose
-# imports native does not resolve yet (v1.3-5), and examples that only compile through the
-# .ly projection path. Native resolution checks (LXR001/LXR002/LXS001) are not ported yet.
+# Python halts in resolution/lowering when these are compiled alone: project sub-modules
+# missing declarations from sibling modules when checked outside their entry `main.lx`,
+# and examples that only compile through the .ly projection path. Native resolution checks
+# (LXR001/LXR002/LXS001) are not ported yet.
 _PY_HALTS = {"status": "incomparable"}
 
 EXPECTED = {
@@ -38,7 +39,12 @@ EXPECTED = {
     "examples/grid_control_tower/credit_ledger.lx": _PY_HALTS,
     "examples/grid_control_tower/depot_qc.lx": _PY_HALTS,
     "examples/grid_control_tower/fulfillment.lx": _PY_HALTS,
-    "examples/grid_control_tower/main.lx": _PY_HALTS,
+    # v1.3-5: resolved multi-file project (98/98 modeled obligations agree); only
+    # `e3.external_boundary` (forge joint) is Python-only, and native fails closed via LXE303.
+    "examples/grid_control_tower/main.lx": {
+        "status": "differ",
+        "python_only_keys": ["HeliosGridControlTower/HeliosGridControlTower/e3.external_boundary"],
+    },
     "examples/laser_forge/FulfillmentCore.lx": _AGREE,
     "examples/laser_forge/migration.lx": _AGREE,
     "examples/laser_forge/worlddiff/base.lx": _AGREE,
@@ -51,7 +57,12 @@ EXPECTED = {
         "python_only_keys": ["MultiFabricShowcase/MultiFabricShowcase/e3.external_boundary"],
     },
     "examples/polyglot_control_plane/ledger.lx": _AGREE,
-    "examples/polyglot_control_plane/main.lx": _PY_HALTS,
+    # v1.3-5: resolved multi-file project (4/4 modeled obligations agree); only
+    # `e3.external_boundary` (forge/fabric joint) is Python-only, and native fails closed via LXE303.
+    "examples/polyglot_control_plane/main.lx": {
+        "status": "differ",
+        "python_only_keys": ["HeliosControlPlane/HeliosControlPlane/e3.external_boundary"],
+    },
     "examples/proof_potent_v1/ProofPotentV1.lx": _AGREE,
     "examples/realworld_app/RealWorldApp.lx": _PY_HALTS,
     "examples/space_defender_game/SpaceDefender.lx": _PY_HALTS,

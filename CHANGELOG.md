@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Multi-file `.lx` project resolution & virtual file map (`v1.3-5`):**
+  - Added zero-dependency `skylang_core::project` (`load_project_from_map` and `load_project_from_disk`) with DFS post-order traversal, cycle/missing-module errors (`LXP001`), per-system merge + duplicate/header-conflict checks (`LXR001`), and fail-closed `unsupported` propagation (`LXE303`).
+  - Wired multi-file loading into `skylang-native check` (with `--no-imports` opt-out), `skylang-native parse --project`, and `skylang-native lsp` (cross-file hover, go-to-definition, and live unsaved-buffer diagnostics refresh).
+  - Exposed virtual file map exports `wasm_analyze_project`, `wasm_hover_project`, `wasm_seed_project`, and multi-file `wasm_execute` in `skylang-wasm` with typed wrappers in `academy/src/wasmEngine.ts`.
+  - Tightened `tooling/contract_ir_parity.py` (`grid_control_tower` and `polyglot_control_plane` byte-identical project IR) and `tooling/proof_parity.py` / `tests/test_v13_proof_parity.py` (98/98 and 4/4 modeled obligations agree, 0 `rust_only_proved`).
 - Open-source engineering governance: structured GitHub issue templates (`.github/ISSUE_TEMPLATE/`), updated PR template, `CHANGELOG.md`, and issue-first workflow policy in `CONTRIBUTING.md` and `AGENTS.md`.
 
 ### Changed

@@ -492,3 +492,141 @@ console.log("FORGE_CLAY_WASM_OK");
     proc = subprocess.run([node_bin, str(runner)], capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr + proc.stdout
     assert "FORGE_CLAY_WASM_OK" in proc.stdout
+
+
+def test_wasm_multifile_virtual_file_map_in_node_v8(tmp_path: Path):
+    """Verify v1.3-5 virtual file map Wasm exports (analyze, hover, seed, execute) in Node/V8."""
+    wasm_path = _ensure_wasm()
+    gct_dir = ROOT / "examples" / "grid_control_tower"
+    gct_files = {p.name: p.read_text(encoding="utf-8") for p in sorted(gct_dir.glob("*.lx"))}
+
+    runner = tmp_path / "run_multifile_wasm.mjs"
+    runner.write_text(
+        f"""
+import fs from "node:fs";
+
+const bytes = fs.readFileSync({json.dumps(wasm_path.resolve().as_posix())});
+const {{ instance }} = await WebAssembly.instantiate(bytes, {{}});
+const exp = instance.exports;
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+
+function callJson(fnName, obj) {{
+  const raw = enc.encode(JSON.stringify(obj));
+  const ptr = exp.wasm_alloc(raw.length);
+  new Uint8Array(exp.memory.buffer, ptr, raw.length).set(raw);
+  const packed = exp[fnName](ptr, raw.length);
+  exp.wasm_dealloc(ptr, raw.length);
+  const outPtr = Number(packed >> 32n);
+  const outLen = Number(packed & 0xffffffffn);
+  const text = dec.decode(new Uint8Array(exp.memory.buffer, outPtr, outLen));
+  exp.wasm_dealloc(outPtr, outLen);
+  return JSON.parse(text);
+}}
+
+const ledgerSrc = `system MultiWallet:
+  dof: 1
+  entity Wallet:
+    id: UUID
+    balance: Quantity
+    invariant nonneg: balance >= 0
+  store Db: Relational<Wallet>
+`;
+
+const mainSrc = `import "./ledger.lx"
+
+system MultiWallet:
+  contract Credit(id: UUID, amount: Quantity):
+    guarantee: Atomic
+    require amount >= 1 && amount <= 1000 else "BAD_AMT"
+    w = Db.get(Wallet, id) else "NF"
+    require w.balance <= 1000000 else "CAP"
+    w.balance += amount
+    Db.save(w)
+`;
+
+const files = {{ "ledger.lx": ledgerSrc, "main.lx": mainSrc }};
+const res = callJson("wasm_analyze_project", {{ entry: "main.lx", files }});
+if (!res.passed || res.halted) throw new Error("expected multi-file pass: " + JSON.stringify(res));
+if (!res.cert_verification?.ok) throw new Error("expected cert_verification ok: " + JSON.stringify(res.cert_verification));
+if (JSON.stringify(res.modules) !== JSON.stringify(["ledger.lx", "main.lx"])) {{
+  throw new Error("unexpected module order: " + JSON.stringify(res.modules));
+}}
+if (res.origin_file?.["entity:Wallet"] !== "ledger.lx" || res.origin_file?.["contract:Credit"] !== "main.lx") {{
+  throw new Error("unexpected origin_file: " + JSON.stringify(res.origin_file));
+}}
+if (!res.emitted_sql.includes("CREATE TABLE wallets") || !res.emitted_ts.includes("forUpdate()")) {{
+  throw new Error("missing SQL/TS preview on merged project");
+}}
+
+// Cross-file hover on Wallet inside main.lx (0-based line 6, col 16)
+const hov = callJson("wasm_hover_project", {{ entry: "main.lx", file: "main.lx", line: 6, col: 16, files }});
+if (!hov?.markdown?.includes("Wallet") || !hov.markdown.includes("ledger.lx")) {{
+  throw new Error("cross-file hover failed: " + JSON.stringify(hov));
+}}
+
+// Multi-file Live Run seed + execute + rollback
+const seeded = callJson("wasm_seed_project", {{ entry: "main.lx", files }});
+if (!seeded.ok || !seeded.tables?.Wallet?.length) throw new Error("seed project failed: " + JSON.stringify(seeded));
+const execOk = callJson("wasm_execute", {{
+  entry: "main.lx",
+  files,
+  contract: "Credit",
+  state: seeded.tables,
+  args: {{ id: "wallet-1", amount: 50 }},
+}});
+if (!execOk.ok || execOk.state.Wallet[0].balance !== 150) throw new Error("exec project failed: " + JSON.stringify(execOk));
+
+const execBad = callJson("wasm_execute", {{
+  entry: "main.lx",
+  files,
+  contract: "Credit",
+  state: execOk.state,
+  args: {{ id: "wallet-1", amount: 0 }},
+}});
+if (execBad.ok || execBad.code !== "BAD_AMT" || execBad.state.Wallet[0].balance !== 150) {{
+  throw new Error("expected BAD_AMT rollback: " + JSON.stringify(execBad));
+}}
+
+// Negative cases: missing import (LXP001), cyclic import (LXP001), duplicate entity (LXR001)
+const miss = callJson("wasm_analyze_project", {{ entry: "main.lx", files: {{ "main.lx": mainSrc }} }});
+if (miss.passed || !miss.diagnostics.some((d) => d.code === "LXP001")) {{
+  throw new Error("expected LXP001 on missing import: " + JSON.stringify(miss));
+}}
+const cyc = callJson("wasm_analyze_project", {{
+  entry: "a.lx",
+  files: {{
+    "a.lx": 'import "./b.lx"\\nsystem S {{ entity E {{ id: UUID }} }}',
+    "b.lx": 'import "./a.lx"\\nsystem S {{ store Db: Relational<E> }}',
+  }},
+}});
+if (cyc.passed || !cyc.diagnostics.some((d) => d.code === "LXP001")) {{
+  throw new Error("expected LXP001 on cycle: " + JSON.stringify(cyc));
+}}
+const dup = callJson("wasm_analyze_project", {{
+  entry: "main.lx",
+  files: {{
+    "a.lx": "system S {{ entity E {{ id: UUID }} }}",
+    "main.lx": 'import "./a.lx"\\nsystem S {{ entity E {{ id: UUID }} }}',
+  }},
+}});
+if (dup.passed || !dup.diagnostics.some((d) => d.code === "LXR001")) {{
+  throw new Error("expected LXR001 on duplicate entity: " + JSON.stringify(dup));
+}}
+
+// Real grid_control_tower 5-module workspace resolves all 5 modules and fails closed (LXE303)
+const gctFiles = {json.dumps(gct_files)};
+const gct = callJson("wasm_analyze_project", {{ entry: "main.lx", files: gctFiles }});
+if (gct.passed || !gct.halted) throw new Error("grid_control_tower must fail closed natively: " + JSON.stringify(gct));
+if (gct.modules?.length !== 5) throw new Error("expected 5 gct modules: " + JSON.stringify(gct.modules));
+if (!gct.diagnostics.some((d) => d.code === "LXE303")) throw new Error("expected LXE303 on gct: " + JSON.stringify(gct.diagnostics));
+
+console.log("MULTIFILE_WASM_OK");
+""",
+        encoding="utf-8",
+    )
+
+    node_bin = shutil.which("node") or "node"
+    proc = subprocess.run([node_bin, str(runner)], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    assert "MULTIFILE_WASM_OK" in proc.stdout

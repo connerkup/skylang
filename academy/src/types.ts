@@ -3,6 +3,7 @@ export interface WasmDiagnostic {
   message: string;
   line: number;
   col: number;
+  file?: string;
 }
 
 export interface SymbolNode {
@@ -124,7 +125,9 @@ export interface RowDiff {
 }
 
 export interface ExecuteRequest {
-  source: string;
+  source?: string;
+  entry?: string;
+  files?: Record<string, string>;
   contract: string;
   state: Record<string, Record<string, unknown>[]>;
   args: Record<string, unknown>;
@@ -154,6 +157,8 @@ export interface WasmAnalysisResult {
   schema?: SystemSchema | null;
   emitted_sql: string;
   emitted_ts: string;
+  modules?: string[];
+  origin_file?: Record<string, string>;
   elapsed_ms: number;
 }
 

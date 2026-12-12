@@ -13,8 +13,9 @@ The interesting disagreements are, in order of severity:
 2. `python_only_proved`: Python proves what native does not (native precision gap).
 3. key-set differences: obligations one side generates and the other does not.
 
-Multi-file projects are compared per file; native import resolution is v1.3-5, so files
-with `import` are flagged and their cross-module obligations are expected to differ.
+Multi-file projects with `import` are resolved on both sides (`compile_project` on
+Python, `skylang-native check` on Rust via `skylang_core::project`); cross-module
+obligations now participate in per-obligation comparison (`v1.3-5`).
 
 Usage:
     python tooling/proof_parity.py            # per-file table + totals
@@ -44,15 +45,28 @@ PROVED = "unsat"
 
 def python_obligations(path: Path) -> Tuple[Optional[Dict[Key, Outcome]], str]:
     from skylang.loom.compile import compile_source
+    from skylang.project import compile_project
 
+    has_imports = any(
+        line.lstrip().startswith("import ")
+        for line in path.read_text(encoding="utf-8").splitlines()
+    )
     try:
-        res = compile_source(
-            path.read_text(encoding="utf-8"),
-            source_dir=path.parent,
-            run_surfaces=False,
-            use_cache=False,
-            no_z3=True,
-        )
+        if has_imports:
+            res, _ = compile_project(
+                path,
+                run_surfaces=False,
+                use_cache=False,
+                no_z3=True,
+            )
+        else:
+            res = compile_source(
+                path.read_text(encoding="utf-8"),
+                source_dir=path.parent,
+                run_surfaces=False,
+                use_cache=False,
+                no_z3=True,
+            )
     except Exception as exc:  # noqa: BLE001 - a crash is a reportable outcome, not a harness failure
         return None, f"{type(exc).__name__}: {exc}"
     # `_halted_result` returns an empty VerifyReport when resolution/lowering halts, so an

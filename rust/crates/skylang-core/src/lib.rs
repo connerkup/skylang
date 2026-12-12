@@ -5,6 +5,7 @@ pub mod constructive;
 pub mod contract_ir;
 pub mod lsp;
 pub mod parser;
+pub mod project;
 pub mod summary;
 
 #[cfg(test)]
