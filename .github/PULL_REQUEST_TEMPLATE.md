@@ -1,23 +1,27 @@
-## Description
+## Summary
 Brief summary of the changes made in this Pull Request.
 
-## Type of Change
-- [ ] `feat`: New language syntax, AST node, lowerer, or compiler capability
-- [ ] `fix`: Bug fix in parser, semantic analyzer, or VM execution
-- [ ] `docs`: Documentation, architectural specs, or manifestos
-- [ ] `test`: Unit tests, Red Team stress vectors, or SMT probes
-- [ ] `refactor`: Structural improvement without changing behavior
-- [ ] `ci`: GitHub Actions or DevOps tooling updates
+Closes #
 
-## Skyscraper Honesty Checklist
-- [ ] Every new floor/rung has been witnessed with empirical test evidence (`pytest`).
-- [ ] Strict isolation maintained: Zero LLM conflation, zero world-model conflation (deterministic TCB; see `docs/SKYLANG_STACK_IDENTITY.md`).
-- [ ] Claims match [`docs/TCB_AND_SELF_HOST_ALTITUDE.md`](../docs/TCB_AND_SELF_HOST_ALTITUDE.md) bands (no H4 claims as H2).
-- [ ] No unverified altitude claims (self-host / emission / “zero host”) without pytest witnesses.
-- [ ] Fail-closed semantics preserved: SMT proof gates halt on ambiguous or unsafe logic (`LXR010`).
-- [ ] Thin Language Y lock ($\le 3$ parameters) enforced without stack frame corruption.
+## Type of Change
+- [ ] `feat`: New language syntax, compiler capability, or user-facing feature
+- [ ] `fix`: Bug fix in parser, verifier, runtime, or tooling
+- [ ] `docs`: Documentation, specs, or changelog updates
+- [ ] `test`: Unit tests, parity ratchets, or adversarial probes
+- [ ] `refactor`: Structural improvement without changing behavior
+- [ ] `ci`: GitHub Actions, ruleset, or packaging updates
+- [ ] `chore`: Maintenance or release engineering
+
+## Verification & TCB Honesty Checklist
+- [ ] Linked to an open GitHub issue (`Closes #<number>`) and scoped to a single concern.
+- [ ] `cargo test --manifest-path rust/Cargo.toml --workspace` passes with zero compiler warnings.
+- [ ] `pytest tests/test_e3_v2_budgets.py -W error` passes (hard checker caps `900`/`1600`/`600` and per-file prover caps respected).
+- [ ] `pytest tests/test_tcb_mvp_spec.py tests/test_mouth_e_z3_tcb_locked.py` passes (honest TCB boundaries preserved).
+- [ ] Zero external crate dependencies in `rust/`; zero LLMs inside any compiler or verification pass.
+- [ ] `CHANGELOG.md` updated under `## [Unreleased]` (for user-visible changes).
 
 ## Verification Command Executed
 ```bash
-pytest tests/test_language_z.py tests/test_z_lowering_and_patches.py tests/test_craftsman_boundary.py tests/test_grammar_parser.py tests/test_aot_compiler.py tests/test_patch_engine.py tests/test_red_team_stack.py
+cargo test --manifest-path rust/Cargo.toml --workspace
+pytest tests/test_e3_v2_budgets.py -W error
 ```

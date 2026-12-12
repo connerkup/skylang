@@ -1,0 +1,47 @@
+name: Feature / Roadmap Proposal
+description: Propose a scoped enhancement, parity slice, or tooling improvement.
+title: "feat(<area>): <short summary>"
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Component / Area
+      options:
+        - Loom (.lx)
+        - E3 Certificates / Contract IR
+        - Rust / Wasm (skylang-core, skylang-e3, skylang-wasm)
+        - Forge (.z) / Clay (.ly)
+        - Academy (learn.skylang.dev)
+        - Studio / CLI / LSP / VS Code
+        - CI / Packaging
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement
+      description: What workflow, parity gap, or verification capability does this address?
+    validations:
+      required: true
+  - type: textarea
+    id: design
+    attributes:
+      label: Proposed Design
+      description: Describe the syntax, IR, API, or CLI behavior proposed.
+    validations:
+      required: true
+  - type: textarea
+    id: tcb_impact
+    attributes:
+      label: TCB & Decidability Impact
+      description: Does this touch `skylang-e3`, `kernel_e3/certificate.py`, Contract IR, or checker line budgets?
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance Criteria
+      description: List the concrete tests, parity checks, or CLI witnesses that define done.
+    validations:
+      required: true

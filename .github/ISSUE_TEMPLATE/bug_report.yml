@@ -1,0 +1,48 @@
+name: Bug Report
+description: Report a compiler, verifier, Rust/Wasm, Academy, Studio, or CLI issue.
+title: "fix(<area>): <short summary>"
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Component / Area
+      options:
+        - Loom (.lx)
+        - E3 Certificates / Contract IR
+        - Rust / Wasm (skylang-core, skylang-e3, skylang-wasm)
+        - Forge (.z) / Clay (.ly)
+        - Academy (learn.skylang.dev)
+        - Studio / CLI / LSP / VS Code
+        - CI / Packaging
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: SkyLang Version
+      description: Output of `skylang --version` and commit SHA (`git rev-parse --short HEAD`).
+      placeholder: "skylang 1.3.0 (02bebdd)"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal Reproduction
+      description: Paste a minimal `.lx`, `.z`, or `.ly` snippet and the exact command executed.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected vs Actual Behavior
+      description: Include full diagnostics (`LXV001`, `LXE302`, `LXE303`, etc.) or test output.
+    validations:
+      required: true
+  - type: checkboxes
+    id: soundness
+    attributes:
+      label: Soundness / TCB Impact
+      options:
+        - label: This may be a soundness bug (an invalid spec or forged certificate was accepted). Note — for security-sensitive bypasses, use Security Advisories instead of a public issue.

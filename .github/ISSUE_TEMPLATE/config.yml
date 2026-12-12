@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerabilities
+    url: https://github.com/connerkup/skylang/security/advisories/new
+    about: Report soundness bugs, certificate-forgery bypasses, or security vulnerabilities privately.
+  - name: SkyLang Academy (Interactive Browser IDE)
+    url: https://learn.skylang.dev
+    about: Try Loom (.lx), Forge (.z), Clay (.ly), and Live Run directly in your browser.
