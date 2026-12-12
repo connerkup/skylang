@@ -1,0 +1,29 @@
+# Changelog
+
+All notable changes to SkyLang are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+- Open-source engineering governance: structured GitHub issue templates (`.github/ISSUE_TEMPLATE/`), updated PR template, `CHANGELOG.md`, and issue-first workflow policy in `CONTRIBUTING.md` and `AGENTS.md`.
+
+### Changed
+- Upgraded GitHub Actions workflow `.github/workflows/ci.yml` to `actions/checkout@v7`, `actions/setup-python@v7`, and `actions/setup-node@v7` with PR concurrency cancellation.
+
+## [1.3.0] - 2026-12-12
+
+Initial public open-source release on [`connerkup/skylang`](https://github.com/connerkup/skylang). Full release notes: [`docs/V1_3_RELEASE_NOTES.md`](docs/V1_3_RELEASE_NOTES.md).
+
+### Added
+- **Rust & Wasm frontend parity (`v1.3-0` through `v1.3-4b`):** `skylang-native` parses 20/20 example `.lx` files with identical structural summaries to the Python reference (`tooling/frontend_parity.py`), failing closed (`LXE303`) on unsupported declarations, with exact decimal literals, Python numeric-tower parity, and 44/44 symmetric zero-Z3 proof parity (`tooling/proof_parity.py`).
+- **E3 v2 source-bound proof certificates (`skylang.proof_cert.v2`, Contract IR `v1.3`):** Byte-identical Python/Rust Contract IR (`docs/E3_CONTRACT_IR_V1.md`), `ir_farkas` invariant and overflow binding, and symmetric `ir_transitions`, `ir_policy`, `refine`, `elif`, and `Currency` minor-unit decimal verification.
+- **Browser Live Run, Forge & Clay Wasm, and Academy `v1.3`:** Client-side deterministic Loom execution (`wasm_seed_state`, `wasm_execute`), browser Forge (`.z`) and Clay (`.ly`) verification/lowering/VM runtime in `skylang-wasm`, and 22 guided lessons across 8 tracks plus 13 Sandbox templates in `academy/` (`https://learn.skylang.dev`).
+- **Baseline tooling & docs:** `skylang --version`, unified `1.3.0` versions across Python/Rust/Studio/Academy/VS Code, `SECURITY.md`, and modularized `skylang-core` constructive prover (`constructive/{domain,predicates}.rs`).
+
+### Historical Milestones (Pre-Public Release)
+- [`docs/V1_2_RELEASE_NOTES.md`](docs/V1_2_RELEASE_NOTES.md) (`v1.2`: `skylang-wasm` and SkyLang Academy)
+- [`docs/V1_1_RELEASE_NOTES.md`](docs/V1_1_RELEASE_NOTES.md) (`v1.1.0`: zero-dependency Rust `skylang-e3`, `skylang-core`, native LSP, MIT license)
+- [`docs/V1_RELEASE_NOTES.md`](docs/V1_RELEASE_NOTES.md) (`v1.0.0`: `--require-e3`, `skylang collapse`, fabrics, scalable runtime, LSP)

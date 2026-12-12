@@ -182,6 +182,7 @@ SkyLang organizes its triad cleanly under `src/skylang/` while keeping `studio/`
 - [`docs/LASER_FORGE_GUIDE.md`](docs/LASER_FORGE_GUIDE.md): Language reference for Loom types, Forge joints, relational policies, lockfile migrations, `WorldDiff`, and `skylang studio`.
 - [`docs/PORTFOLIO_CASE_STUDY.md`](docs/PORTFOLIO_CASE_STUDY.md): Engineering case study covering design decisions, verification architecture, benchmarks, and tradeoffs.
 - [`SECURITY.md`](SECURITY.md): Security policy and vulnerability reporting.
+- [`CHANGELOG.md`](CHANGELOG.md): Versioned release history (`Keep a Changelog`).
 - [`DEVLOG.md`](DEVLOG.md): Dated chronological record of decisions and milestones.
 
 ## License

@@ -24,6 +24,15 @@ Python package: `skylang` `v1.3.0` (CLI `skylang`, with `language-x` kept as a c
 - **Zero world-model conflation:** not a continuous-time neuro-cybernetic engine.
 - Maintainers own language design. Surface decisions; do not lock them silently.
 
+## Open-Source Engineering Workflow
+
+All development on `connerkup/skylang` happens in the open using disciplined issue-to-PR delivery (`main` is protected by branch rulesets):
+
+- **Never commit or push directly to `main`**, never force-push, and never land unlinked sporadic edits.
+- **Issue-first:** Every non-trivial change starts from a scoped GitHub issue assigned to a milestone and area label (`area:loom`, `area:e3`, `area:rust-wasm`, `area:academy`, `area:cli-dx`, `area:ci-release`).
+- **Branch & PR discipline:** Branch from `main` (`feat/<slug>`, `fix/<slug>`, `docs/<slug>`, `refactor/<slug>`, `ci/<slug>`, `chore/<slug>`), use Conventional Commits (`type(scope): summary`), link `Closes #<issue>` in the PR body, update `CHANGELOG.md` under `## [Unreleased]` for user-visible changes, and squash-merge only after all 4 CI checks pass.
+- **Required quality gates:** Keep `cargo test --manifest-path rust/Cargo.toml --workspace`, `pytest tests/test_e3_v2_budgets.py -W error`, `tests/test_tcb_mvp_spec.py`, `tests/test_mouth_e_z3_tcb_locked.py`, `tooling/frontend_parity.py`, and `tooling/proof_parity.py` green.
+
 ## Skyscraper honesty
 
 - Honesty over altitude: every rung must be witnessed.
