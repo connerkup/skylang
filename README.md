@@ -139,6 +139,14 @@ What the five acts demonstrate on real inputs:
 ## CLI Quickstart
 
 ```bash
+# Diagnose Python, Z3, Node, Rust/wasm32, native binaries, and PostgreSQL toolchains
+skylang doctor
+
+# Scaffold a verified Loom + Forge starter project and verify/build it
+skylang init my-ledger
+skylang check my-ledger
+skylang build my-ledger --out my-ledger/dist
+
 # Check a multi-file project with content-addressed Z3 ProofCache and lockfile verification
 skylang check examples/grid_control_tower
 

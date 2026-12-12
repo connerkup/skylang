@@ -131,6 +131,7 @@ jobs:
             tests/test_mouth_e_z3_tcb_locked.py \
             tests/test_auditor_m4_z3_trace.py \
             tests/test_project_lockfile_cache.py \
+            tests/test_cli_init_doctor.py \
             tests/test_v09_e3_kernel.py \
             tests/test_e3_v2_budgets.py \
             tests/test_e3_fail_closed_unmodelled.py \
