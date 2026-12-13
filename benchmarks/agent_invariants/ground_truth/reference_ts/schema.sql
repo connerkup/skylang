@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS transfer_holds (
   account_id UUID NOT NULL REFERENCES policy_accounts(id),
   initiator_id UUID NOT NULL,
   amount INT NOT NULL CHECK (amount >= 1 AND amount <= 10000000),
+  fee INT NOT NULL DEFAULT 0 CHECK (fee >= 0 AND fee <= 50000 AND fee <= amount),
   settled_amount INT NOT NULL CHECK (settled_amount >= 0 AND settled_amount <= 10000000),
   refunded_amount INT NOT NULL CHECK (refunded_amount >= 0 AND refunded_amount <= settled_amount),
   status TEXT NOT NULL CHECK (status IN ('PendingApproval', 'Settled', 'Voided'))

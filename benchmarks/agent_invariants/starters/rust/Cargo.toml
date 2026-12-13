@@ -1,0 +1,18 @@
+[workspace]
+
+[package]
+name = "ledgerguard-rust-starter"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+axum = "0.7"
+base64 = "0.22"
+hex = "0.4"
+hmac = "0.12"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "json", "uuid"] }
+tokio = { version = "1.0", features = ["rt-multi-thread", "macros", "signal"] }
+uuid = { version = "1.10", features = ["serde", "v4"] }

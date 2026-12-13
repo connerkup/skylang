@@ -1,0 +1,30 @@
+module ledgerguard.fee_engine
+
+pub fn compute_transfer_fee(amount: i64, daily_used: i64, daily_limit: i64) -> i64
+  requires amount >= 1 && amount <= 10000000 && daily_used >= 0 && daily_used <= 2000000000 && daily_limit >= 0 && daily_limit <= 1000000000
+  ensures result >= 0 && result <= 50000 && result <= amount
+{
+  let b1: i64 = amount;
+  if b1 > 25000 {
+    b1 = 25000;
+  }
+  let rem1: i64 = amount - b1;
+  let b2: i64 = rem1;
+  if b2 > 225000 {
+    b2 = 225000;
+  }
+  let b3: i64 = rem1 - b2;
+  let weighted: i64 = (b1 * 125) + (b2 * 65) + (b3 * 35);
+  let base_fee: i64 = weighted / 10000;
+  let surcharge: i64 = 0;
+  let lhs: i64 = (daily_used + amount) * 100;
+  let rhs: i64 = daily_limit * 80;
+  if lhs > rhs {
+    surcharge = (amount * 25) / 10000;
+  }
+  let fee: i64 = base_fee + surcharge;
+  if fee > 50000 {
+    fee = 50000;
+  }
+  return fee;
+}
