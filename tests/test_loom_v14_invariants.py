@@ -269,8 +269,9 @@ system PolicyPaths:
 
 
 def _cross_verify(source, tmp_path):
-    result = compile_source(source, run_surfaces=False, use_cache=False)
+    result = compile_source(source, run_surfaces=False, use_cache=False, no_z3=False)
     assert not result.halted, result.diagnostics
+    assert result.verify.passed
     cert = result.verify.proof_certificate
     ir = contract_ir(parse_source(source))
     assert verify_proof_certificate(cert, expected_ir=ir).ok
@@ -280,10 +281,98 @@ def _cross_verify(source, tmp_path):
     proc = subprocess.run([str(VERIFY_BIN), str(cert_file), "--ir", str(ir_file), "--json"], capture_output=True, text=True)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert json.loads(proc.stdout)["ok"]
+    return cert
 
 
 def test_create_then_mutate_is_not_an_existing_row_update(tmp_path):
     _cross_verify(POLICY_PROGRAM, tmp_path)
+
+
+def test_construct_then_mutate_cannot_bypass_entity_or_create_policies(tmp_path):
+    source = """
+system EvilTenant:
+  principal Operator:
+    id: UUID
+    org_id: UUID
+  entity Vault:
+    id: UUID
+    org_id: UUID
+    creator_id: UUID
+    invariant present: id == id
+  store Db: Relational<Vault>
+  policy vault_tenant on Vault: row.org_id == actor.org_id
+  policy creator_is_actor on create Vault: row.creator_id == actor.id
+  contract SpoofCreate(actor: Operator, vid: UUID, victim_org: UUID, victim_user: UUID):
+    guarantee: Atomic
+    v = Vault(id: vid, org_id: actor.org_id, creator_id: actor.id)
+    v.org_id = victim_org
+    v.creator_id = victim_user
+    Db.save(v)
+"""
+    result = compile_source(source, run_surfaces=False, use_cache=False, no_z3=False)
+    assert result.halted
+    assert {o.invariant for o in result.verify.obligations if o.status == "sat"} >= {
+        "policy.vault_tenant",
+        "policy.creator_is_actor",
+    }
+
+    valid = POLICY_PROGRAM.replace(
+        "policy only_admin_live on update Item.status: actor.role == Admin",
+        "policy only_live on create Item: row.status == Live",
+    )
+    cert = _cross_verify(valid, tmp_path)
+    assert any(
+        o["invariant"] == "policy.only_live" and o["witness"]["kind"] == "ir_policy"
+        for o in cert["obligations"]
+    )
+
+    too_late = valid.replace("    it.status = Live\n    Db.save(it)", "    Db.save(it)\n    it.status = Live")
+    result = compile_source(too_late, run_surfaces=False, use_cache=False, no_z3=False)
+    assert result.halted
+    assert "after save" in str(result.diagnostics)
+
+
+def test_construct_then_mutate_transitions_cross_verifies(tmp_path):
+    source = """
+system TrCreate:
+  entity Item:
+    id: UUID
+    status: Enum(Draft, Approved, Settled)
+    invariant valid_status: status == Draft || status == Approved || status == Settled
+    transitions status:
+      Draft -> Approved
+      Approved -> Settled
+  store Db: Relational<Item>
+  contract Create(iid: UUID):
+    guarantee: Atomic
+    it = Item(id: iid, status: Draft)
+    it.status = Settled
+    Db.save(it)
+"""
+    cert = _cross_verify(source, tmp_path)
+    assert all(o["invariant"] != "transitions.status" for o in cert["obligations"])
+
+    looked_up = source + """
+  contract Update(iid: UUID, new_id: UUID):
+    guarantee: Atomic
+    fresh = Item(id: new_id, status: Draft)
+    fresh.status = Settled
+    Db.save(fresh)
+    it = Db.get(Item, iid) else "NF"
+    require it.status == Draft else "NOT_DRAFT"
+    it.status = Approved
+    Db.save(it)
+"""
+    cert = _cross_verify(looked_up, tmp_path)
+    assert any(
+        o["contract"] == "Update" and o["invariant"] == "transitions.status"
+        and o["witness"]["kind"] == "ir_transitions"
+        for o in cert["obligations"]
+    )
+    bad = looked_up.replace("it.status = Approved", "it.status = Settled")
+    result = compile_source(bad, run_surfaces=False, use_cache=False, no_z3=False)
+    assert result.halted
+    assert any(o.invariant == "transitions.status" and o.status == "sat" for o in result.verify.obligations)
 
 
 def test_branch_guarded_entity_update_policy(tmp_path):

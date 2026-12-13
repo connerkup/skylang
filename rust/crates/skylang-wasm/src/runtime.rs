@@ -1242,11 +1242,6 @@ impl<'a> ExecEnv<'a> {
                         }
                         row.insert(fname.clone(), v);
                     }
-                    let actor_val = self.actor_param.as_ref().and_then(|ap| self.vars.get(ap)).cloned();
-                    if let Some(pols) = self.ctx.pols_by_ent.get(&ent.name) {
-                        let all_p: Vec<&Policy> = pols.iter().filter(|p| p.action.is_none() || p.action.as_deref() == Some("create")).collect();
-                        check_policy_list(&all_p, actor_val.as_ref(), &row, None, &self.vars, self.ctx, &mut self.step_ctr)?;
-                    }
                     self.vars.insert(binding.clone(), Val::Row(row));
                     self.bindings.insert(binding.clone(), ent.name.clone());
                     self.dirty.insert(binding.clone());
@@ -1308,6 +1303,12 @@ impl<'a> ExecEnv<'a> {
                 let Expr::Name(bname) = obj.as_ref() else {
                     return Err(RtErr::new("runtime_error", "nested field assignment unsupported"));
                 };
+                if self.saved.contains(bname) && !self.lookups.contains_key(bname) {
+                    return Err(RtErr::new(
+                        "unsupported",
+                        format!("cannot mutate constructed binding {bname} after save"),
+                    ));
+                }
                 let ent_name = self
                     .bindings
                     .get(bname)
@@ -1347,7 +1348,7 @@ impl<'a> ExecEnv<'a> {
                 let old_val = row_map.get(fld).cloned().unwrap_or(Val::Null);
 
                 // 1. State-machine transition check before mutation.
-                if op == "=" {
+                if op == "=" && self.lookups.contains_key(bname) {
                     if let Some(td) = ent.transitions.iter().find(|t| &t.field == fld) {
                         if let (Val::Str(from_s), Val::Str(to_s)) = (&old_val, &new_val) {
                             if from_s != to_s {
@@ -1458,22 +1459,27 @@ impl<'a> ExecEnv<'a> {
     }
 
     fn commit_checks(&mut self) -> Result<(), RtErr> {
-        // 1. Entity-level policies on all looked-up rows.
+        // Check policies against final rows before committing.
         let actor_val = self.actor_param.as_ref().and_then(|ap| self.vars.get(ap)).cloned();
-        let lookups = self.lookups.clone();
-        for (bname, ent_name) in lookups {
-            let Some(Val::Row(row_map)) = self.vars.get(&bname).cloned() else {
+        for (bname, ent_name) in &self.bindings {
+            let Some(Val::Row(row_map)) = self.vars.get(bname) else {
                 continue;
             };
-            if let Some(pols) = self.ctx.pols_by_ent.get(&ent_name) {
-                let epols: Vec<&Policy> = pols.iter().filter(|p| p.field.is_none() &&
-                    (p.action.is_none() || p.action.as_deref() == Some("read") ||
-                     (p.action.as_deref() == Some("update") && self.dirty.contains(&bname)))).collect();
+            if let Some(pols) = self.ctx.pols_by_ent.get(ent_name) {
+                let epols: Vec<&Policy> = pols.iter().filter(|p| {
+                    let act = p.action.as_deref();
+                    if self.lookups.contains_key(bname) {
+                        p.field.is_none() && (matches!(act, None | Some("read"))
+                            || (act == Some("update") && self.dirty.contains(bname)))
+                    } else {
+                        matches!(act, None | Some("create"))
+                    }
+                }).collect();
                 check_policy_list(
                     &epols,
                     actor_val.as_ref(),
-                    &row_map,
-                    self.pre_rows.get(&bname),
+                    row_map,
+                    self.pre_rows.get(bname),
                     &self.vars,
                     self.ctx,
                     &mut self.step_ctr,
@@ -2202,6 +2208,59 @@ system MultiWallet:
         assert_eq!(updated.get("ok"), Some(&JsonValue::Bool(true)), "{updated:?}");
         let denied = run("Update", updated.get("state").unwrap().clone());
         assert_eq!(denied.get("error_kind").and_then(JsonValue::as_str), Some("policy"));
+    }
+
+    #[test]
+    fn construct_policies_check_final_rows_before_commit() {
+        let source = r#"system EvilTenant:
+  principal Operator:
+    id: UUID
+    org_id: UUID
+  entity Vault:
+    id: UUID
+    org_id: UUID
+    creator_id: UUID
+    invariant present: id == id
+  store Db: Relational<Vault>
+  policy vault_tenant on Vault: row.org_id == actor.org_id
+  policy creator_is_actor on create Vault: row.creator_id == actor.id
+  contract SpoofCreate(actor: Operator, vid: UUID, victim_org: UUID, victim_user: UUID):
+    guarantee: Atomic
+    v = Vault(id: vid, org_id: actor.org_id, creator_id: actor.id)
+    v.org_id = victim_org
+    v.creator_id = victim_user
+    Db.save(v)
+"#;
+        let state = parse_json(r#"{"Vault":[]}"#).unwrap();
+        let run = |source: &str, org, user| {
+            let req = obj(vec![
+                ("source", JsonValue::Str(source.into())),
+                ("contract", JsonValue::Str("SpoofCreate".into())),
+                ("state", state.clone()),
+                ("allow_unverified", JsonValue::Bool(true)),
+                ("args", parse_json(&format!(
+                    r#"{{"actor":{{"id":"operator-1","org_id":"org-1"}},"vid":"vault-1","victim_org":"{org}","victim_user":"{user}"}}"#
+                )).unwrap()),
+            ]);
+            parse_json(&execute_to_json(&to_canonical_json(&req))).unwrap()
+        };
+        for (org, user) in [("org-victim", "user-victim"), ("org-1", "user-victim")] {
+            let denied = run(source, org, user);
+            assert_eq!(denied.get("error_kind").and_then(JsonValue::as_str), Some("policy"), "{denied:?}");
+            assert_eq!(denied.get("state"), Some(&state));
+        }
+
+        let repaired = source
+            .replace("org_id: actor.org_id, creator_id: actor.id", "org_id: victim_org, creator_id: victim_user")
+            .replace("v.org_id = victim_org", "v.org_id = actor.org_id")
+            .replace("v.creator_id = victim_user", "v.creator_id = actor.id");
+        let created = run(&repaired, "org-victim", "user-victim");
+        assert_eq!(created.get("ok").and_then(JsonValue::as_bool), Some(true), "{created:?}");
+
+        let too_late = repaired.replace("    v.org_id = actor.org_id", "    Db.save(v)\n    v.org_id = actor.org_id");
+        let denied = run(&too_late, "org-victim", "user-victim");
+        assert_eq!(denied.get("error_kind").and_then(JsonValue::as_str), Some("unsupported"), "{denied:?}");
+        assert_eq!(denied.get("state"), Some(&state));
     }
 
 }

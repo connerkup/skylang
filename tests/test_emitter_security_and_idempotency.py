@@ -18,8 +18,8 @@ from pathlib import Path
 import shutil
 import socket
 import subprocess
-import tempfile
 import uuid
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -311,49 +311,60 @@ main().catch((err) => {
 
 
 def test_postgres_duplicate_pk_returns_409_and_startup_migrates(tmp_path: Path):
-    initdb = _find_pg_bin("initdb")
-    pg_ctl = _find_pg_bin("pg_ctl")
+    service_url = os.environ.get("LX_DATABASE_URL")
+    initdb = _find_pg_bin("initdb") if not service_url else None
+    pg_ctl = _find_pg_bin("pg_ctl") if not service_url else None
     psql = _find_pg_bin("psql")
     node_bin = shutil.which("node")
     ts_node_bin = TSCHECK / "node_modules" / "ts-node" / "dist" / "bin.js"
     ts_compiler = TSCHECK / "node_modules" / "typescript"
-    if not initdb or not pg_ctl or not psql or not node_bin or not ts_node_bin.is_file() or not (TSCHECK / "node_modules" / "pg").is_dir():
-        pytest.skip("PostgreSQL 16 binaries and tooling/tscheck node_modules required")
+    has_clients = psql and node_bin and ts_node_bin.is_file() and (TSCHECK / "node_modules" / "pg").is_dir()
+    if service_url:
+        assert has_clients, "LX_DATABASE_URL requires psql and tooling/tscheck dependencies"
+    elif not (has_clients and initdb and pg_ctl):
+        pytest.skip("PostgreSQL 16 binaries and tooling/tscheck dependencies are required")
 
     out_dir = _build_vault_project(tmp_path)
-    cluster_dir = Path(tempfile.mkdtemp(prefix="skylang_p14_pg_"))
+    cluster_dir = tmp_path / "pg"
     data_dir = cluster_dir / "data"
-    log_file = cluster_dir / "pg.log"
-    pg_port = _pick_free_port()
     started = False
+    isolated_db = f"vaulttest_{uuid.uuid4().hex}"
+    admin_url = service_url
+    created = False
     try:
-        r_init = subprocess.run(
-            [str(initdb), "-D", str(data_dir), "-U", "lx", "-A", "trust", "--encoding=UTF8", "--no-locale"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert r_init.returncode == 0, r_init.stderr
-        opts = f"-p {pg_port} -h 127.0.0.1" + ("" if os.name == "nt" else " -k ''")
-        r_start = subprocess.run(
-            [str(pg_ctl), "-D", str(data_dir), "-l", str(log_file), "-o", opts, "-w", "start"],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            close_fds=True,
-            check=False,
-        )
-        assert r_start.returncode == 0, log_file.read_text(encoding="utf-8", errors="replace")
-        started = True
-        admin_url = f"postgresql://lx@127.0.0.1:{pg_port}/postgres"
+        if not admin_url:
+            pg_port = _pick_free_port()
+            log_file = cluster_dir / "pg.log"
+            cluster_dir.mkdir()
+            r_init = subprocess.run(
+                [str(initdb), "-D", str(data_dir), "-U", "lx", "-A", "trust", "--encoding=UTF8", "--no-locale"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert r_init.returncode == 0, r_init.stderr
+            opts = f"-p {pg_port} -h 127.0.0.1" + ("" if os.name == "nt" else " -k ''")
+            r_start = subprocess.run(
+                [str(pg_ctl), "-D", str(data_dir), "-l", str(log_file), "-o", opts, "-w", "start"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+                check=False,
+            )
+            assert r_start.returncode == 0, log_file.read_text(encoding="utf-8", errors="replace")
+            started = True
+            admin_url = f"postgresql://lx@127.0.0.1:{pg_port}/postgres"
+        admin_cmd = [str(psql), "-X", "-v", "ON_ERROR_STOP=1", "-d", admin_url, "-c"]
         r_db = subprocess.run(
-            [str(psql), "-X", "-v", "ON_ERROR_STOP=1", "-d", admin_url, "-c", "CREATE DATABASE vaulttest;"],
+            [*admin_cmd, f"CREATE DATABASE {isolated_db};"],
             capture_output=True,
             text=True,
             check=False,
         )
         assert r_db.returncode == 0, r_db.stderr
-        db_url = f"postgresql://lx@127.0.0.1:{pg_port}/vaulttest"
+        created = True
+        db_url = urlsplit(admin_url)._replace(path=f"/{isolated_db}").geturl()
 
         # Boot server.ts directly WITHOUT running migrate.ts separately -> verifies startup auto-migration
         srv_port = _pick_free_port()
@@ -485,4 +496,11 @@ run().catch((e) => {{ console.error(e); process.exit(1); }});
                 close_fds=True,
                 check=False,
             )
-        shutil.rmtree(cluster_dir, ignore_errors=True)
+        if service_url and created:
+            dropped = subprocess.run(
+                [*admin_cmd, f"DROP DATABASE {isolated_db} WITH (FORCE);"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert dropped.returncode == 0, dropped.stderr

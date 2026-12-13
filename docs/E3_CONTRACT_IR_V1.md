@@ -104,8 +104,10 @@ A Farkas proof is bound to the source: the checker builds every linear row itsel
 
 ## State-machine and policy binding (`ir_transitions`, `ir_policy`)
 
-- **`ir_transitions`:** Verified directly from the IR for `(contract, entity, "transitions.<field>")`. Both checkers walk every reachable path (splitting on `if` and `||` up to `MAX_CASES = 64`), track finite `Enum(<=64)` state sets as `u64` bitmasks narrowed by equality/disequality guards, and check that every assignment `b.<field> = rhs` only crosses edges `(pre, target)` allowed by `transitions.<field>` (or reflexive self-transitions).
-- **`ir_policy`:** Verified directly from the IR for `(contract, entity, "policy.<name>")`. Both checkers track finite-enum bitmasks and scalar path equality/disequality across `if` and `||`-guards, require a declared `principal` parameter in `principals`, and evaluate the policy expression on `actor` and `row` at `construct` sites, at field-level `assign` sites, and at end-of-path for entity-level `lookup` bindings.
+- **`ir_transitions`** verifies `(contract, entity, "transitions.<field>")` directly from the IR. The required obligations are derived from fields written on looked-up bindings. Both checkers walk every reachable path (splitting on `if` and `||` up to `MAX_CASES = 64`), track finite `Enum(<=64)` states as bitmasks narrowed by equality and disequality guards, and check each write to a transition field on a looked-up binding against the declared edges and reflexive self-transitions. A constructed row establishes its initial state at creation.
+- **`ir_policy`** verifies `(contract, entity, "policy.<name>")` directly from the IR. Both checkers track finite-enum bitmasks and scalar path equality and disequality across `if` and `||` guards and require a declared `principal` parameter. They evaluate unscoped and `on create` policies on constructed bindings at the end of each path, after all field writes. On looked-up bindings, entity-level read and update policies are checked at the end of the path, with update policies applying only to written rows. Applicable field policies are also checked at assignment sites.
+
+Finalize constructed rows before saving them. The compiler rejects writes to a newly constructed binding after its save so the row checked at the end of the contract matches the row staged for persistence.
 
 ## Non-vacuity binding (`ir_non_vacuity`, Charter item C2, `v1.4`)
 

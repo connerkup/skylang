@@ -198,7 +198,7 @@ jobs:
 
   postgres-integration:
     name: Live PostgreSQL 16 Integration & Verified Migrations
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     services:
       postgres:
@@ -235,10 +235,12 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client-16
           npm --prefix tooling/tscheck ci
 
       - name: Execute emitted artifacts & SQL migrations against PostgreSQL 16
         env:
           LX_DATABASE_URL: postgresql://lx:lx@127.0.0.1:5432/lx
         run: |
-          pytest -v tests/test_postgres_integration.py tests/test_postgres_laser_forge.py tests/test_postgres_grid_control_tower.py tests/test_postgres_build.py tests/test_v08_durable_workflows.py tests/test_v10_scalable_runtime.py
+          pytest -v tests/test_postgres_integration.py tests/test_postgres_laser_forge.py tests/test_postgres_grid_control_tower.py tests/test_postgres_build.py tests/test_v08_durable_workflows.py tests/test_v10_scalable_runtime.py tests/test_emitter_security_and_idempotency.py

@@ -329,7 +329,7 @@ fn derive_obligations_full(ir: &JsonValue) -> Result<(BTreeSet<Key>, BTreeSet<Ke
         for idx in 0..c.get("ensures").and_then(JsonValue::as_array).map_or(0, |a| a.len()) {
             required.insert(key(&cn, &format!("ensures.{idx}")));
         }
-        for (ent, fld) in &w.mutated {
+        for (ent, fld) in &w.updated_fields {
             if trans_f.get(ent).is_some_and(|fs| fs.contains(fld)) {
                 required.insert(key(ent, &format!("transitions.{fld}")));
             }
@@ -776,7 +776,7 @@ fn step(
             q.ents.insert(b.clone(), ent.to_string());
             let decl = *ents.get(ent).ok_or_else(bad)?;
             let fields = decl.get("fields").and_then(JsonValue::as_array).ok_or_else(bad)?;
-            if let Some(sm) = sec {
+            if sec.is_some() {
                 if t == "lookup" { q.lookups.insert(b.clone(), ent.to_string()); } else { q.lookups.remove(&b); }
                 let mut vals = BTreeMap::new();
                 if t == "construct" {
@@ -789,7 +789,6 @@ fn step(
                     if let Some(vs) = parse_enum(ft) { let m = all_mask(vs.len()); q.masks.insert(k.clone(), (vs, m)); }
                     if let Some(v) = vals.get(fn_) { q.bind_val(&k, v); }
                 }
-                if t == "construct" { if let SecMode::Pol { ent: pe, act, .. } = sm { if ent == *pe && act.is_none_or(|a| a == "create") { sec_chk(sm, &q, &b)?; } } }
             } else if t == "lookup" {
                 let mut vals = Scope::new();
                 for f in fields {
@@ -851,7 +850,7 @@ fn step(
             if let Some(sm) = sec {
                 if op == "=" {
                     if let (SecMode::Trans { en, fld, allowed }, Some((b, f))) = (sm, path_s.split_once('.')) {
-                        if q.ents.get(b).map(String::as_str) == Some(*en) && f == *fld {
+                        if q.lookups.get(b).map(String::as_str) == Some(*en) && f == *fld {
                             let (vs, pre) = q.masks.get(path_s).cloned().ok_or_else(|| format!("{en}.{fld} is not a bounded Enum"))?;
                             let tgt = q.resolve_mask(rhs, &vs).ok_or_else(|| format!("cannot resolve transition target for {path_s}"))?;
                             for si in 0..vs.len() {
@@ -1191,9 +1190,16 @@ fn check_ir_sec(ir: &JsonValue, entry: &BTreeMap<String, JsonValue>, is_policy: 
             act: pol.as_array().and_then(|a| a.get(4)).and_then(JsonValue::as_str),
         };
         let end = exec(body, p0, &ents, &EntTypes::new(), &Fns::new(), &mut None, Some(&sm))?;
-        if let SecMode::Pol { fld: None, act, .. } = sm {
-            if act.is_none_or(|a| matches!(a, "read" | "update")) {
-                for q in &end { for (b, en) in &q.lookups { if en == ename && (act != Some("update") || q.written.contains(b)) { sec_chk(&sm, q, b)?; } } }
+        if let SecMode::Pol { fld, act, .. } = sm {
+            for q in &end {
+                for (b, en) in &q.ents {
+                    let applies = if q.lookups.contains_key(b) {
+                        fld.is_none() && (matches!(act, None | Some("read")) || (act == Some("update") && q.written.contains(b)))
+                    } else {
+                        matches!(act, None | Some("create"))
+                    };
+                    if en == ename && applies { sec_chk(&sm, q, b)?; }
+                }
             }
         }
     }

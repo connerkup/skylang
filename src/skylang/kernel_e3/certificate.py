@@ -192,7 +192,7 @@ def _derive_obligations_full(ir: Dict[str, Any]) -> Tuple[set, set, List[Tuple[K
             required.update((cn, ent, inv) for inv, sc in invs.get(ent, [])
                             if sc is None or (sc == "create" and ent in constructed) or (sc == "update" and ent in updated))
         required.update((cn, cn, f"ensures.{i}") for i in range(len(c.get("ensures", []))))
-        for ent, fld in mutated:
+        for ent, fld in updated_fields:
             if fld in trans_f.get(ent, ()):
                 required.add((cn, ent, f"transitions.{fld}"))
         for pn, pe, pf, _, *pa in pols:
@@ -495,8 +495,6 @@ def _step(s: Any, q: _Path, ctx: Any, ovf: Any = None, sec: Any = None) -> List[
                     q.masks[k] = (vs, (1 << len(vs)) - 1)
                 if fn in vals:
                     _bind_val(q, k, vals[fn])
-            if t == "construct":
-                sec("construct", q, b, en)
             return [q]
         if t == "lookup":
             q.fields[s[1]] = {f: q.fresh(ty) for f, ty in ents[s[2]]["fields"]}
@@ -726,7 +724,8 @@ def check_ir_sec(ir: Dict[str, Any], entry: Dict[str, Any], is_policy: bool) -> 
         allowed = {(a, b) for a, b in next(t for t in ents[en].get("transitions", []) if t[0] == fld)[1]}
 
         def hook(ev: str, q: _Path, path: str, rhs: Any) -> None:
-            if ev == "pre" and "." in path and path.split(".", 1)[1] == fld and q.ents.get(path.split(".", 1)[0]) == en:
+            root, _, field = path.partition(".")
+            if ev == "pre" and field == fld and q.lookups.get(root) == en:
                 if path not in q.masks:
                     raise ValueError(f"{en}.{fld} is not a bounded Enum")
                 vs, pre = q.masks[path]
@@ -751,17 +750,20 @@ def check_ir_sec(ir: Dict[str, Any], entry: Dict[str, Any], is_policy: bool) -> 
             if _eval_pol(q, pol[3], {"actor": actor, "row": b}) is not True:
                 raise ValueError(f"policy {pname} not proved for {b}")
 
-        def hook(ev: str, q: _Path, a: str, b: Any) -> None:
-            if (ev == "construct" and b == pol[1] and act in (None, "create")) or (
-                ev == "post" and "." in a and a.split(".", 1)[1] == pol[2] and q.ents.get(a.split(".", 1)[0]) == pol[1]
-                and (act is None or (act == "update" and a.split(".", 1)[0] in q.lookups))
-            ):
-                chk(q, a if ev == "construct" else a.split(".", 1)[0])
+        def hook(ev: str, q: _Path, path: str, _: Any) -> None:
+            root, dot, field = path.partition(".")
+            if (ev == "post" and dot and field == pol[2] and q.ents.get(root) == pol[1]
+                    and (act is None or (act == "update" and root in q.lookups))):
+                chk(q, root)
 
         end = _exec(con["body"], p0, (ents, {}, {}), None, hook)
-        for q in (end if pol[2] is None and act in (None, "read", "update") else []):
-            for b, en in sorted(q.lookups.items()):
-                if en == pol[1] and (act != "update" or b in q.written):
+        for q in end:
+            for b, en in sorted(q.ents.items()):
+                if b in q.lookups:
+                    applies = pol[2] is None and (act in (None, "read") or (act == "update" and b in q.written))
+                else:
+                    applies = act in (None, "create")
+                if en == pol[1] and applies:
                     chk(q, b)
     return True, "ok"
 

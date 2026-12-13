@@ -596,7 +596,7 @@ def _exec_paths(
                     bname, fld = key.split(".", 1)
                     if bname in env.bindings and (ent := entities.get(env.bindings[bname])) is not None:
                         b_ent = (bname, ent.name, fld)
-                        if stmt.op == "=" and any(t.field_name == fld for t in getattr(ent, "transitions", [])):
+                        if bname in env.lookups and stmt.op == "=" and any(t.field_name == fld for t in getattr(ent, "transitions", [])):
                             td = next(t for t in ent.transitions if t.field_name == fld)
                             allowed = {(r.from_state, to) for r in td.rules for to in r.to_states}
                             ts = trans_state.setdefault((ent.name, fld), {"sat": False, "unk": False, "rules": td.rules})
@@ -691,8 +691,6 @@ def _exec_paths(
                                 needs_z3.append(f"{key} := {expression_to_source(fval)}")
                         if fty in refs:
                             _check_ref(refs[fty], fval, iv, env, refs, ent.name, ref_state)
-                    cpols = [p for p in pols_by_ent.get(ent.name, []) if getattr(p, "action", None) in (None, "create")]
-                    _eval_policies_on(cpols, env, actor, stmt.binding, pol_state)
                 nxt.append(env)
             elif isinstance(stmt, ast.IfStatement):
                 for truth, body in ((True, stmt.then_body), (False, stmt.else_body)):
@@ -759,15 +757,18 @@ def _analyze_transition(
     ref_state: Dict[Tuple[str, str], Dict[str, Any]] = {}
     end_paths = _exec_paths(tr.operations, [env], entities, refs, pols_by_ent, actor, tr.contract, bindings, needs_z3, overflows, trans_state, pol_state, ref_state)
     for p in end_paths:
-        for b, en in sorted(p.lookups.items()):
-            epols = [
-                pol for pol in pols_by_ent.get(en, [])
-                if pol.field_name is None
-                and (
-                    getattr(pol, "action", None) in (None, "read")
-                    or (getattr(pol, "action", None) == "update" and b in p.written)
-                )
-            ]
+        for b, en in sorted(p.bindings.items()):
+            epols = []
+            for pol in pols_by_ent.get(en, []):
+                act = getattr(pol, "action", None)
+                if b in p.lookups:
+                    applies = pol.field_name is None and (
+                        act in (None, "read") or (act == "update" and b in p.written)
+                    )
+                else:
+                    applies = act in (None, "create")
+                if applies:
+                    epols.append(pol)
             _eval_policies_on(epols, p, actor, b, pol_state)
 
     obs, tiers, entries, ok_all = [], {}, [], True

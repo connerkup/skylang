@@ -775,6 +775,7 @@ def _lower_system_execs(system: System, *, is_query: bool) -> List[Transition]:
         )
         dirty: set[str] = set()
         saved: set[str] = set()
+        constructed: set[str] = set()
         emitted_effects: set[str] = set()
         top_scope = dict(transition.params)
         top_locals: set[str] = set()
@@ -989,6 +990,10 @@ def _lower_system_execs(system: System, *, is_query: bool) -> List[Transition]:
                         )
                 elif isinstance(operation, AssignmentStatement):
                     binding = _name(operation.target.target, "assignment")
+                    if binding in constructed and binding in saved:
+                        raise TransitionLoweringError(
+                            f"{contract.name}: cannot mutate constructed binding {binding} after save"
+                        )
                     entity_name = transition.bindings.get(binding)
                     entity = entities.get(entity_name or "")
                     if entity is None or not any(
@@ -1199,6 +1204,7 @@ def _lower_system_execs(system: System, *, is_query: bool) -> List[Transition]:
                     transition.creates.append(
                         ResourceAccess("", operation.entity, operation.binding)
                     )
+                    constructed.add(operation.binding)
                     dirty.add(operation.binding)
                     transition.postconditions.extend(
                         f"{operation.binding}: {expression_to_source(inv.expression)}"

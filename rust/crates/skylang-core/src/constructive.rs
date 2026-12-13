@@ -106,8 +106,11 @@ fn exec_paths(
                         };
                         let target_b_ent: Option<(String, String, String)> =
                             if let Some((bname, fld)) = key.split_once('.') {
+                                if env.saved_creates.contains(bname) {
+                                    env.write_after_create_save = Some(bname.to_string());
+                                }
                                 if let Some(ent) = env.bindings.get(bname).and_then(|en| entities.get(en)) {
-                                    if op == "=" {
+                                    if op == "=" && env.lookups.contains_key(bname) {
                                         if let Some(td) = ent.transitions.iter().find(|t| t.field == fld) {
                                             let allowed: BTreeSet<(String, String)> = td
                                                 .rules
@@ -301,13 +304,6 @@ fn exec_paths(
                                 check_ref(r, fval, iv, &env, refs, &ent.name, ref_state);
                             }
                         }
-                        if let Some(pols) = pols_by_ent.get(&ent.name) {
-                            let all_p: Vec<&Policy> = pols
-                                .iter()
-                                .filter(|p| matches!(p.action.as_deref(), None | Some("create")))
-                                .collect();
-                            eval_policies_on(&all_p, &env, actor, binding, pol_state);
-                        }
                     }
                     nxt.push(env);
                 }
@@ -351,7 +347,15 @@ fn exec_paths(
                         }
                     }
                 }
-                Stmt::Save { .. } | Stmt::Return { .. } | Stmt::Outcome { .. } => {
+                Stmt::Save { binding, .. } => {
+                    env.saved_creates.extend(
+                        env.bindings.keys().filter(|b| {
+                            !env.lookups.contains_key(*b) && binding.as_ref().is_none_or(|target| target == *b)
+                        }).cloned()
+                    );
+                    nxt.push(env);
+                }
+                Stmt::Return { .. } | Stmt::Outcome { .. } => {
                     nxt.push(env);
                 }
                 Stmt::Other { kind, .. } => {
@@ -513,15 +517,29 @@ fn analyze_contract(
         &mut pol_state,
         &mut ref_state,
     );
+    if let Some(b) = end_paths.iter().find_map(|p| p.write_after_create_save.as_ref()) {
+        diags.push(Diagnostic {
+            code: "LXE303".to_string(),
+            message: format!("{}: cannot mutate constructed binding {b} after save", con.name),
+            line: con.span.line,
+            col: con.span.col,
+        });
+        return (0, false);
+    }
     for p in &end_paths {
-        for (b, en) in &p.lookups {
+        for (b, en) in &p.bindings {
             if let Some(pols) = pols_by_ent.get(en) {
                 let epols: Vec<&Policy> = pols
                     .iter()
                     .filter(|pol| {
-                        pol.field.is_none()
-                            && (matches!(pol.action.as_deref(), None | Some("read"))
-                                || (pol.action.as_deref() == Some("update") && p.written.contains(b)))
+                        let act = pol.action.as_deref();
+                        if p.lookups.contains_key(b) {
+                            pol.field.is_none()
+                                && (matches!(act, None | Some("read"))
+                                    || (act == Some("update") && p.written.contains(b)))
+                        } else {
+                            matches!(act, None | Some("create"))
+                        }
                     })
                     .collect();
                 eval_policies_on(&epols, p, actor.as_deref(), b, &mut pol_state);

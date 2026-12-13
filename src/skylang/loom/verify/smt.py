@@ -601,6 +601,7 @@ def _verify_program_impl(
         fresh: Dict[str, z3.ExprRef] = {}
         changed: set[str] = set()
         write_guards: Dict[str, List[Any]] = {}
+        construct_guards: Dict[str, List[Any]] = {}
         constructed: set[str] = set()
         # Side conditions are discharged against the premises in force where the
         # expression appears, so a later guard cannot retroactively justify
@@ -1224,49 +1225,9 @@ def _verify_program_impl(
                             )
                     cur_fields[operation.binding] = encoded
                     constructed.add(operation.binding)
-                    ent_policies = [
-                        pol
-                        for pol in policies_by_entity.get(operation.entity, [])
-                        if getattr(pol, "action", None) in (None, "create")
-                    ]
-                    if ent_policies:
-                        scope = list(premises) + ([guard] if guard is not None else [])
-                        for pol in ent_policies:
-                            if transition.principal_param is None:
-                                pending.append(
-                                    (
-                                        SideCondition(
-                                            f"policy.{pol.name}",
-                                            z3.BoolVal(False),
-                                            f"{pol.name}: constructing {operation.entity} requires a principal parameter",
-                                            entity=operation.entity,
-                                        ),
-                                        scope,
-                                    )
-                                )
-                            else:
-                                actor_name, _actor_t = transition.principal_param
-                                p_names = dict(cur_names)
-                                p_names["actor"] = cur_names[actor_name]
-                                p_names["row"] = encoded
-                                pol_z3 = collect(
-                                    pol.expression,
-                                    guard=guard,
-                                    active_names=p_names,
-                                    active_types=cur_types,
-                                    active_fields=cur_fields,
-                                )
-                                pending.append(
-                                    (
-                                        SideCondition(
-                                            f"policy.{pol.name}",
-                                            pol_z3,
-                                            f"{pol.name} on {operation.entity}",
-                                            entity=operation.entity,
-                                        ),
-                                        scope,
-                                    )
-                                )
+                    construct_guards.setdefault(operation.binding, []).append(
+                        guard if guard is not None else z3.BoolVal(True)
+                    )
                 elif isinstance(operation, WhereStatement):
                     list_type = f"List<{operation.entity},{operation.limit}>"
                     w_val, _w_free, w_prems = symbolic_alloc(
@@ -1516,21 +1477,28 @@ def _verify_program_impl(
 
             exec_smt_block(transition.operations, names, live_types, fields, None)
 
-            for binding_name, entity_name in read_lookups:
+            read_or_create = [(b, e, "read", None) for b, e in read_lookups]
+            read_or_create.extend(
+                (b, transition.bindings[b], "create", z3.Or(*construct_guards[b]))
+                for b in sorted(constructed)
+            )
+            for binding_name, entity_name, action, guard in read_or_create:
                 ent_policies = [
                     pol
                     for pol in policies_by_entity.get(entity_name, [])
-                    if pol.field_name is None and getattr(pol, "action", None) in (None, "read")
+                    if getattr(pol, "action", None) in (None, action)
+                    and (action == "create" or pol.field_name is None)
                 ]
                 for pol in ent_policies:
-                    scope = list(premises)
+                    scope = list(premises) + ([guard] if guard is not None else [])
                     if transition.principal_param is None:
+                        operation = "constructing" if action == "create" else "reading"
                         pending.append(
                             (
                                 SideCondition(
                                     f"policy.{pol.name}",
                                     z3.BoolVal(False),
-                                    f"{pol.name}: reading {entity_name} requires a principal parameter",
+                                    f"{pol.name}: {operation} {entity_name} requires a principal parameter",
                                     entity=entity_name,
                                 ),
                                 scope,
@@ -1543,6 +1511,7 @@ def _verify_program_impl(
                         p_names["row"] = fields[binding_name]
                         pol_z3 = collect(
                             pol.expression,
+                            guard=guard,
                             active_names=p_names,
                             active_types=live_types,
                             active_fields=fields,

@@ -67,8 +67,8 @@ outside the constructive fragment remain explicitly `proved_by_z3_oracle`.
 
 The amended E3 v2 checker lock (2026-12-12) pins these Git blob IDs:
 
-- `src/skylang/kernel_e3/certificate.py`: `b4068a74bc00f7194079c4f76003cbc34a58401a`
-- `rust/crates/skylang-e3/src/certificate.rs`: `790ba6b942f2936b64f9b6af4a76f72302ac00f2`
+- `src/skylang/kernel_e3/certificate.py`: `1f14bdcdc733f17a8db4897472faa939c38cdc97`
+- `rust/crates/skylang-e3/src/certificate.rs`: `b2347b3bdd4422047ce9dec27e3fd2a6bedfd991`
 
 The rebuilt release verifier passed source-binding cross-verification and
 the Loom v1.4 policy regressions. Checker budget and symmetric example proof
