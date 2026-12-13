@@ -134,6 +134,7 @@ jobs:
             tests/test_project_lockfile_cache.py \
             tests/test_cli_init_doctor.py \
             tests/test_release_packaging.py \
+            tests/test_site_landing.py \
             tests/test_v09_e3_kernel.py \
             tests/test_e3_v2_budgets.py \
             tests/test_e3_fail_closed_unmodelled.py \
