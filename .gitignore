@@ -43,3 +43,4 @@ academy/public/skylang_wasm.wasm
 release-dist/
 *.png
 !academy/public/og-card.png
+!site/og-card.png

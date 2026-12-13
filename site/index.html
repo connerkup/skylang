@@ -1,0 +1,242 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>SkyLang | Verification-First Compiler, Polyglot Weaving Frame &amp; E3 Kernel</title>
+    <meta
+      name="description"
+      content="SkyLang separates invariants, policies, and state machines in Loom (.lx) from execution in Forge (.z), Clay (.ly), PostgreSQL, and TypeScript, verified by E3 v2 Rust/Wasm checkers and Z3."
+    />
+    <link rel="canonical" href="https://skylang.dev/" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="stylesheet" href="/styles.css" />
+
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="SkyLang" />
+    <meta property="og:url" content="https://skylang.dev/" />
+    <meta property="og:title" content="SkyLang | Verification-First Compiler &amp; Polyglot Weaving Frame" />
+    <meta
+      property="og:description"
+      content="Verify invariants, state machines, policies, and compute kernels before emitting a single line of backend code. Try interactive verification in SkyLang Academy."
+    />
+    <meta property="og:image" content="https://skylang.dev/og-card.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="SkyLang | Verification-First Compiler &amp; Polyglot Weaving Frame" />
+    <meta
+      name="twitter:description"
+      content="Verify invariants, state machines, policies, and compute kernels before emitting backend code. Zero LLMs inside SkyLang."
+    />
+    <meta name="twitter:image" content="https://skylang.dev/og-card.png" />
+
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap"
+      rel="stylesheet"
+    />
+  </head>
+  <body id="top">
+    <header class="site-header">
+      <div class="container nav-row">
+        <a class="brand" href="#top">
+          <img src="/favicon.svg" alt="SkyLang mark" width="22" height="22" />
+          <span>SkyLang</span>
+        </a>
+        <nav class="nav-links" aria-label="Primary navigation">
+          <a href="#architecture">Architecture</a>
+          <a href="#code">Verified Loom</a>
+          <a href="#quickstart">Quickstart</a>
+          <a href="https://github.com/connerkup/skylang">GitHub</a>
+          <a class="nav-cta" href="https://learn.skylang.dev">Launch Academy</a>
+        </nav>
+      </div>
+    </header>
+
+    <main>
+      <section class="hero">
+        <div class="container">
+          <div class="status-pill">MIT Licensed · Public on GitHub · Re-locked E3 v2 Kernel</div>
+          <h1>Separate what must never break from how code executes.</h1>
+          <p class="hero-lead">
+            SkyLang is a verification-first deterministic compiler and polyglot weaving frame. Declare invariants,
+            authorization policies, state machines, and atomic contracts in Loom (<code>.lx</code>), bind native or
+            WebAssembly compute kernels in Forge (<code>.z</code>) and Clay (<code>.ly</code>), verify proofs via
+            zero-dependency E3 Rust/Wasm checkers and Z3, and emit verified PostgreSQL 16, Express/TypeScript, Wasm,
+            and OpenAPI artifacts in one pass.
+          </p>
+          <div class="cta-row">
+            <a class="btn btn-primary" href="https://learn.skylang.dev">Try SkyLang Academy in Browser</a>
+            <a class="btn btn-secondary" href="https://github.com/connerkup/skylang">View Public Repository</a>
+            <a class="btn btn-secondary" href="#quickstart">Install CLI</a>
+          </div>
+        </div>
+      </section>
+
+      <section id="architecture" class="section">
+        <div class="container">
+          <div class="section-header">
+            <h2>Four Architecture Pillars</h2>
+            <p>
+              Determinism and formal verification only (zero LLMs inside the compiler). E3 keeps the trusted checking
+              kernel small while Z3 automates discharge and counterexamples outside the product TCB.
+            </p>
+          </div>
+          <div class="grid-2">
+            <article class="card">
+              <div class="card-kicker">01 · Loom (.lx)</div>
+              <h3>Polyglot Weaving Frame</h3>
+              <p>
+                Model entities, invariants, finite-enum <code>transitions</code>, tenant/role <code>policy</code> rules,
+                refinement types, durable PostgreSQL sagas, and explicit <code>fabric</code>, <code>seam</code>, and
+                <code>stitch</code> boundaries across modules resolved with multi-file <code>import</code>.
+              </p>
+            </article>
+            <article class="card">
+              <div class="card-kicker">02 · Forge (.z) &amp; Clay (.ly)</div>
+              <h3>Verified Compute to WebAssembly 1.0</h3>
+              <p>
+                Write systems arithmetic, bounded loops (<code>invariant</code> + <code>decreases</code>), or
+                fuel-trapped <code>unbounded fn</code> kernels in Forge, discharge safe 64-bit arithmetic, and lower
+                through Clay IR directly into deterministic Wasm 1.0 modules.
+              </p>
+            </article>
+            <article class="card">
+              <div class="card-kicker">03 · DoF &amp; WorldDiff</div>
+              <h3>Degrees of Freedom &amp; World Collapse</h3>
+              <p>
+                Collapse admissible specs cleanly with <code>skylang worlds</code>, <code>skylang collapse</code>, and
+                <code>system Impl refines Spec</code>. Detect contradictory rules early (<code>DoF = 0</code>), gate
+                schema migrations (<code>LXM001</code>), and merge parallel semantic edits via <code>WorldDiff</code>.
+              </p>
+            </article>
+            <article class="card">
+              <div class="card-kicker">04 · Re-locked E3 v2 TCB</div>
+              <h3>Small Zero-Dep Rust &amp; Wasm Checkers</h3>
+              <p>
+                <code>skylang-e3</code>, <code>skylang-core</code>, and <code>skylang-wasm</code> check source-bound
+                <code>skylang.proof_cert.v2</code> certificates (<code>Contract IR v1.4</code>:
+                <code>ir_farkas</code>, <code>ir_transitions</code>, <code>ir_policy</code>,
+                <code>ir_non_vacuity</code>) natively and client-side in your browser, with Z3 as the host oracle.
+              </p>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <section id="code" class="section">
+        <div class="container">
+          <div class="section-header">
+            <h2>Fail-Closed Before Codegen</h2>
+            <p>
+              Every mutating contract proves entity invariants, transitions, access policies, and overflow bounds
+              against concrete domains before any PostgreSQL or TypeScript file is written.
+            </p>
+          </div>
+          <div class="split">
+            <pre><code>system Treasury:
+  dof: 1
+  principal Operator:
+    id: UUID
+    orgId: UUID
+    role: Enum(Viewer, Approver)
+
+  entity Account:
+    id: UUID
+    orgId: UUID
+    balance: Currency(USD)
+    status: Enum(Active, Frozen)
+    transitions status:
+      Active -&gt; Frozen
+    invariant solvent: balance &gt;= 0.00
+
+  store Db: Relational&lt;Account&gt;
+  policy org_approver on Account:
+    actor.orgId == row.orgId &amp;&amp; actor.role == Approver
+
+  contract Withdraw(actor: Operator, id: UUID, amount: Currency(USD)):
+    guarantee: Atomic
+    require amount &gt;= 0.01 &amp;&amp; amount &lt;= 10000.00 else "BAD_AMOUNT"
+    acct = Db.get(Account, id) else "NOT_FOUND"
+    require actor.orgId == acct.orgId &amp;&amp; actor.role == Approver else "FORBIDDEN"
+    require acct.balance &gt;= amount else "INSUFFICIENT_FUNDS"
+    acct.balance = acct.balance - amount
+    Db.save(acct)</code></pre>
+            <ul class="check-list">
+              <li>
+                <strong>Zero-Z3 E3 Verification</strong>
+                <span>
+                  <code>skylang check --no-z3</code>, <code>skylang-native check</code>, and
+                  <code>learn.skylang.dev</code> prove <code>solvent</code>, <code>org_approver</code>, and
+                  non-vacuity witnesses constructively, emitting a source-bound <code>skylang.proof_cert.v2</code>.
+                </span>
+              </li>
+              <li>
+                <strong>Concrete Counterexamples (LXV001)</strong>
+                <span>
+                  Drop the approver role check, remove the balance guard, or flip a state edge: compilation halts with
+                  a concrete counterexample witness and emits zero backend code.
+                </span>
+              </li>
+              <li>
+                <strong>Verified Emission (skylang build)</strong>
+                <span>
+                  Emits PostgreSQL 16 DDL, Express/Knex routers with canonical lock ordering, transactional outbox,
+                  OpenAPI 3.0.3, typed <code>client.ts</code> SDK, Wasm kernels, and <code>proof_cert.json</code>.
+                </span>
+              </li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <section id="quickstart" class="section">
+        <div class="container">
+          <div class="section-header">
+            <h2>Get Started in Two Minutes</h2>
+            <p>
+              Run zero-install verification in SkyLang Academy or scaffold a local Loom + Forge service from source.
+            </p>
+          </div>
+          <div class="quickstart-box">
+            <pre><code>git clone https://github.com/connerkup/skylang.git
+cd skylang
+python -m venv .venv
+# Activate .venv, then install:
+pip install -e ".[dev]"
+
+skylang doctor
+skylang init my-ledger
+skylang check my-ledger
+skylang build my-ledger --out my-ledger/dist
+skylang verify-cert my-ledger/dist/proof_cert.json --native --source my-ledger</code></pre>
+            <div class="cta-row">
+              <a class="btn btn-primary" href="https://learn.skylang.dev">
+                Open SkyLang Academy (22 Lessons + 13 Sandbox Templates)
+              </a>
+              <a class="btn btn-secondary" href="https://github.com/connerkup/skylang/blob/main/docs/ROADMAP.md">
+                Read Architecture Roadmap
+              </a>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div class="container footer-row">
+        <span>SkyLang · Open-source MIT · Built for deterministic verification.</span>
+        <div class="footer-links">
+          <a href="https://github.com/connerkup/skylang">Repository</a>
+          <a href="https://learn.skylang.dev">Academy</a>
+          <a href="https://github.com/connerkup/skylang/blob/main/docs/LANGUAGE_SPEC_V1.md">Language Spec</a>
+          <a href="https://github.com/connerkup/skylang/blob/main/docs/MOUTH_E_Z3_TCB.md">E3 v2 TCB</a>
+          <a href="https://github.com/connerkup/skylang/blob/main/LICENSE">MIT License</a>
+        </div>
+      </div>
+    </footer>
+  </body>
+</html>

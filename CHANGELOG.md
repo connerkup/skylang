@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Public landing site for `https://skylang.dev` (`site/`, `#8`):**
+  - Added static responsive landing page (`site/index.html`, `site/styles.css`, `site/favicon.svg`, `site/og-card.png`, `site/README.md`) presenting SkyLang's four pillars (Loom, Forge/Clay, DoF/WorldDiff, and re-locked E3 v2), quickstart CLI workflow (`skylang doctor` / `init` / `check` / `build` / `verify-cert`), and direct links to `connerkup/skylang` and `https://learn.skylang.dev` with automated HTML/link validation in `tests/test_site_landing.py`.
 - **Packaging & release automation (`#5`):**
   - Added `repository.workspace`, `homepage.workspace`, `keywords`, `categories`, and pinned intra-workspace versions on `skylang-e3`, `skylang-core`, and `skylang-wasm` plus `editors/vscode/{LICENSE,.vscodeignore}` so `cargo publish --dry-run --workspace`, `python -m build`, and `@vscode/vsce package` verify continuously in `.github/workflows/ci.yml`.
   - Added tag-triggered `.github/workflows/release.yml` (PyPI OIDC Trusted Publishing, ordered crates.io upload, VS Code Marketplace upload, GitHub Release assets + `SHA256SUMS.txt`), `tooling/check_release_versions.py`, `docs/RELEASE_PROCESS.md`, and `tests/test_release_packaging.py`.
