@@ -130,6 +130,46 @@ export function signJwtHs256(
   return `${data}.${b64UrlEncode(sig)}`;
 }
 
+export const SKYLANG_PRINCIPAL_LOCAL = "__skylangPrincipal";
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const EMAIL_RE = /^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/;
+
+export interface PrincipalFieldSpec {
+  name: string;
+  type: string;
+  enumValues?: string[];
+}
+
+function validatePrincipalField(val: unknown, spec: PrincipalFieldSpec): boolean {
+  if (val === undefined || val === null) return false;
+  if (spec.type === "UUID" || (spec.type.startsWith("Ref<") && spec.type.endsWith(">"))) {
+    return typeof val === "string" && UUID_RE.test(val);
+  }
+  if (spec.type === "Email") {
+    return typeof val === "string" && EMAIL_RE.test(val);
+  }
+  if (spec.type === "Enum") {
+    return typeof val === "string" && (!spec.enumValues || spec.enumValues.includes(val));
+  }
+  if (spec.type === "String") {
+    return typeof val === "string" && val.length > 0;
+  }
+  if (spec.type === "Bool") {
+    return typeof val === "boolean";
+  }
+  if (spec.type === "Int") {
+    return typeof val === "number" && Number.isInteger(val) && val >= -2147483648 && val <= 2147483647;
+  }
+  if (spec.type === "Quantity" || spec.type === "Currency") {
+    return typeof val === "number" && Number.isSafeInteger(val);
+  }
+  if (spec.type === "Timestamp") {
+    return typeof val === "number" && Number.isSafeInteger(val) && val >= 0 && val <= 253402300799999;
+  }
+  return true;
+}
+
 export function verifyJwtHs256(
   token: string,
   secret: string
@@ -145,7 +185,15 @@ export function verifyJwtHs256(
   } catch {
     throw new Error("UNAUTHORIZED");
   }
-  if (!hdr || hdr.alg !== "HS256" || !claims || typeof claims !== "object") {
+  if (
+    !hdr ||
+    typeof hdr !== "object" ||
+    Array.isArray(hdr) ||
+    hdr.alg !== "HS256" ||
+    !claims ||
+    typeof claims !== "object" ||
+    Array.isArray(claims)
+  ) {
     throw new Error("UNAUTHORIZED");
   }
   const data = `${hdrB64}.${bodyB64}`;
@@ -154,41 +202,53 @@ export function verifyJwtHs256(
   if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) {
     throw new Error("UNAUTHORIZED");
   }
-  if (typeof claims.exp === "number" && claims.exp < Math.floor(Date.now() / 1000)) {
-    throw new Error("UNAUTHORIZED");
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (claims.exp !== undefined) {
+    if (typeof claims.exp !== "number" || !Number.isFinite(claims.exp) || claims.exp < nowSec) {
+      throw new Error("UNAUTHORIZED");
+    }
+  }
+  if (claims.nbf !== undefined) {
+    if (typeof claims.nbf !== "number" || !Number.isFinite(claims.nbf) || claims.nbf > nowSec) {
+      throw new Error("UNAUTHORIZED");
+    }
   }
   return claims as Record<string, unknown>;
 }
 
 export function requirePrincipalMiddleware(
-  paramName: string,
-  requiredFields: string[],
+  _paramName: string,
+  requiredFields: Array<string | PrincipalFieldSpec>,
   getSecret: () => string,
-  isQuery = false
+  _isQuery = false
 ): RequestHandler {
+  const specs: PrincipalFieldSpec[] = requiredFields.map((item) =>
+    typeof item === "string" ? { name: item, type: "String" } : item
+  );
   return (req, res, next) => {
     const authHdr = req.headers.authorization;
     if (typeof authHdr !== "string" || !authHdr.startsWith("Bearer ")) {
       return res.status(401).json({ error: "UNAUTHORIZED" });
     }
     const token = authHdr.slice("Bearer ".length).trim();
+    if (!token) {
+      return res.status(401).json({ error: "UNAUTHORIZED" });
+    }
     let claims: Record<string, unknown>;
     try {
       claims = verifyJwtHs256(token, getSecret());
     } catch {
       return res.status(401).json({ error: "UNAUTHORIZED" });
     }
-    for (const fld of requiredFields) {
-      if (claims[fld] === undefined || claims[fld] === null) {
+    const sanitized: Record<string, unknown> = {};
+    for (const spec of specs) {
+      const val = claims[spec.name];
+      if (!validatePrincipalField(val, spec)) {
         return res.status(401).json({ error: "UNAUTHORIZED" });
       }
+      sanitized[spec.name] = val;
     }
-    if (isQuery) {
-      req.headers["x-skylang-actor"] = JSON.stringify(claims);
-    } else {
-      if (!req.body || typeof req.body !== "object") req.body = {};
-      req.body[paramName] = claims;
-    }
+    (res.locals as Record<string, unknown>)[SKYLANG_PRINCIPAL_LOCAL] = sanitized;
     return next();
   };
 }
@@ -221,7 +281,7 @@ export async function runMigrations(
     const existing = await client.query<{ name: string }>(
       "SELECT name FROM _skylang_migrations"
     );
-    const seen = new Set(existing.rows.map((r) => r.name));
+    const seen = new Set(existing.rows.map((r: { name: string }) => r.name));
     if (!fs.existsSync(migrationsDir)) return appliedNow;
     const files = fs
       .readdirSync(migrationsDir)
@@ -337,6 +397,24 @@ export function startOutboxLoop(intervalMs = 2000): { stop: () => void } {
 '''
 
 
+def _principal_field_specs(p_decl: Any, refinements: Dict[str, Any]) -> List[Dict[str, Any]]:
+    if not p_decl:
+        return []
+    specs: List[Dict[str, Any]] = []
+    for fld in p_decl.fields:
+        tname = fld.type_name
+        targs = list(getattr(fld, "type_args", []) or [])
+        while tname in refinements:
+            ref = refinements[tname]
+            tname = ref.base_type
+            targs = list(getattr(ref, "base_args", []) or [])
+        entry: Dict[str, Any] = {"name": fld.name, "type": tname}
+        if tname == "Enum" and targs:
+            entry["enumValues"] = targs
+        specs.append(entry)
+    return specs
+
+
 def _emit_server_ts(
     system: Any,
     transitions_prog: Any,
@@ -344,6 +422,7 @@ def _emit_server_ts(
     wasm_names: List[str],
 ) -> str:
     principals = {p.name: p for p in getattr(system, "principals", [])}
+    refinements = {r.name: r for r in getattr(system, "refinements", [])}
     sys_transitions = [
         t for t in getattr(transitions_prog, "transitions", []) if t.system == system.name
     ]
@@ -365,8 +444,8 @@ def _emit_server_ts(
         if tr is not None and tr.principal_param is not None:
             p_param, p_type = tr.principal_param
             p_decl = principals.get(p_type)
-            req_fields = [f.name for f in p_decl.fields] if p_decl else []
-            req_json = json.dumps(req_fields)
+            req_specs = _principal_field_specs(p_decl, refinements)
+            req_json = json.dumps(req_specs)
             middleware_mounts.append(
                 f'  app.post("/{c.name.lower()}", requirePrincipalMiddleware({json.dumps(p_param)}, {req_json}, getSecret, false));'
             )
@@ -380,8 +459,8 @@ def _emit_server_ts(
         if qt is not None and qt.principal_param is not None:
             p_param, p_type = qt.principal_param
             p_decl = principals.get(p_type)
-            req_fields = [f.name for f in p_decl.fields] if p_decl else []
-            req_json = json.dumps(req_fields)
+            req_specs = _principal_field_specs(p_decl, refinements)
+            req_json = json.dumps(req_specs)
             middleware_mounts.append(
                 f'  app.get("/{q.name.lower()}", requirePrincipalMiddleware({json.dumps(p_param)}, {req_json}, getSecret, true));'
             )
@@ -493,6 +572,7 @@ def _emit_server_ts(
 import express from "express";
 import {{ randomBytes }} from "node:crypto";
 import {{ db }} from "./infrastructure";
+import {{ runMigrations }} from "./migrate";
 import {{
   requirePrincipalMiddleware,
   signJwtHs256,
@@ -597,13 +677,21 @@ export function createApp(opts?: {{ jwtSecret?: string }}): express.Express {{
 
 if (require.main === module) {{
   const port = Number(process.env.PORT || 3000);
-  const app = createApp();
-  const srv = app.listen(port, () => {{
-    console.log(`SkyLang {system.name} listening on :${{port}}`);
+  (async () => {{
+    if (process.env.SKYLANG_SKIP_MIGRATE !== "1") {{
+      await runMigrations();
+    }}
+    const app = createApp();
+    const srv = app.listen(port, () => {{
+      console.log(`SkyLang {system.name} listening on :${{port}}`);
+    }});
+    const shutdown = () => srv.close(() => process.exit(0));
+    process.on("SIGTERM", shutdown);
+    process.on("SIGINT", shutdown);
+  }})().catch((err) => {{
+    console.error(err);
+    process.exit(1);
   }});
-  const shutdown = () => srv.close(() => process.exit(0));
-  process.on("SIGTERM", shutdown);
-  process.on("SIGINT", shutdown);
 }}
 '''
 
@@ -972,6 +1060,7 @@ def _emit_package_json(system_name: str) -> str:
             "devDependencies": {
                 "@types/express": "^5.0.6",
                 "@types/node": "^26.1.1",
+                "@types/pg": "^8.15.6",
                 "typescript": "^5.9.3",
             },
         },
