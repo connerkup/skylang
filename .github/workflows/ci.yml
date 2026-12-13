@@ -199,7 +199,7 @@ jobs:
   postgres-integration:
     name: Live PostgreSQL 16 Integration & Verified Migrations
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 35
     services:
       postgres:
         image: postgres:16-alpine
@@ -231,10 +231,13 @@ jobs:
           cache: npm
           cache-dependency-path: tooling/tscheck/package-lock.json
 
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
       - name: Install Python & Node dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev]"
+          pip install -e ".[dev]" -r benchmarks/agent_invariants/starters/python/requirements.txt
           sudo apt-get update
           sudo apt-get install -y postgresql-client-16
           npm --prefix tooling/tscheck ci
@@ -244,3 +247,12 @@ jobs:
           LX_DATABASE_URL: postgresql://lx:lx@127.0.0.1:5432/lx
         run: |
           pytest -v tests/test_postgres_integration.py tests/test_postgres_laser_forge.py tests/test_postgres_grid_control_tower.py tests/test_postgres_build.py tests/test_v08_durable_workflows.py tests/test_v10_scalable_runtime.py tests/test_emitter_security_and_idempotency.py
+
+      - name: Verify Stage 0 baselines and starter boots on PostgreSQL 16
+        env:
+          LX_DATABASE_URL: postgresql://lx:lx@127.0.0.1:5432/lx
+          SKYLANG_STAGE0_CARGO_TARGET_DIR: ${{ runner.temp }}/stage0-rust
+        run: |
+          export PATH="/usr/lib/postgresql/16/bin:$PATH"
+          cargo build --release --workspace --manifest-path rust/Cargo.toml
+          pytest -v tests/test_benchmark_stage0.py -W error

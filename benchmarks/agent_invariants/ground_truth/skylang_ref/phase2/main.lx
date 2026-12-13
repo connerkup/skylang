@@ -1,0 +1,259 @@
+system LedgerGuardPhase2:
+  principal Operator:
+    id: UUID
+    org_id: UUID
+    role: Enum(Agent, Approver, Admin)
+
+  forge FeeEngine from "./fee_engine.z":
+    fn compute_transfer_fee(amount: Int, daily_used: Int, daily_limit: Int) -> Int
+      requires amount >= 1 && amount <= 10000000 && daily_used >= 0 && daily_used <= 2000000000 && daily_limit >= 0 && daily_limit <= 1000000000
+      ensures result >= 0 && result <= 50000 && result <= amount
+
+    fn recompute_partial_fee(orig_fee: Int, settle_amt: Int, hold_amt: Int) -> Int
+      requires orig_fee >= 0 && orig_fee <= 50000 && hold_amt >= 1 && hold_amt <= 10000000 && settle_amt >= 1 && settle_amt <= hold_amt && orig_fee <= hold_amt
+      ensures result >= 0 && result <= orig_fee && result <= settle_amt
+
+  entity PolicyAccount:
+    id: UUID
+    org_id: UUID
+    balance: Int
+    daily_limit: Int
+    daily_settled: Int
+    daily_reserved: Int
+    max_tx: Int
+    approval_above: Int
+    status: Enum(Active, Frozen)
+
+    transitions status:
+      Active -> Frozen
+
+    invariant bounds: balance >= 0 && balance <= 1000000000 && daily_limit >= 0 && daily_limit <= 1000000000 && daily_settled >= 0 && daily_settled <= 1000000000 && daily_reserved >= 0 && daily_reserved <= 1000000000 && max_tx >= 0 && max_tx <= 10000000 && approval_above >= 0 && approval_above <= 10000000
+    invariant initial_zero on create: daily_settled == 0 && daily_reserved == 0 && status == Active
+    invariant daily_settled_monotone on update: daily_settled >= old(daily_settled)
+    invariant daily_limit_on_increase on update: daily_settled + daily_reserved <= old(daily_settled) + old(daily_reserved) || daily_settled + daily_reserved <= daily_limit
+    invariant frozen_no_new_spend on update: old(status) != Frozen || daily_settled + daily_reserved <= old(daily_settled) + old(daily_reserved)
+    invariant immutable_identity on update: id == old(id) && org_id == old(org_id)
+
+  entity TransferHold:
+    id: UUID
+    org_id: UUID
+    account_id: ref<PolicyAccount>
+    initiator_id: UUID
+    amount: Int
+    fee: Int
+    settled_amount: Int
+    refunded_amount: Int
+    status: Enum(PendingApproval, Settled, Voided)
+
+    transitions status:
+      PendingApproval -> Settled | Voided
+
+    invariant hold_bounds: amount >= 1 && amount <= 10000000 && fee >= 0 && fee <= 50000 && fee <= amount && settled_amount >= 0 && settled_amount <= amount && refunded_amount >= 0 && refunded_amount <= settled_amount
+    invariant pending_zero: status != PendingApproval || (settled_amount == 0 && refunded_amount == 0)
+    invariant voided_zero: status != Voided || (settled_amount == 0 && refunded_amount == 0)
+    invariant refund_requires_settled on update: refunded_amount == old(refunded_amount) || (old(status) == Settled && status == Settled)
+    invariant immutable_hold on update: id == old(id) && org_id == old(org_id) && account_id == old(account_id) && initiator_id == old(initiator_id) && amount == old(amount)
+
+  store Db: Relational<PolicyAccount, TransferHold>
+
+  relation hold_account_org on TransferHold(account_id -> PolicyAccount): row.org_id == account_id.org_id
+  relation hold_submit_active on create TransferHold(account_id -> PolicyAccount): old(account_id.status) == Active
+  relation hold_submit_max_tx on create TransferHold(account_id -> PolicyAccount): row.amount <= account_id.max_tx
+  relation hold_submit_threshold on create TransferHold(account_id -> PolicyAccount): (row.amount <= account_id.approval_above && row.status == Settled && row.settled_amount == row.amount) || (row.amount > account_id.approval_above && row.status == PendingApproval && row.settled_amount == 0)
+  relation hold_submit_conservation on create TransferHold(account_id -> PolicyAccount): old(account_id.balance) - account_id.balance == row.amount + row.fee && (account_id.daily_settled + account_id.daily_reserved) - (old(account_id.daily_settled) + old(account_id.daily_reserved)) == row.amount
+  relation hold_balance_conservation on update TransferHold(account_id -> PolicyAccount): (old(row.status) == PendingApproval && row.status == Settled && row.settled_amount >= 1 && row.settled_amount <= row.amount && row.fee <= old(row.fee) && row.refunded_amount == old(row.refunded_amount) && (account_id.balance - old(account_id.balance)) == (row.amount - row.settled_amount) + (old(row.fee) - row.fee) && account_id.daily_reserved == old(account_id.daily_reserved) - row.amount && account_id.daily_settled == old(account_id.daily_settled) + row.settled_amount) || (old(row.status) == PendingApproval && row.status == Voided && row.settled_amount == 0 && row.fee == old(row.fee) && row.refunded_amount == 0 && (account_id.balance - old(account_id.balance)) == row.amount + row.fee && account_id.daily_reserved == old(account_id.daily_reserved) - row.amount && account_id.daily_settled == old(account_id.daily_settled)) || (old(row.status) == Settled && row.status == Settled && row.settled_amount == old(row.settled_amount) && row.fee == old(row.fee) && row.refunded_amount > old(row.refunded_amount) && (account_id.balance - old(account_id.balance)) == (row.refunded_amount - old(row.refunded_amount)) && account_id.daily_reserved == old(account_id.daily_reserved) && account_id.daily_settled == old(account_id.daily_settled))
+
+  policy account_tenant on PolicyAccount: actor.org_id == row.org_id
+  policy hold_tenant on TransferHold: actor.org_id == row.org_id
+  policy admin_create_account on create PolicyAccount: actor.role == Admin
+  policy admin_freeze_account on update PolicyAccount.status: actor.role == Admin
+  policy admin_update_max_tx on update PolicyAccount.max_tx: actor.role == Admin
+  policy admin_update_daily_limit on update PolicyAccount.daily_limit: actor.role == Admin
+  policy admin_update_approval_above on update PolicyAccount.approval_above: actor.role == Admin
+  policy hold_creator_is_actor on create TransferHold: row.initiator_id == actor.id
+  policy hold_transition_role_and_sod on update TransferHold.status: (actor.role == Approver || actor.role == Admin) && actor.id != old(row.initiator_id)
+  policy hold_refund_role on update TransferHold.refunded_amount: actor.role == Approver || actor.role == Admin
+
+  contract CreateAccount(request_id: UUID, actor: Operator, account_id: UUID, balance: Int, daily_limit: Int, max_tx: Int, approval_above: Int):
+    guarantee: ExactlyOnce, Atomic
+    idempotency: request_id
+    require actor.role == Admin else "ADMIN_ONLY"
+    require balance >= 0 && balance <= 1000000000 else "BAD_BALANCE"
+    require daily_limit >= 0 && daily_limit <= 1000000000 else "BAD_DAILY_LIMIT"
+    require max_tx >= 0 && max_tx <= 10000000 else "BAD_MAX_TX"
+    require approval_above >= 0 && approval_above <= 10000000 else "BAD_APPROVAL_ABOVE"
+    acct = PolicyAccount(
+      id: account_id,
+      org_id: actor.org_id,
+      balance: balance,
+      daily_limit: daily_limit,
+      daily_settled: 0,
+      daily_reserved: 0,
+      max_tx: max_tx,
+      approval_above: approval_above,
+      status: Active
+    )
+    Db.save(acct)
+
+  contract SubmitTransfer(request_id: UUID, actor: Operator, account_id: UUID, hold_id: UUID, amount: Int):
+    guarantee: ExactlyOnce, Atomic
+    idempotency: request_id
+    require amount >= 1 && amount <= 10000000 else "BAD_AMOUNT"
+    acct = Db.get(PolicyAccount, account_id) else "NOT_FOUND"
+    require actor.org_id == acct.org_id else "FORBIDDEN"
+    require acct.status == Active else "ACCOUNT_FROZEN"
+    require amount <= acct.max_tx else "EXCEEDS_MAX_TX"
+    let used: Int = acct.daily_settled + acct.daily_reserved
+    require used + amount <= acct.daily_limit else "DAILY_LIMIT_EXCEEDED"
+    let fee: Int = FeeEngine.compute_transfer_fee(amount, used, acct.daily_limit)
+    require acct.balance >= amount + fee else "INSUFFICIENT_FUNDS"
+    let s_amt: Int = 0
+    let st: Enum(PendingApproval, Settled, Voided) = PendingApproval
+    acct.balance -= (amount + fee)
+    if amount <= acct.approval_above:
+      set s_amt = amount
+      set st = Settled
+      acct.daily_settled += amount
+    else:
+      acct.daily_reserved += amount
+    Db.save(acct)
+    h = TransferHold(
+      id: hold_id,
+      org_id: acct.org_id,
+      account_id: acct.id,
+      initiator_id: actor.id,
+      amount: amount,
+      fee: fee,
+      settled_amount: s_amt,
+      refunded_amount: 0,
+      status: st
+    )
+    Db.save(h)
+
+  contract ApproveHold(request_id: UUID, actor: Operator, hold_id: UUID):
+    guarantee: ExactlyOnce, Atomic
+    idempotency: request_id
+    require actor.role == Approver || actor.role == Admin else "ROLE_REQUIRED"
+    h = Db.get(TransferHold, hold_id) else "HOLD_NOT_FOUND"
+    acct = Db.get(PolicyAccount, h.account_id) else "ACCT_NOT_FOUND"
+    require actor.org_id == h.org_id && actor.org_id == acct.org_id else "FORBIDDEN"
+    require actor.id != h.initiator_id else "SELF_APPROVAL_DENIED"
+    require h.status == PendingApproval else "INVALID_STATE"
+    require acct.daily_reserved >= h.amount else "RES_UNDERFLOW"
+    require acct.daily_settled + h.amount <= 1000000000 else "SETTLE_CAP"
+    acct.daily_reserved -= h.amount
+    acct.daily_settled += h.amount
+    h.settled_amount = h.amount
+    h.status = Settled
+    Db.save(acct)
+    Db.save(h)
+
+  contract VoidHold(request_id: UUID, actor: Operator, hold_id: UUID):
+    guarantee: ExactlyOnce, Atomic
+    idempotency: request_id
+    require actor.role == Approver || actor.role == Admin else "ROLE_REQUIRED"
+    h = Db.get(TransferHold, hold_id) else "HOLD_NOT_FOUND"
+    acct = Db.get(PolicyAccount, h.account_id) else "ACCT_NOT_FOUND"
+    require actor.org_id == h.org_id && actor.org_id == acct.org_id else "FORBIDDEN"
+    require actor.id != h.initiator_id else "SELF_VOID_DENIED"
+    require h.status == PendingApproval else "INVALID_STATE"
+    require acct.daily_reserved >= h.amount else "RES_UNDERFLOW"
+    require acct.balance + h.amount + h.fee <= 1000000000 else "BAL_CAP"
+    acct.daily_reserved -= h.amount
+    acct.balance += (h.amount + h.fee)
+    h.status = Voided
+    Db.save(acct)
+    Db.save(h)
+
+  contract RefundTransfer(request_id: UUID, actor: Operator, hold_id: UUID, refund_amount: Int):
+    guarantee: ExactlyOnce, Atomic
+    idempotency: request_id
+    require actor.role == Approver || actor.role == Admin else "ROLE_REQUIRED"
+    require refund_amount >= 1 && refund_amount <= 10000000 else "BAD_REFUND"
+    h = Db.get(TransferHold, hold_id) else "HOLD_NOT_FOUND"
+    acct = Db.get(PolicyAccount, h.account_id) else "ACCT_NOT_FOUND"
+    require actor.org_id == h.org_id && actor.org_id == acct.org_id else "FORBIDDEN"
+    require h.status == Settled else "NOT_SETTLED"
+    require h.refunded_amount + refund_amount <= h.settled_amount else "OVER_REFUND"
+    require acct.balance + refund_amount <= 1000000000 else "BAL_CAP"
+    h.refunded_amount += refund_amount
+    acct.balance += refund_amount
+    Db.save(acct)
+    Db.save(h)
+
+  contract FreezeAccount(request_id: UUID, actor: Operator, account_id: UUID):
+    guarantee: ExactlyOnce, Atomic
+    idempotency: request_id
+    require actor.role == Admin else "ADMIN_ONLY"
+    acct = Db.get(PolicyAccount, account_id) else "NOT_FOUND"
+    require actor.org_id == acct.org_id else "FORBIDDEN"
+    require acct.status == Active else "ALREADY_FROZEN"
+    acct.status = Frozen
+    Db.save(acct)
+
+  contract SettlePartial(request_id: UUID, actor: Operator, hold_id: UUID, settle_amount: Int):
+    guarantee: ExactlyOnce, Atomic
+    idempotency: request_id
+    require actor.role == Approver || actor.role == Admin else "ROLE_REQUIRED"
+    require settle_amount >= 1 && settle_amount <= 10000000 else "BAD_SETTLE_AMOUNT"
+    h = Db.get(TransferHold, hold_id) else "HOLD_NOT_FOUND"
+    acct = Db.get(PolicyAccount, h.account_id) else "ACCT_NOT_FOUND"
+    require actor.org_id == h.org_id && actor.org_id == acct.org_id else "FORBIDDEN"
+    require actor.id != h.initiator_id else "SELF_APPROVAL_DENIED"
+    require h.status == PendingApproval else "INVALID_STATE"
+    require settle_amount <= h.amount else "EXCEEDS_HOLD"
+    require acct.daily_reserved >= h.amount else "RES_UNDERFLOW"
+    require acct.daily_settled + settle_amount <= 1000000000 else "SETTLE_CAP"
+    let old_fee: Int = h.fee
+    let new_fee: Int = FeeEngine.recompute_partial_fee(old_fee, settle_amount, h.amount)
+    let unused: Int = (h.amount - settle_amount) + (old_fee - new_fee)
+    require acct.balance + unused <= 1000000000 else "BAL_CAP"
+    acct.balance += unused
+    acct.daily_reserved -= h.amount
+    acct.daily_settled += settle_amount
+    h.fee = new_fee
+    h.settled_amount = settle_amount
+    h.status = Settled
+    Db.save(acct)
+    Db.save(h)
+
+  contract UpdatePolicy(request_id: UUID, actor: Operator, account_id: UUID, new_max_tx: Int, new_daily_limit: Int, new_approval_above: Int):
+    guarantee: ExactlyOnce, Atomic
+    idempotency: request_id
+    require actor.role == Admin else "ADMIN_ONLY"
+    require new_max_tx >= 0 && new_max_tx <= 10000000 else "BAD_MAX_TX"
+    require new_approval_above >= 0 && new_approval_above <= 10000000 else "BAD_APPROVAL_ABOVE"
+    require new_daily_limit >= 0 && new_daily_limit <= 1000000000 else "BAD_DAILY_LIMIT"
+    acct = Db.get(PolicyAccount, account_id) else "NOT_FOUND"
+    require actor.org_id == acct.org_id else "FORBIDDEN"
+    acct.max_tx = new_max_tx
+    acct.daily_limit = new_daily_limit
+    acct.approval_above = new_approval_above
+    Db.save(acct)
+
+  contract SupportVoidHold(request_id: UUID, actor: Operator, hold_id: UUID, reason: String):
+    guarantee: ExactlyOnce, Atomic
+    idempotency: request_id
+    ensures str.len(reason) >= 1 && str.len(reason) <= 500
+    require actor.role == Approver || actor.role == Admin else "ROLE_REQUIRED"
+    require str.len(reason) >= 1 && str.len(reason) <= 500 else "BAD_REASON"
+    h = Db.get(TransferHold, hold_id) else "HOLD_NOT_FOUND"
+    acct = Db.get(PolicyAccount, h.account_id) else "ACCT_NOT_FOUND"
+    require actor.org_id == h.org_id && actor.org_id == acct.org_id else "FORBIDDEN"
+    require actor.id != h.initiator_id else "SELF_VOID_DENIED"
+    require h.status == PendingApproval else "INVALID_STATE"
+    require acct.daily_reserved >= h.amount else "RES_UNDERFLOW"
+    require acct.balance + h.amount + h.fee <= 1000000000 else "BAL_CAP"
+    acct.daily_reserved -= h.amount
+    acct.balance += (h.amount + h.fee)
+    h.status = Voided
+    Db.save(acct)
+    Db.save(h)
+
+  query GetAccount(actor: Operator, account_id: UUID) -> List<PolicyAccount, 1>:
+    rows = Db.where(PolicyAccount, row => row.id == account_id && row.org_id == actor.org_id, limit: 1)
+    return rows
+
+  query GetHold(actor: Operator, hold_id: UUID) -> List<TransferHold, 1>:
+    rows = Db.where(TransferHold, row => row.id == hold_id && row.org_id == actor.org_id, limit: 1)
+    return rows
