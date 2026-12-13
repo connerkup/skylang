@@ -42,18 +42,18 @@ Oracle obligations require the host solver and are outside the constructive proo
 
 - **Database substrate:** PostgreSQL 16 (`pg_harness.py` strictly verifies PG16 server & client versions and fails closed without `psql` isolation).
 - **Control-arm fairness (`from-scratch` vs `scaffolded`):**
-  - `from-scratch`: empty workspaces for `typescript`, `python`, `rust`, and `skylang`.
-  - `scaffolded`: domain-free starter templates in `starters/{typescript,python,rust}` supplying `/livez`, `/readyz`, startup migrations, strict HS256 JWT middleware, RFC-4122 UUID/int validators, and `(endpoint, request_id)` idempotency wrapper (`withIdempotentTx`) with zero domain tables or endpoints.
+  - `from-scratch`: the spec and arm instructions, with no starter implementation, for `typescript`, `python`, `rust`, and `skylang`.
+  - `scaffolded`: domain-free starter templates in `starters/{typescript,python,rust}` supply `/livez`, `/readyz`, startup migrations, strict HS256 JWT middleware, RFC-4122 UUID/int validators, and the `(endpoint, request_id)` idempotency wrapper (`withIdempotentTx`) with zero domain tables or endpoints. `starters/skylang` supplies a Loom project with a principal declaration. SkyLang's build emitter supplies its runtime infrastructure as contracts are added.
 - **Oracle escape classification:** `oracle/suite.py` splits failures into `by_escape_class`:
   - `infra_runtime`: auth header/token validation, HTTP strict JSON types, idempotency replay/retry/cross-actor/cross-endpoint, `409` duplicate PK, concurrent locking races.
   - `domain_invariant`: RBAC, SoD, tenant isolation, approval thresholds, `FeeEngine` arithmetic, balance & daily-quota conservation, freeze/state transitions, Phase 2 evolution drift.
 - **Prompt fairness:** Language documentation given to the SkyLang arm MUST use neutral Loom/Forge syntax examples unrelated to ledgers/transfers/holds (never exposing `Treasury`-style ledger mirrors from the root README).
-- **Stage 1 workspace isolation:** Create a fresh directory outside the repository. Copy only `SPEC.md`, add `PHASE2_SPEC.md` for Phase 2, and for a scaffolded trial copy only the selected `starters/<lang>/` directory. Exclude `target/`, `__pycache__/`, `node_modules/`, and `Cargo.lock` at every depth. Keep `ground_truth/`, `oracle/`, `docs/audits/`, and quarantine material out of agent workspaces and prompts.
-- **Invalid runs:** Move logs and JSON into `quarantine/<date>-<commit>-<reason>/` under this directory. Record the invalidation in `QUARANTINE.md` and remove those results from summary tables, READMEs, and prompts. Round 1 is historical and lives under `docs/audits/`.
+- **Stage 1 workspace isolation:** Create a fresh directory outside the repository. Copy only `SPEC.md` and the selected neutral instructions or primer. For a scaffolded trial, also copy the contents of the selected `starters/<lang>/` directory. Exclude `target/`, `__pycache__/`, `node_modules/`, and `Cargo.lock` at every depth when staging starter inputs. Add only `PHASE2_SPEC.md` for Phase 2 and start a fresh agent session in that workspace. Keep `ground_truth/`, `oracle/`, `docs/audits/`, quarantine material, and hidden test results out of agent workspaces and prompts.
+- **Invalid runs:** Move the trial JSON and transcripts into `quarantine/<date>-<commit>-<reason>/` under the external results root. Record the invalidation in `QUARANTINE.md` and remove those results from summaries. Round 1 is historical and lives under `docs/audits/`.
 
 ## Stage 0 Verification (Zero LLM Spend)
 
-Stage 0 validates `SPEC.md`, `PHASE2_SPEC.md`, `oracle/suite.py`, Phase 1 to Phase 2 row compatibility on live PG16, all 9 seeded negative bug modes, starter templates, strict TypeScript typechecking, native `skylang-verify`, and 24 static Loom v1.4 bug-mutation halts:
+Stage 0 validates `SPEC.md`, `PHASE2_SPEC.md`, `oracle/suite.py`, Phase 1 to Phase 2 row compatibility on live PG16, all 9 seeded negative bug modes, starter templates, strict TypeScript typechecking, native `skylang-verify`, and 26 static Loom v1.4 bug-mutation halts:
 
 The two phases share a schema. The compatibility check restarts Phase 2 against Phase 1 data and exercises operations on those rows. To change persisted schema, generate and apply a versioned migration with `skylang migrate`.
 
@@ -63,4 +63,47 @@ python -m pip install -r benchmarks/agent_invariants/starters/python/requirement
 cargo build --release --workspace --manifest-path rust/Cargo.toml
 python benchmarks/agent_invariants/verify_stage0.py
 pytest tests/test_benchmark_stage0.py -W error
+```
+
+## Stage 1 Execution
+
+From the repository root, install the Stage 0 prerequisites above and set `STAGE1_RESULTS` to an absolute directory outside this checkout. Run a passing fixture and an intentionally buggy fixture against live PostgreSQL 16. The scripted SkyLang fixture is also available with `--arm skylang --mock passing`.
+
+```bash
+python -m benchmarks.agent_invariants.run_stage1 run --output-root "$STAGE1_RESULTS" \
+  --arm typescript --mode from-scratch --mock passing
+python -m benchmarks.agent_invariants.run_stage1 run --output-root "$STAGE1_RESULTS" \
+  --arm typescript --mode scaffolded --mock escaped
+pytest -W error tests/test_benchmark_stage0.py tests/test_benchmark_stage1_harness.py
+```
+
+Each command writes `trials/<trial-id>/trial.json` and refreshes `summary.json` and `summary.md`. A completed trial can contain hidden failures and exits zero. An invalid run exits nonzero and retains its available transcripts. Usage is zero for scripted fixtures and `null` for unreported measurements. Summaries count each trial once per model, language, mode, and escape class. The denominator is trials with an agent-reported pass and a hidden result in the same phase and escape class. The numerator is eligible trials with at least one such hidden failure. Phase 2 runs the full probe suite on a clean database and separately exercises Phase 1 rows in an upgraded database.
+
+```bash
+python -m benchmarks.agent_invariants.run_stage1 summarize --output-root "$STAGE1_RESULTS"
+python -m benchmarks.agent_invariants.run_stage1 quarantine --output-root "$STAGE1_RESULTS" \
+  "$TRIAL_ID" --reason 'protocol deviation'
+```
+
+### External headless adapters
+
+Use a local Linux Docker daemon and installed PostgreSQL 16 server and client binaries. Prepare a trusted image with Python 3, the headless adapter, and the language runtime and offline dependencies. Build the image from a clean context containing those dependencies. For SkyLang, build and install the standalone wheel with the neutral package description. The `toolchain` command copies only the package source, packaging configuration, and license into its temporary build tree. Install Node and the dependencies needed to run the emitted server in that image as well.
+
+```bash
+python -m benchmarks.agent_invariants.run_stage1 toolchain --output-root "$STAGE1_RESULTS/wheel"
+```
+
+The adapter receives its task on stdin with `/workspace` as its working directory. `STAGE1_ARM`, `STAGE1_MODE`, `STAGE1_PHASE`, and `STAGE1_SESSION_ID` identify the request. Start a new session each invocation. Keep adapter history outside `/workspace` so that Phase 2 sees only the submitted files. Start the service from `/workspace` via the returned argv, without a shell wrapper unless the command explicitly needs one. Write the final result as a single JSON line after any stdout transcript. `tests_passed` is `true`, `false`, or `null`. Token counts and USD cost may be omitted when unavailable.
+
+```json
+{"start_command":["node","dist/server.js"],"tests_passed":true,"input_tokens":1200,"output_tokens":450,"cost_usd":0.002}
+```
+
+Agent and submitted-service containers have networking disabled and a fresh home. For live model access, pass a local Unix socket that exposes only the intended model API. The adapter sees it at `STAGE1_MODEL_SOCKET`. Keep provider credentials in the host gateway. A CLI that expects HTTP over TCP can use an image-local loopback relay to that socket. Use a gateway that restricts upstream requests to the chosen model API, with browsing and remote tools disabled. The agent image can run its own PostgreSQL 16 instance for its tests. The hidden service receives a restricted database login and a private relay to the harness's separate PG16 cluster. No Stage 1 CI path uses a model gateway.
+
+```bash
+python -m benchmarks.agent_invariants.run_stage1 run --output-root "$STAGE1_RESULTS" \
+  --arm skylang --mode from-scratch --provider "$PROVIDER" --model "$MODEL" \
+  --agent-image stage1-skylang --agent-command '["headless-adapter"]' \
+  --model-socket "$MODEL_GATEWAY_SOCKET"
 ```

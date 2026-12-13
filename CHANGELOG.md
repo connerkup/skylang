@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - R2 core audit: standalone server imports no longer require migration files; scoped update policies agree across compiler/checkers; Contract IR v1.5 versions Loom v1.4 scopes and ensures; browser runtime uses pre-state snapshots and scoped policies/invariants.
 
 ### Added
+- Deterministic LedgerGuard Stage 1 trial runner with a neutral Loom and Forge primer, isolated headless sessions, hidden PostgreSQL 16 checks, and escape-rate reports (#24).
 - **Public landing site for `https://skylang.dev` (`site/`, `#8`):**
   - Added static responsive landing page (`site/index.html`, `site/styles.css`, `site/favicon.svg`, `site/og-card.png`, `site/README.md`) presenting SkyLang's four pillars (Loom, Forge/Clay, DoF/WorldDiff, and re-locked E3 v2), quickstart CLI workflow (`skylang doctor` / `init` / `check` / `build` / `verify-cert`), and direct links to `connerkup/skylang` and `https://learn.skylang.dev` with automated HTML/link validation in `tests/test_site_landing.py`.
 - **Packaging & release automation (`#5`):**

@@ -1,0 +1,5 @@
+system Service:
+  principal Operator:
+    id: UUID
+    org_id: UUID
+    role: Enum(Agent, Approver, Admin)
