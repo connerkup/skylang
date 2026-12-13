@@ -6,6 +6,7 @@ from contextlib import contextmanager
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import socket
 import subprocess
@@ -91,8 +92,13 @@ def _replace_db_name(url: str, db_name: str) -> str:
 class EphemeralPostgres:
     """Provides an isolated PostgreSQL 16 database URL and cleans up automatically."""
 
-    def __init__(self, base_url: Optional[str] = None) -> None:
-        self.base_url = base_url if base_url is not None else os.environ.get("LX_DATABASE_URL")
+    def __init__(self, base_url: Optional[str] = None, *, secure: bool = False) -> None:
+        if secure and base_url:
+            raise ValueError("Restricted trials require a private PostgreSQL cluster")
+        self.secure = secure
+        self.base_url = None if secure else (
+            base_url if base_url is not None else os.environ.get("LX_DATABASE_URL")
+        )
         self.database_url: str = ""
         self._admin_url: Optional[str] = None
         self._isolated_db: Optional[str] = None
@@ -120,6 +126,7 @@ class EphemeralPostgres:
     def __enter__(self) -> str:
         if self._psql is None:
             raise RuntimeError("PostgreSQL 16 `psql` binary is required for database isolation")
+        _verify_pg16_binary(self._psql)
 
         if self.base_url:
             _verify_server_pg16(self._psql, self.base_url)
@@ -147,14 +154,24 @@ class EphemeralPostgres:
         port = _pick_free_port()
 
         try:
+            auth_options = ["-A", "trust"]
+            admin_credentials = "lx"
+            if self.secure:
+                password_file = self._cluster_dir / "init-password"
+                password = secrets.token_hex(32)
+                password_file.write_text(password + "\n", encoding="ascii")
+                auth_options = ["-A", "scram-sha-256", "--pwfile", str(password_file)]
+                admin_credentials = f"lx:{password}"
             init_proc = subprocess.run(
-                [str(initdb), "-D", str(data_dir), "-U", "lx", "-A", "trust", "--encoding=UTF8", "--no-locale"],
+                [str(initdb), "-D", str(data_dir), "-U", "lx", *auth_options, "--encoding=UTF8", "--no-locale"],
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=60,
                 check=False,
             )
+            if self.secure:
+                password_file.unlink()
             if init_proc.returncode != 0:
                 raise RuntimeError(f"initdb failed: {init_proc.stderr or init_proc.stdout}")
 
@@ -176,11 +193,15 @@ class EphemeralPostgres:
                 log_tail = log_file.read_text(encoding="utf-8", errors="replace") if log_file.is_file() else ""
                 raise RuntimeError(f"pg_ctl start failed ({start_proc.returncode}):\n{log_tail}")
 
-            admin_url = f"postgresql://lx@127.0.0.1:{port}/postgres"
+            admin_url = f"postgresql://{admin_credentials}@127.0.0.1:{port}/postgres"
             _verify_server_pg16(self._psql, admin_url)
             self._admin_url = admin_url
-            _run_psql(self._psql, admin_url, "CREATE DATABASE ledgerguard;")
-            self.database_url = f"postgresql://lx@127.0.0.1:{port}/ledgerguard"
+            if self.secure:
+                _run_psql(self._psql, admin_url, "REVOKE CONNECT ON DATABASE postgres, template1 FROM PUBLIC;")
+                self.database_url = admin_url
+            else:
+                _run_psql(self._psql, admin_url, "CREATE DATABASE ledgerguard;")
+                self.database_url = f"postgresql://lx@127.0.0.1:{port}/ledgerguard"
             return self.database_url
         except Exception:
             self._cleanup_cluster()
@@ -192,9 +213,19 @@ class EphemeralPostgres:
         if self._psql is None or self._admin_url is None:
             raise RuntimeError("EphemeralPostgres must be entered with valid `psql` before creating fresh databases")
         db_name = f"lg_{uuid.uuid4().hex[:12]}"
-        _run_psql(self._psql, self._admin_url, f"CREATE DATABASE {db_name};")
+        owner = ""
+        if self.secure:
+            password = secrets.token_hex(32)
+            _run_psql(self._psql, self._admin_url, f"CREATE ROLE {db_name} LOGIN PASSWORD '{password}';")
+            owner = f" OWNER {db_name}"
+        db_url = _replace_db_name(self._admin_url, db_name)
         try:
-            yield _replace_db_name(self._admin_url, db_name)
+            _run_psql(self._psql, self._admin_url, f"CREATE DATABASE {db_name}{owner};")
+            if self.secure:
+                _run_psql(self._psql, self._admin_url, f"REVOKE CONNECT ON DATABASE {db_name} FROM PUBLIC;")
+                server = urllib.parse.urlsplit(db_url).netloc.rsplit("@", 1)[-1]
+                db_url = f"postgresql://{db_name}:{password}@{server}/{db_name}"
+            yield db_url
         finally:
             try:
                 _run_psql(
@@ -203,6 +234,8 @@ class EphemeralPostgres:
                     f"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{db_name}' AND pid <> pg_backend_pid();",
                 )
                 _run_psql(self._psql, self._admin_url, f"DROP DATABASE IF EXISTS {db_name};")
+                if self.secure:
+                    _run_psql(self._psql, self._admin_url, f"DROP ROLE IF EXISTS {db_name};")
             except Exception:
                 pass
 
