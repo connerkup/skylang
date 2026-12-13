@@ -6,7 +6,7 @@ use crate::json::{canonical_hash, JsonValue};
 use crate::rat::Rat;
 
 pub const CERT_SCHEMA: &str = "skylang.proof_cert.v2";
-pub const IR_SCHEMA: &str = "skylang.contract_ir.v1.4";
+pub const IR_SCHEMA: &str = "skylang.contract_ir.v1.5";
 const ROOT_KEYS: [&str; 5] = ["schema", "system", "contract_ir", "summary", "obligations"];
 pub const TIER_CONSTRUCTION: &str = "proved_by_construction";
 pub const TIER_CERTIFICATE: &str = "proved_by_certificate";
@@ -247,6 +247,7 @@ struct Walk<'a> {
     constructed: BTreeSet<String>,
     updated: BTreeSet<String>,
     mutated: BTreeSet<(String, String)>,
+    updated_fields: BTreeSet<(String, String)>,
     closed: bool,
 }
 
@@ -274,7 +275,10 @@ impl Walk<'_> {
                             Some(ents) => {
                                 for e in ents {
                                     self.written.insert(e.clone());
-                                    if self.lu_b.contains(root) { self.updated.insert(e.clone()); }
+                                    if self.lu_b.contains(root) {
+                                        self.updated.insert(e.clone());
+                                        self.updated_fields.insert((e.clone(), fld.to_string()));
+                                    }
                                     self.mutated.insert((e.clone(), fld.to_string()));
                                 }
                             }
@@ -315,7 +319,7 @@ fn derive_obligations_full(ir: &JsonValue) -> Result<(BTreeSet<Key>, BTreeSet<Ke
         let body = c.get("body").and_then(JsonValue::as_array).ok_or_else(bad)?;
         let mut w = Walk {
             invs: &invs, ents: BTreeMap::new(), lu_b: BTreeSet::new(), bound: BTreeSet::new(), looked_up: BTreeSet::new(),
-            written: BTreeSet::new(), constructed: BTreeSet::new(), updated: BTreeSet::new(), mutated: BTreeSet::new(), closed: body.iter().any(has_other),
+            written: BTreeSet::new(), constructed: BTreeSet::new(), updated: BTreeSet::new(), mutated: BTreeSet::new(), updated_fields: BTreeSet::new(), closed: body.iter().any(has_other),
         };
         w.walk(body)?;
         let key = |ent: &str, inv: &str| (cn.clone(), ent.to_string(), inv.to_string());
@@ -337,7 +341,7 @@ fn derive_obligations_full(ir: &JsonValue) -> Result<(BTreeSet<Key>, BTreeSet<Ke
             let trig = match act {
                 Some("create") => w.constructed.contains(pe),
                 Some("read") => w.looked_up.contains(pe),
-                Some("update") => pf.map_or_else(|| w.updated.contains(pe), |f| w.mutated.contains(&(pe.to_string(), f.to_string()))),
+                Some("update") => pf.map_or_else(|| w.updated.contains(pe), |f| w.updated_fields.contains(&(pe.to_string(), f.to_string()))),
                 _ => w.constructed.contains(pe) || (pf.is_none() && w.bound.contains(pe)) || pf.is_some_and(|f| w.mutated.contains(&(pe.to_string(), f.to_string()))),
             };
             if trig {

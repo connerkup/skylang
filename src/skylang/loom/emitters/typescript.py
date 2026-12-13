@@ -856,11 +856,12 @@ def _emit_router_body(
                 binding = operation.target.target
                 if not isinstance(binding, NameExpr):
                     raise ValueError("non-name mutation target")
-                if binding.name not in lookups:
+                if binding.name in lookups:
+                    pending_mutations.setdefault(binding.name, []).append(operation)
+                elif binding.name not in constructs:
                     raise ValueError(
-                        f"mutation target {binding.name} has no preceding lookup"
+                        f"mutation target {binding.name} has no preceding lookup or construction"
                     )
-                pending_mutations.setdefault(binding.name, []).append(operation)
                 if operation.op == "-=":
                     operation_lines.append(
                         f"{pad}{binding.name}.{_col(operation.target.field)} -= {_ts_expr(operation.value, entity_bindings, enum_names, fabric_names=fabric_names, adts=adts)};"

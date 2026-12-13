@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -14,8 +15,8 @@ from skylang.loom.ir.contract_ir import canonical_json, contract_ir
 from skylang.loom.parser import parse_source
 
 ROOT = Path(__file__).resolve().parents[1]
-NATIVE_BIN = ROOT / "rust" / "target" / "release" / "skylang-native.exe"
-VERIFY_BIN = ROOT / "rust" / "target" / "release" / "skylang-verify.exe"
+NATIVE_BIN = ROOT / "rust" / "target" / "release" / ("skylang-native" + (".exe" if os.name == "nt" else ""))
+VERIFY_BIN = ROOT / "rust" / "target" / "release" / ("skylang-verify" + (".exe" if os.name == "nt" else ""))
 
 
 FULL_V14_PROGRAM = """
@@ -246,3 +247,58 @@ system S:
 """
     r4 = compile_source(bad4, run_surfaces=False, use_cache=False)
     assert r4.halted
+
+
+POLICY_PROGRAM = """
+system PolicyPaths:
+  principal Operator:
+    id: UUID
+    role: Enum(Member, Admin)
+  entity Item:
+    id: UUID
+    status: Enum(Draft, Live)
+    invariant valid_status: status == Draft || status == Live
+  store Db: Relational<Item>
+  policy only_admin_live on update Item.status: actor.role == Admin
+  contract CreateAndSet(actor: Operator, iid: UUID):
+    guarantee: Atomic
+    it = Item(id: iid, status: Draft)
+    it.status = Live
+    Db.save(it)
+"""
+
+
+def _cross_verify(source, tmp_path):
+    result = compile_source(source, run_surfaces=False, use_cache=False)
+    assert not result.halted, result.diagnostics
+    cert = result.verify.proof_certificate
+    ir = contract_ir(parse_source(source))
+    assert verify_proof_certificate(cert, expected_ir=ir).ok
+    cert_file, ir_file = tmp_path / "cert.json", tmp_path / "ir.json"
+    cert_file.write_text(json.dumps(cert), encoding="utf-8")
+    ir_file.write_text(json.dumps(ir), encoding="utf-8")
+    proc = subprocess.run([str(VERIFY_BIN), str(cert_file), "--ir", str(ir_file), "--json"], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert json.loads(proc.stdout)["ok"]
+
+
+def test_create_then_mutate_is_not_an_existing_row_update(tmp_path):
+    _cross_verify(POLICY_PROGRAM, tmp_path)
+
+
+def test_branch_guarded_entity_update_policy(tmp_path):
+    source = POLICY_PROGRAM[:POLICY_PROGRAM.index("  policy")] + """
+  policy upd_admin on update Item: actor.role == Admin
+  contract MaybeMutate(actor: Operator, iid: UUID, flag: Bool):
+    guarantee: Atomic
+    it = Db.get(Item, iid) else "NF"
+    if flag:
+      require actor.role == Admin else "ADMIN"
+      it.status = Live
+    Db.save(it)
+"""
+    _cross_verify(source, tmp_path)
+    bad = source.replace('    Db.save(it)', '    else:\n      it.status = Draft\n    Db.save(it)')
+    result = compile_source(bad, run_surfaces=False, use_cache=False)
+    assert result.halted
+    assert not result.verify.passed

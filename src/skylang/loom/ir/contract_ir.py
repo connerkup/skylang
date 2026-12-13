@@ -18,7 +18,7 @@ from typing import Any, Dict, List, Optional
 
 from skylang.loom.ast import nodes as ast
 
-SCHEMA = "skylang.contract_ir.v1.4"
+SCHEMA = "skylang.contract_ir.v1.5"
 
 _OPS = {"and": "&&", "or": "||", "not": "!"}
 

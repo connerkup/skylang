@@ -10,7 +10,7 @@ import re
 from typing import Any, Dict, List, Optional, Tuple
 
 CERT_SCHEMA = "skylang.proof_cert.v2"
-IR_SCHEMA = "skylang.contract_ir.v1.4"
+IR_SCHEMA = "skylang.contract_ir.v1.5"
 _ROOT_KEYS = ("schema", "system", "contract_ir", "summary", "obligations")
 TIER_CONSTRUCTION = "proved_by_construction"
 TIER_CERTIFICATE = "proved_by_certificate"
@@ -159,7 +159,7 @@ def _derive_obligations_full(ir: Dict[str, Any]) -> Tuple[set, set, List[Tuple[K
     bindable: set = set()
     alt_req: List[Tuple[Key, Key]] = []
     for c in ir["contracts"]:
-        ents, lu_b, bound, looked_up, written, constructed, updated, mutated = {}, set(), set(), set(), set(), set(), set(), set()
+        ents, lu_b, bound, looked_up, written, constructed, updated, mutated, updated_fields = {}, set(), set(), set(), set(), set(), set(), set(), set()
         closed = _has_other(c["body"])
 
         def walk(body: List[Any]) -> None:
@@ -179,6 +179,7 @@ def _derive_obligations_full(ir: Dict[str, Any]) -> Tuple[set, set, List[Tuple[K
                         written.update(ents[root])
                         if root in lu_b:
                             updated.update(ents[root])
+                            updated_fields.update((e, fld) for e in ents[root])
                         mutated.update((e, fld) for e in ents[root])
                     else:
                         closed = True
@@ -197,7 +198,7 @@ def _derive_obligations_full(ir: Dict[str, Any]) -> Tuple[set, set, List[Tuple[K
         for pn, pe, pf, _, *pa in pols:
             act = pa[0] if pa else None
             trig = (pe in constructed if act == "create" else pe in looked_up if act == "read"
-                    else ((pe, pf) in mutated if pf else pe in updated) if act == "update"
+                    else ((pe, pf) in updated_fields if pf else pe in updated) if act == "update"
                     else (pe in constructed or (pf is None and pe in bound) or (pf is not None and (pe, pf) in mutated)))
             if trig:
                 alt_req.append(((cn, pe, f"policy.{pn}"), (cn, "arithmetic", f"policy.{pn}")))

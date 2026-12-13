@@ -49,7 +49,7 @@ jobs:
           npm --prefix academy ci
           npm --prefix academy run typecheck
           npm --prefix academy run build
-          pytest -v tests/test_v11_rust_e3_verifier.py tests/test_v11_rust_native_core.py tests/test_v12_wasm_browser_compiler.py tests/test_v12_academy_curriculum.py tests/test_v13_frontend_parity.py tests/test_v13_proof_parity.py tests/test_e3_contract_ir_parity.py tests/test_e3_v2_source_binding.py
+          pytest -v tests/test_v11_rust_e3_verifier.py tests/test_v11_rust_native_core.py tests/test_v12_wasm_browser_compiler.py tests/test_v12_academy_curriculum.py tests/test_v13_frontend_parity.py tests/test_v13_proof_parity.py tests/test_e3_contract_ir_parity.py tests/test_e3_v2_source_binding.py tests/test_loom_v14_invariants.py
 
   loom-and-compiler:
     name: Loom Compiler, Z3 Proofs, WorldDiff & Showcase
@@ -194,7 +194,7 @@ jobs:
 
       - name: TypeScript compiler checks, Studio API & transactional Node runtime tests
         run: |
-          pytest -v tests/test_typescript_typecheck.py tests/test_behavioral_execution.py tests/test_envelope.py tests/test_forge_wasm_joint.py tests/test_forge_turing_wasm.py tests/test_composite_wasm_abi.py tests/test_build_server_sdk.py tests/test_relational_auth_core.py tests/test_grid_control_tower.py tests/test_studio_server.py tests/test_polyglot_fabrics.py tests/test_live_seams_and_stitches.py tests/test_pythonic_loom_and_adts.py tests/test_v06_wasm_workflows_ui.py tests/test_v07_polyglot_fabrics.py tests/test_v07_multiworld_dof_outcomes.py tests/test_v08_durable_workflows.py tests/test_v08_pythonic_loops_and_reactive_ui.py tests/test_v10_production_fabrics.py tests/test_v10_scalable_runtime.py tests/test_v10_conformance_and_adversarial.py
+          pytest -v tests/test_typescript_typecheck.py tests/test_behavioral_execution.py tests/test_envelope.py tests/test_forge_wasm_joint.py tests/test_forge_turing_wasm.py tests/test_composite_wasm_abi.py tests/test_build_server_sdk.py tests/test_relational_auth_core.py tests/test_grid_control_tower.py tests/test_studio_server.py tests/test_polyglot_fabrics.py tests/test_live_seams_and_stitches.py tests/test_pythonic_loom_and_adts.py tests/test_v06_wasm_workflows_ui.py tests/test_v07_polyglot_fabrics.py tests/test_v07_multiworld_dof_outcomes.py tests/test_v08_durable_workflows.py tests/test_v08_pythonic_loops_and_reactive_ui.py tests/test_v10_production_fabrics.py tests/test_v10_scalable_runtime.py tests/test_v10_conformance_and_adversarial.py tests/test_emitter_security_and_idempotency.py
 
   postgres-integration:
     name: Live PostgreSQL 16 Integration & Verified Migrations

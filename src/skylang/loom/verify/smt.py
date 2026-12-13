@@ -600,6 +600,7 @@ def _verify_program_impl(
         fields: Dict[str, Dict[str, Any]] = {}
         fresh: Dict[str, z3.ExprRef] = {}
         changed: set[str] = set()
+        write_guards: Dict[str, List[Any]] = {}
         constructed: set[str] = set()
         # Side conditions are discharged against the premises in force where the
         # expression appears, so a later guard cannot retroactively justify
@@ -739,6 +740,7 @@ def _verify_program_impl(
                     cur_fields[binding] = dict(cur_fields[binding])
                     cur_fields[binding][operation.target.field] = updated
                     changed.add(binding)
+                    write_guards.setdefault(binding, []).append(guard if guard is not None else z3.BoolVal(True))
                     if declared_type in refinements and refinements[declared_type].predicate is not None:
                         ref = refinements[declared_type]
                         ref_z3 = z3_expr(ref.predicate, {"self": updated}, {}, set(), {})
@@ -1566,7 +1568,7 @@ def _verify_program_impl(
                     if pol.field_name is None and getattr(pol, "action", None) == "update"
                 ]
                 for pol in upd_policies:
-                    scope = list(premises)
+                    scope = list(premises) + [z3.Or(*write_guards[binding_name])]
                     if transition.principal_param is None:
                         pending.append(
                             (

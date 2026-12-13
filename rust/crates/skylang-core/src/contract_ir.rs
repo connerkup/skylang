@@ -1,4 +1,4 @@
-//! Canonical contract IR (`skylang.contract_ir.v1.4`), the source binding for E3 v2 certificates.
+//! Canonical contract IR (`skylang.contract_ir.v1.5`), the source binding for E3 v2 certificates.
 //!
 //! Independent twin of `src/skylang/loom/ir/contract_ir.py`; format in
 //! `docs/E3_CONTRACT_IR_V1.md`. Neither front end is trusted: the two must produce
@@ -12,7 +12,7 @@ use skylang_e3::json::{canonical_hash, JsonValue};
 
 use crate::ast::{Expr, Program, Stmt};
 
-pub const SCHEMA: &str = "skylang.contract_ir.v1.4";
+pub const SCHEMA: &str = "skylang.contract_ir.v1.5";
 
 fn s(v: &str) -> JsonValue {
     JsonValue::Str(v.to_string())

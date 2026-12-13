@@ -572,7 +572,6 @@ def _emit_server_ts(
 import express from "express";
 import {{ randomBytes }} from "node:crypto";
 import {{ db }} from "./infrastructure";
-import {{ runMigrations }} from "./migrate";
 import {{
   requirePrincipalMiddleware,
   signJwtHs256,
@@ -679,6 +678,8 @@ if (require.main === module) {{
   const port = Number(process.env.PORT || 3000);
   (async () => {{
     if (process.env.SKYLANG_SKIP_MIGRATE !== "1") {{
+      const migrateMod = "./" + "migrate";
+      const {{ runMigrations }} = require(migrateMod) as {{ runMigrations: () => Promise<string[]> }};
       await runMigrations();
     }}
     const app = createApp();

@@ -645,6 +645,13 @@ fn eval_call(
     ctx: &SysCtx,
     step_ctr: &mut u64,
 ) -> Result<Val, RtErr> {
+    if name == "old" {
+        let [arg] = args else { return Err(RtErr::new("runtime_error", "old expects one argument")); };
+        let Some(Val::Row(pre)) = vars.get("$old") else {
+            return Err(RtErr::new("runtime_error", "old requires a pre-state snapshot"));
+        };
+        return eval_expr(arg, pre, ctx, false, step_ctr);
+    }
     let mut vals = Vec::with_capacity(args.len());
     for a in args {
         vals.push(eval_expr(a, vars, ctx, false, step_ctr)?);
@@ -725,9 +732,17 @@ fn check_refinement_chain(
 }
 
 fn check_entity_invariants(ent: &Entity, row: &BTreeMap<String, Val>, ctx: &SysCtx) -> Result<(), RtErr> {
+    check_scoped_invariants(ent, row, None, ctx)
+}
+
+fn check_scoped_invariants(ent: &Entity, row: &BTreeMap<String, Val>, pre: Option<&BTreeMap<String, Val>>, ctx: &SysCtx) -> Result<(), RtErr> {
     let mut dummy = 0u64;
+    let mut scope = row.clone();
+    if let Some(pre) = pre { scope.insert("$old".into(), Val::Row(pre.clone())); }
     for inv in &ent.invariants {
-        match eval_expr(&inv.expr, row, ctx, false, &mut dummy)? {
+        if matches!(inv.scope.as_deref(), Some("update")) && pre.is_none()
+            || matches!(inv.scope.as_deref(), Some("create")) && pre.is_some() { continue; }
+        match eval_expr(&inv.expr, &scope, ctx, false, &mut dummy)? {
             Val::Bool(true) => {}
             Val::Bool(false) => {
                 return Err(RtErr::new(
@@ -761,6 +776,7 @@ fn check_policy_list<'a>(
     pols: &[&'a Policy],
     actor_val: Option<&Val>,
     row_map: &BTreeMap<String, Val>,
+    pre: Option<&BTreeMap<String, Val>>,
     vars: &BTreeMap<String, Val>,
     ctx: &SysCtx,
     step_ctr: &mut u64,
@@ -775,6 +791,12 @@ fn check_policy_list<'a>(
         let mut scope = vars.clone();
         scope.insert("actor".to_string(), act.clone());
         scope.insert("row".to_string(), Val::Row(row_map.clone()));
+        if let Some(pre) = pre {
+            let mut old_scope = vars.clone();
+            old_scope.insert("actor".into(), act.clone());
+            old_scope.insert("row".into(), Val::Row(pre.clone()));
+            scope.insert("$old".into(), Val::Row(old_scope));
+        }
         let ok = eval_expr(&pol.expr, &scope, ctx, false, step_ctr)?;
         if ok != Val::Bool(true) {
             return Err(RtErr::new(
@@ -1085,6 +1107,7 @@ struct ExecEnv<'a> {
     vars: BTreeMap<String, Val>,
     bindings: BTreeMap<String, String>,
     lookups: BTreeMap<String, String>,
+    pre_rows: BTreeMap<String, BTreeMap<String, Val>>,
     dirty: BTreeSet<String>,
     saved: BTreeSet<String>,
     actor_param: Option<String>,
@@ -1120,6 +1143,7 @@ impl<'a> ExecEnv<'a> {
                         .cloned();
                     match found {
                         Some(row) => {
+                            self.pre_rows.insert(binding.clone(), row.clone());
                             self.vars.insert(binding.clone(), Val::Row(row));
                             self.bindings.insert(binding.clone(), entity.clone());
                             self.lookups.insert(binding.clone(), entity.clone());
@@ -1220,13 +1244,14 @@ impl<'a> ExecEnv<'a> {
                     }
                     let actor_val = self.actor_param.as_ref().and_then(|ap| self.vars.get(ap)).cloned();
                     if let Some(pols) = self.ctx.pols_by_ent.get(&ent.name) {
-                        let all_p: Vec<&Policy> = pols.iter().collect();
-                        check_policy_list(&all_p, actor_val.as_ref(), &row, &self.vars, self.ctx, &mut self.step_ctr)?;
+                        let all_p: Vec<&Policy> = pols.iter().filter(|p| p.action.is_none() || p.action.as_deref() == Some("create")).collect();
+                        check_policy_list(&all_p, actor_val.as_ref(), &row, None, &self.vars, self.ctx, &mut self.step_ctr)?;
                     }
                     self.vars.insert(binding.clone(), Val::Row(row));
                     self.bindings.insert(binding.clone(), ent.name.clone());
                     self.dirty.insert(binding.clone());
                     self.lookups.remove(binding);
+                    self.pre_rows.remove(binding);
                     self.log(span.line, "construct", &format!("{binding} = {entity}(...)"), "constructed row".to_string(), "ok");
                 }
                 Stmt::If { condition, source, then_body, else_body, span } => {
@@ -1369,12 +1394,13 @@ impl<'a> ExecEnv<'a> {
                 if let Some(pols) = self.ctx.pols_by_ent.get(&ent.name) {
                     let fpols: Vec<&Policy> = pols
                         .iter()
-                        .filter(|p| p.field.as_deref() == Some(fld.as_str()))
+                        .filter(|p| p.field.as_deref() == Some(fld.as_str()) && (p.action.is_none() || (p.action.as_deref() == Some("update") && self.pre_rows.contains_key(bname))))
                         .collect();
                     check_policy_list(
                         &fpols,
                         actor_val.as_ref(),
                         &row_map,
+                        self.pre_rows.get(bname),
                         &self.vars,
                         self.ctx,
                         &mut self.step_ctr,
@@ -1440,11 +1466,14 @@ impl<'a> ExecEnv<'a> {
                 continue;
             };
             if let Some(pols) = self.ctx.pols_by_ent.get(&ent_name) {
-                let epols: Vec<&Policy> = pols.iter().filter(|p| p.field.is_none()).collect();
+                let epols: Vec<&Policy> = pols.iter().filter(|p| p.field.is_none() &&
+                    (p.action.is_none() || p.action.as_deref() == Some("read") ||
+                     (p.action.as_deref() == Some("update") && self.dirty.contains(&bname)))).collect();
                 check_policy_list(
                     &epols,
                     actor_val.as_ref(),
                     &row_map,
+                    self.pre_rows.get(&bname),
                     &self.vars,
                     self.ctx,
                     &mut self.step_ctr,
@@ -1457,7 +1486,7 @@ impl<'a> ExecEnv<'a> {
         for bname in &to_check {
             if let (Some(ent_name), Some(Val::Row(row))) = (self.bindings.get(bname), self.vars.get(bname)) {
                 if let Some(ent) = self.ctx.entities.get(ent_name) {
-                    check_entity_invariants(ent, row, self.ctx)?;
+                    check_scoped_invariants(ent, row, self.pre_rows.get(bname), self.ctx)?;
                 }
             }
         }
@@ -1738,6 +1767,7 @@ pub fn execute_to_json(req_json: &str) -> String {
         vars,
         bindings: BTreeMap::new(),
         lookups: BTreeMap::new(),
+        pre_rows: BTreeMap::new(),
         dirty: BTreeSet::new(),
         saved: BTreeSet::new(),
         actor_param,
@@ -2105,4 +2135,73 @@ system MultiWallet:
             Some(125)
         );
     }
+    #[test]
+    fn scoped_invariants_use_entry_snapshot() {
+        let src = r#"system Scoped:
+  entity Item:
+    id: UUID
+    n: Int
+    invariant initial on create: n == 0
+    invariant monotone on update: n >= old(n)
+"#;
+        let program = parse_source(src).unwrap();
+        let sql = crate::emit_preview::emit_sql_preview(&program);
+        assert!(!sql.contains("old(") && !sql.contains("_initial"), "{sql}");
+        let ctx = SysCtx::from_system(&program.systems[0]);
+        let ent = &program.systems[0].entities[0];
+        let pre = BTreeMap::from([("n".into(), Val::Int(5))]);
+        let row = BTreeMap::from([("n".into(), Val::Int(6))]);
+        assert!(check_scoped_invariants(ent, &row, Some(&pre), &ctx).is_ok());
+        assert!(check_scoped_invariants(ent, &pre, Some(&row), &ctx).is_err());
+        assert!(check_scoped_invariants(ent, &row, None, &ctx).is_err());
+        assert!(check_scoped_invariants(ent, &BTreeMap::from([("n".into(), Val::Int(0))]), None, &ctx).is_ok());
+    }
+
+    #[test]
+    fn scoped_policies_select_action_and_use_snapshot() {
+        let source = r#"system Scoped:
+  principal Operator:
+    id: UUID
+  entity Item:
+    id: UUID
+    n: Int
+    invariant initial on create: n == 0
+    invariant monotone on update: n >= old(n)
+  store Db: Relational<Item>
+  policy create_zero on create Item: row.n == 0
+  policy read_nonnegative on read Item: row.n >= 0
+  policy update_once on update Item: row.n == old(row.n) + 1
+  policy first_step on update Item.n: old(row.n) == 0
+  contract Create(actor: Operator, id: UUID):
+    guarantee: Atomic
+    i = Item(id: id, n: 0)
+    Db.save(i)
+  contract Read(actor: Operator, id: UUID):
+    guarantee: Atomic
+    i = Db.get(Item, id) else "NF"
+  contract Update(actor: Operator, id: UUID):
+    guarantee: Atomic
+    i = Db.get(Item, id) else "NF"
+    i.n += 1
+    Db.save(i)
+"#;
+        let run = |contract: &str, state| {
+            let req = obj(vec![
+                ("source", JsonValue::Str(source.into())),
+                ("contract", JsonValue::Str(contract.into())),
+                ("state", state),
+                ("args", parse_json(r#"{"actor":{"id":"operator-1"},"id":"item-1"}"#).unwrap()),
+            ]);
+            parse_json(&execute_to_json(&to_canonical_json(&req))).unwrap()
+        };
+        let created = run("Create", parse_json(r#"{"Item":[]}"#).unwrap());
+        assert_eq!(created.get("ok"), Some(&JsonValue::Bool(true)), "{created:?}");
+        let state = created.get("state").unwrap();
+        assert_eq!(run("Read", state.clone()).get("ok"), Some(&JsonValue::Bool(true)));
+        let updated = run("Update", state.clone());
+        assert_eq!(updated.get("ok"), Some(&JsonValue::Bool(true)), "{updated:?}");
+        let denied = run("Update", updated.get("state").unwrap().clone());
+        assert_eq!(denied.get("error_kind").and_then(JsonValue::as_str), Some("policy"));
+    }
+
 }

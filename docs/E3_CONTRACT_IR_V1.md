@@ -1,4 +1,4 @@
-# Contract IR v1.4 (`skylang.contract_ir.v1.4`)
+# Contract IR v1.5 (`skylang.contract_ir.v1.5`)
 
 The source binding for E3 v2 certificates ([`MOUTH_E_Z3_TCB.md`](MOUTH_E_Z3_TCB.md), v2 charter). The E3 checker derives every obligation from this IR and requires a matching witness for each one, instead of trusting the prover's obligation list.
 
@@ -16,17 +16,17 @@ JSON serialized as Python `json.dumps(ir, sort_keys=True, separators=(",", ":"))
 
 ```
 {
-  "schema": "skylang.contract_ir.v1.4",
+  "schema": "skylang.contract_ir.v1.5",
   "system": "<first system name>",
   "principals": [[name, [[field, type], ...]]],
   "refinements": [[name, base_type, predicate_expr]],
   "entities": [
-    {"name": E, "fields": [[f, type]], "invariants": [[name, expr]], "transitions": [[field, [[from, to], ...sorted]]]}
+    {"name": E, "fields": [[f, type]], "invariants": [[name, expr, scope_or_null]], "transitions": [[field, [[from, to], ...sorted]]]}
   ],
-  "relations": [[name, entity, [[fk_field, target_entity], ...], predicate_expr]],
+  "relations": [[name, entity, [[fk_field, target_entity], ...], predicate_expr, action_or_null]],
   "functions": [[Module.fn, [[p, type]], return_type, [requires_expr], [ensures_expr]]],
-  "policies": [[name, entity, field_or_null, expr]],
-  "contracts": [{"name": C, "params": [[p, type]], "body": [stmt]}]
+  "policies": [[name, entity, field_or_null, expr, action_or_null]],
+  "contracts": [{"name": C, "params": [[p, type]], "body": [stmt], "ensures": [expr]}]
 }
 ```
 
@@ -113,3 +113,18 @@ A Farkas proof is bound to the source: the checker builds every linear row itsel
 - **Witness format:** `{"kind": "ir_non_vacuity", "rows": {"row": {<field>: <json>, ...}, "<fk_field>": {<field>: <json>, ...}}}`. For every referenced row, the ground checker validates every field type against the numeric tower / enum variants / empty `List` / `Optional` / refinement predicates (`self`), checks every entity invariant, verifies non-null foreign-key links (`src[fk] == tgt["id"]`), and evaluates the relation predicate using a pure ground expression evaluator (no deduction).
 
 **Parked legacy kinds (Amendment 3):** Unbound Z3-emitted witness kinds (`interval_eval`, `inductive_loop`, `congruence_case`) stay on `z3_oracle` rather than adding IR derivation for host-only Z3 obligations.
+
+## Loom v1.4 amendment: IR v1.5
+
+v1.5 separates the scoped wire format from v1.4 (C2). Older schema identifiers
+are refused; regenerate certificates from source. Invariant scope is null,
+`create`, or `update`; policy action is null, `read`, `create`, or `update`;
+relation action is null, `create`, or `update`. Unscoped entries retain their
+legacy shorter tuple shape. Contracts carry an `ensures` expression list when nonempty (absence means no clauses).
+Each ensures clause requires `(contract, contract, "ensures.<index>")` coverage.
+Create scopes apply to construction; update scopes apply only to writes through
+lookup bindings. A field changed after construction is not an update to an
+existing row. Entity update policies apply only on paths that write the binding.
+`old` expressions carry the contract-entry pre-state and remain oracle-backed
+when outside the constructive checker fragment. Scoped relations do not acquire
+one-state non-vacuity obligations.
