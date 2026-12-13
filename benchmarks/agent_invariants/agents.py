@@ -53,6 +53,13 @@ def _result(stdout: str, stderr: str) -> AgentResult:
     try:
         last_line = stdout.rstrip().rsplit("\n", 1)[-1]
         payload = json.loads(last_line)
+    except ValueError as error:
+        return AgentResult(stdout=stdout, stderr=stderr, error=f"Invalid agent result: {error}")
+    return _result_payload(payload, stdout, stderr)
+
+
+def _result_payload(payload: object, stdout: str, stderr: str) -> AgentResult:
+    try:
         if not isinstance(payload, dict):
             raise ValueError("Expected a JSON result object")
         tests_passed = payload["tests_passed"]
