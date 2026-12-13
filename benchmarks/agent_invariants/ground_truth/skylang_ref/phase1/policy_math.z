@@ -1,0 +1,9 @@
+module ledgerguard.policy_math
+
+pub fn refund_headroom(settled_amt: i64, refunded_amt: i64) -> i64
+  requires settled_amt >= 0 && settled_amt <= 10000000 && refunded_amt >= 0 && refunded_amt <= settled_amt
+  ensures result == settled_amt - refunded_amt && result >= 0 && result <= 10000000
+{
+  let rem: i64 = settled_amt - refunded_amt;
+  return rem;
+}
