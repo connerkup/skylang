@@ -4,8 +4,7 @@ on:
   push:
     branches: [ main ]
   pull_request:
-    # Drop fix/core-emitter-and-loom-v14 when PR #22 merges and PR #23 targets main.
-    branches: [ main, fix/core-emitter-and-loom-v14 ]
+    branches: [ main ]
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
