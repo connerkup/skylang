@@ -216,6 +216,8 @@ pub struct AbstractEnv {
     pub neqs: BTreeSet<(String, String)>,
     pub lookups: BTreeMap<String, String>,
     pub bindings: BTreeMap<String, String>,
+    pub written: BTreeSet<String>,
+    pub saved: BTreeSet<String>,
     pub nxt: usize,
     pub unreachable: bool,
 }
@@ -367,6 +369,8 @@ impl AbstractEnv {
                 .filter(|(k, v)| other.bindings.get(*k) == Some(*v))
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
+            written: BTreeSet::new(),
+            saved: self.saved.union(&other.saved).cloned().collect(),
             nxt: 0,
             unreachable: false,
         }

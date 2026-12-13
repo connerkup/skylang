@@ -6,7 +6,7 @@ use crate::json::{canonical_hash, JsonValue};
 use crate::rat::Rat;
 
 pub const CERT_SCHEMA: &str = "skylang.proof_cert.v2";
-pub const IR_SCHEMA: &str = "skylang.contract_ir.v1.4";
+pub const IR_SCHEMA: &str = "skylang.contract_ir.v1.5";
 const ROOT_KEYS: [&str; 5] = ["schema", "system", "contract_ir", "summary", "obligations"];
 pub const TIER_CONSTRUCTION: &str = "proved_by_construction";
 pub const TIER_CERTIFICATE: &str = "proved_by_certificate";
@@ -238,12 +238,16 @@ fn arr_at(v: &JsonValue, i: usize) -> Result<&[JsonValue], String> {
 }
 
 struct Walk<'a> {
-    invs: &'a BTreeMap<String, Vec<String>>,
+    invs: &'a BTreeMap<String, Vec<(String, Option<String>)>>,
     ents: BTreeMap<String, BTreeSet<String>>,
+    lu_b: BTreeSet<String>,
     bound: BTreeSet<String>,
+    looked_up: BTreeSet<String>,
     written: BTreeSet<String>,
     constructed: BTreeSet<String>,
+    updated: BTreeSet<String>,
     mutated: BTreeSet<(String, String)>,
+    updated_fields: BTreeSet<(String, String)>,
     closed: bool,
 }
 
@@ -256,7 +260,10 @@ impl Walk<'_> {
                     self.closed |= !self.invs.contains_key(ent);
                     self.ents.entry(binding.to_string()).or_default().insert(ent.to_string());
                     self.bound.insert(ent.to_string());
-                    if tag == "construct" {
+                    if tag == "lookup" {
+                        self.lu_b.insert(binding.to_string());
+                        self.looked_up.insert(ent.to_string());
+                    } else {
                         self.written.insert(ent.to_string());
                         self.constructed.insert(ent.to_string());
                     }
@@ -268,6 +275,10 @@ impl Walk<'_> {
                             Some(ents) => {
                                 for e in ents {
                                     self.written.insert(e.clone());
+                                    if self.lu_b.contains(root) {
+                                        self.updated.insert(e.clone());
+                                        self.updated_fields.insert((e.clone(), fld.to_string()));
+                                    }
                                     self.mutated.insert((e.clone(), fld.to_string()));
                                 }
                             }
@@ -287,12 +298,12 @@ impl Walk<'_> {
 }
 
 fn derive_obligations_full(ir: &JsonValue) -> Result<(BTreeSet<Key>, BTreeSet<Key>, Vec<(Key, Key)>), String> {
-    let mut invs: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut invs: BTreeMap<String, Vec<(String, Option<String>)>> = BTreeMap::new();
     let mut trans_f: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for e in ir.get("entities").and_then(JsonValue::as_array).ok_or_else(bad)? {
         let name = e.get("name").and_then(JsonValue::as_str).ok_or_else(bad)?;
         let list = e.get("invariants").and_then(JsonValue::as_array).ok_or_else(bad)?;
-        invs.insert(name.to_string(), list.iter().map(|i| s_at(i, 0).map(str::to_string)).collect::<Result<_, _>>()?);
+        invs.insert(name.to_string(), list.iter().map(|i| Ok((s_at(i, 0)?.to_string(), i.as_array().and_then(|a| a.get(2)).and_then(JsonValue::as_str).map(str::to_string)))).collect::<Result<Vec<_>, String>>()?);
         let ts = e.get("transitions").and_then(JsonValue::as_array).map(|xs| {
             xs.iter().filter_map(|t| s_at(t, 0).ok().map(str::to_string)).collect()
         }).unwrap_or_default();
@@ -307,15 +318,18 @@ fn derive_obligations_full(ir: &JsonValue) -> Result<(BTreeSet<Key>, BTreeSet<Ke
         let cn = c.get("name").and_then(JsonValue::as_str).ok_or_else(bad)?.to_string();
         let body = c.get("body").and_then(JsonValue::as_array).ok_or_else(bad)?;
         let mut w = Walk {
-            invs: &invs, ents: BTreeMap::new(), bound: BTreeSet::new(), written: BTreeSet::new(),
-            constructed: BTreeSet::new(), mutated: BTreeSet::new(), closed: body.iter().any(has_other),
+            invs: &invs, ents: BTreeMap::new(), lu_b: BTreeSet::new(), bound: BTreeSet::new(), looked_up: BTreeSet::new(),
+            written: BTreeSet::new(), constructed: BTreeSet::new(), updated: BTreeSet::new(), mutated: BTreeSet::new(), updated_fields: BTreeSet::new(), closed: body.iter().any(has_other),
         };
         w.walk(body)?;
         let key = |ent: &str, inv: &str| (cn.clone(), ent.to_string(), inv.to_string());
         for ent in &w.written {
-            required.extend(invs.get(ent).into_iter().flatten().map(|i| key(ent, i)));
+            required.extend(invs.get(ent).into_iter().flatten().filter(|(_, sc)| sc.is_none() || (sc.as_deref() == Some("create") && w.constructed.contains(ent)) || (sc.as_deref() == Some("update") && w.updated.contains(ent))).map(|(i, _)| key(ent, i)));
         }
-        for (ent, fld) in &w.mutated {
+        for idx in 0..c.get("ensures").and_then(JsonValue::as_array).map_or(0, |a| a.len()) {
+            required.insert(key(&cn, &format!("ensures.{idx}")));
+        }
+        for (ent, fld) in &w.updated_fields {
             if trans_f.get(ent).is_some_and(|fs| fs.contains(fld)) {
                 required.insert(key(ent, &format!("transitions.{fld}")));
             }
@@ -323,14 +337,20 @@ fn derive_obligations_full(ir: &JsonValue) -> Result<(BTreeSet<Key>, BTreeSet<Ke
         for p in &pols {
             let (pn, pe) = (s_at(p, 0)?, s_at(p, 1)?);
             let pf = p.as_array().and_then(|a| a.get(2)).and_then(JsonValue::as_str);
-            let trig = w.constructed.contains(pe) || (pf.is_none() && w.bound.contains(pe)) || pf.is_some_and(|f| w.mutated.contains(&(pe.to_string(), f.to_string())));
+            let act = p.as_array().and_then(|a| a.get(4)).and_then(JsonValue::as_str);
+            let trig = match act {
+                Some("create") => w.constructed.contains(pe),
+                Some("read") => w.looked_up.contains(pe),
+                Some("update") => pf.map_or_else(|| w.updated.contains(pe), |f| w.updated_fields.contains(&(pe.to_string(), f.to_string()))),
+                _ => w.constructed.contains(pe) || (pf.is_none() && w.bound.contains(pe)) || pf.is_some_and(|f| w.mutated.contains(&(pe.to_string(), f.to_string()))),
+            };
             if trig {
                 alt_req.push((key(pe, &format!("policy.{pn}")), key("arithmetic", &format!("policy.{pn}"))));
             }
         }
         if !w.closed {
             for ent in &w.bound {
-                bindable.extend(invs[ent].iter().map(|i| key(ent, i)));
+                bindable.extend(invs[ent].iter().filter(|(_, sc)| sc.is_none()).map(|(i, _)| key(ent, i)));
                 bindable.extend(trans_f.get(ent).into_iter().flatten().map(|f| key(ent, &format!("transitions.{f}"))));
                 bindable.extend(refs.iter().map(|r| key(ent, &format!("refine.{r}"))));
             }
@@ -350,7 +370,7 @@ fn derive_obligations_full(ir: &JsonValue) -> Result<(BTreeSet<Key>, BTreeSet<Ke
         let en = e.get("name").and_then(JsonValue::as_str).ok_or_else(bad)?;
         bindable.insert((sys_name.to_string(), en.to_string(), "non_vacuity.entity".to_string()));
     }
-    for r in ir.get("relations").and_then(JsonValue::as_array).into_iter().flatten() {
+    for r in ir.get("relations").and_then(JsonValue::as_array).into_iter().flatten().filter(|r| r.as_array().is_none_or(|a| a.len() <= 4)) {
         bindable.insert((sys_name.to_string(), s_at(r, 1)?.to_string(), format!("non_vacuity.relation.{}", s_at(r, 0)?)));
     }
     Ok((required, bindable, alt_req))
@@ -756,7 +776,7 @@ fn step(
             q.ents.insert(b.clone(), ent.to_string());
             let decl = *ents.get(ent).ok_or_else(bad)?;
             let fields = decl.get("fields").and_then(JsonValue::as_array).ok_or_else(bad)?;
-            if let Some(sm) = sec {
+            if sec.is_some() {
                 if t == "lookup" { q.lookups.insert(b.clone(), ent.to_string()); } else { q.lookups.remove(&b); }
                 let mut vals = BTreeMap::new();
                 if t == "construct" {
@@ -769,7 +789,6 @@ fn step(
                     if let Some(vs) = parse_enum(ft) { let m = all_mask(vs.len()); q.masks.insert(k.clone(), (vs, m)); }
                     if let Some(v) = vals.get(fn_) { q.bind_val(&k, v); }
                 }
-                if t == "construct" { if let SecMode::Pol { ent: pe, .. } = sm { if ent == *pe { sec_chk(sm, &q, &b)?; } } }
             } else if t == "lookup" {
                 let mut vals = Scope::new();
                 for f in fields {
@@ -779,8 +798,10 @@ fn step(
                 q.fields.insert(b.clone(), vals.clone());
                 let inv_types: TScope = et.get(ent).map(|fs| fs.iter().map(|(k, v)| (k.clone(), Some(v.clone()))).collect()).unwrap_or_default();
                 for inv in decl.get("invariants").and_then(JsonValue::as_array).ok_or_else(bad)? {
-                    let expr = inv.as_array().and_then(|x| x.get(1)).ok_or_else(bad)?;
-                    q.assume(expr, &vals, &inv_types, et, &Fns::new(), None, ovf_cases)?;
+                    if inv.as_array().is_some_and(|x| x.len() <= 2) {
+                        let expr = inv.as_array().and_then(|x| x.get(1)).ok_or_else(bad)?;
+                        q.assume(expr, &vals, &inv_types, et, &Fns::new(), None, ovf_cases)?;
+                    }
                 }
             } else {
                 let mut given = Scope::new();
@@ -829,7 +850,7 @@ fn step(
             if let Some(sm) = sec {
                 if op == "=" {
                     if let (SecMode::Trans { en, fld, allowed }, Some((b, f))) = (sm, path_s.split_once('.')) {
-                        if q.ents.get(b).map(String::as_str) == Some(*en) && f == *fld {
+                        if q.lookups.get(b).map(String::as_str) == Some(*en) && f == *fld {
                             let (vs, pre) = q.masks.get(path_s).cloned().ok_or_else(|| format!("{en}.{fld} is not a bounded Enum"))?;
                             let tgt = q.resolve_mask(rhs, &vs).ok_or_else(|| format!("cannot resolve transition target for {path_s}"))?;
                             for si in 0..vs.len() {
@@ -846,8 +867,9 @@ fn step(
                     q.drop_key(path_s);
                     q.bind_val(path_s, rhs);
                 } else { q.drop_key(path_s); }
-                if let (SecMode::Pol { ent, fld: Some(pf), .. }, Some((b, f))) = (sm, path_s.split_once('.')) {
-                    if q.ents.get(b).map(String::as_str) == Some(*ent) && f == *pf { sec_chk(sm, &q, b)?; }
+                if let Some((b, _)) = path_s.split_once('.') { q.written.insert(b.to_string()); }
+                if let (SecMode::Pol { ent, fld: Some(pf), act, .. }, Some((b, f))) = (sm, path_s.split_once('.')) {
+                    if q.ents.get(b).map(String::as_str) == Some(*ent) && f == *pf && (act.is_none() || (*act == Some("update") && q.lookups.contains_key(b))) { sec_chk(sm, &q, b)?; }
                 }
                 return Ok(vec![q]);
             }
@@ -929,7 +951,7 @@ fn exec(
 
 enum SecMode<'a> {
     Trans { en: &'a str, fld: &'a str, allowed: BTreeSet<(String, String)> },
-    Pol { name: &'a str, ent: &'a str, fld: Option<&'a str>, expr: &'a JsonValue, actor: Option<&'a str> },
+    Pol { name: &'a str, ent: &'a str, fld: Option<&'a str>, expr: &'a JsonValue, actor: Option<&'a str>, act: Option<&'a str> },
 }
 
 fn parse_enum(ty: &str) -> Option<Vec<String>> {
@@ -1165,10 +1187,20 @@ fn check_ir_sec(ir: &JsonValue, entry: &BTreeMap<String, JsonValue>, is_policy: 
         let sm = SecMode::Pol {
             name: pname, ent: ename, fld: pol.as_array().and_then(|a| a.get(2)).and_then(JsonValue::as_str),
             expr: pol.as_array().and_then(|a| a.get(3)).ok_or_else(bad)?, actor: actor_pair.map(|x| x.0),
+            act: pol.as_array().and_then(|a| a.get(4)).and_then(JsonValue::as_str),
         };
         let end = exec(body, p0, &ents, &EntTypes::new(), &Fns::new(), &mut None, Some(&sm))?;
-        if matches!(sm, SecMode::Pol { fld: None, .. }) {
-            for q in &end { for (b, en) in &q.lookups { if en == ename { sec_chk(&sm, q, b)?; } } }
+        if let SecMode::Pol { fld, act, .. } = sm {
+            for q in &end {
+                for (b, en) in &q.ents {
+                    let applies = if q.lookups.contains_key(b) {
+                        fld.is_none() && (matches!(act, None | Some("read")) || (act == Some("update") && q.written.contains(b)))
+                    } else {
+                        matches!(act, None | Some("create"))
+                    };
+                    if en == ename && applies { sec_chk(&sm, q, b)?; }
+                }
+            }
         }
     }
     Ok(())
@@ -1199,7 +1231,7 @@ pub fn derive_cases(ir: &JsonValue, contract: &str, entity: &str, invariant: &st
         None
     } else {
         let invs = ents.get(entity).and_then(|e| e.get("invariants")).and_then(JsonValue::as_array).ok_or_else(bad)?;
-        let inv = invs.iter().rev().find(|i| s_at(i, 0).ok() == Some(invariant));
+        let inv = invs.iter().rev().find(|i| i.as_array().is_some_and(|a| a.len() <= 2) && s_at(i, 0).ok() == Some(invariant));
         Some(inv.and_then(|i| i.as_array()?.get(1)).ok_or_else(|| format!("no invariant {invariant:?}"))?)
     };
     let mut p = FPath::default();
@@ -1450,6 +1482,7 @@ pub fn check_ir_non_vacuity(ir: &JsonValue, entry: &BTreeMap<String, JsonValue>)
             check_val(val, fty, &refs, &enums, 0)?;
         }
         for i in e.get("invariants").and_then(JsonValue::as_array).ok_or_else(bad)? {
+            if i.as_array().is_some_and(|a| a.len() > 2) { continue; }
             let (iname, iexpr) = (s_at(i, 0)?, i.as_array().and_then(|a| a.get(1)).ok_or_else(bad)?);
             if ground_eval(iexpr, rdata, &BTreeMap::new(), &enums)? != JsonValue::Bool(true) {
                 return Err(format!("entity {ename} invariant {iname} failed"));
@@ -1466,7 +1499,7 @@ pub fn check_ir_non_vacuity(ir: &JsonValue, entry: &BTreeMap<String, JsonValue>)
         return Err(format!("unknown non_vacuity obligation {inv:?}"));
     };
     let rel = ir.get("relations").and_then(JsonValue::as_array).into_iter().flatten()
-        .find(|r| s_at(r, 0).ok() == Some(rname) && s_at(r, 1).ok() == Some(target_ent))
+        .find(|r| s_at(r, 0).ok() == Some(rname) && s_at(r, 1).ok() == Some(target_ent) && r.as_array().is_none_or(|a| a.len() <= 4))
         .ok_or_else(|| format!("unknown relation {target_ent}.{rname}"))?;
     let src_val = rows.get("row").ok_or_else(|| format!("invalid row for entity {target_ent:?}"))?;
     check_row(target_ent, Some(src_val))?;

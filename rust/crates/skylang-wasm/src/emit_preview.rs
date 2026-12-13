@@ -63,6 +63,7 @@ pub fn emit_sql_preview(prog: &Program) -> String {
             }
         }
         for inv in &ent.invariants {
+            if inv.scope.is_some() { continue; }
             constraints.push(format!("  CONSTRAINT chk_{}_{} CHECK ({})", table, inv.name, inv.source));
         }
         for (i, f) in ent.fields.iter().enumerate() {

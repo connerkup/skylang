@@ -432,7 +432,9 @@ pub(super) fn entity_seed_env(
             }
         }
         for inv in &ent.invariants {
-            refine_env(&inv.expr, true, &mut env, binding, refs, "");
+            if inv.scope.is_none() {
+                refine_env(&inv.expr, true, &mut env, binding, refs, "");
+            }
         }
     }
     env

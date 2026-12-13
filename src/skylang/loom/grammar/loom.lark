@@ -79,8 +79,8 @@ abstract_clause: "requires" expression -> abstract_requires
 refinement_decl: "refine" IDENT ":" type_ref "where" expression
 
 principal_decl: "principal" IDENT "{" field_decl* "}"
-policy_decl: "policy" IDENT "on" IDENT ["." IDENT] ":" expression
-relation_decl: "relation" IDENT "on" IDENT "(" relation_binding ("," relation_binding)* ")" ":" expression
+policy_decl: "policy" IDENT (ON_POLICY_ACTION | "on") IDENT ["." IDENT] ":" expression
+relation_decl: "relation" IDENT (ON_SCOPE | "on") IDENT "(" relation_binding ("," relation_binding)* ")" ":" expression
 relation_binding: IDENT "->" IDENT
 query_decl: "query" IDENT "(" [param ("," param)*] ")" "->" type_ref "{" statement* "}"
 
@@ -107,7 +107,7 @@ transition_rule: IDENT "->" IDENT ("|" IDENT)*
 record_decl: "record" IDENT "{" field_decl* "}"
 
 field_decl: IDENT ":" type_ref
-invariant_decl: "invariant" IDENT ":" expression
+invariant_decl: "invariant" IDENT [ON_SCOPE] ":" expression
 
 store_decl: "store" IDENT ":" type_ref
 stream_decl: "stream" IDENT ":" type_ref
@@ -186,6 +186,7 @@ contract_meta: "guarantee" ":" guarantee ("," guarantee)*  -> meta_guarantee
              | "idempotency" ":" IDENT                     -> meta_idempotency
              | "dof" ":" dof_bound                         -> meta_dof
              | "outcomes" ":" IDENT ("," IDENT)*           -> meta_outcomes
+             | "ensures" expression                        -> meta_ensures
 
 !modifier: "@unsafe" | "@override" | "@target" "(" IDENT ")"
 
@@ -292,6 +293,8 @@ COMP_OP: ">=" | "<=" | "==" | "!=" | ">" | "<"
 SUM_OP: "+" | "-"
 PRODUCT_OP: "*" | "/"
 
+ON_POLICY_ACTION.2: /(?<=[ \t])on[ \t]+(?:create|update|read)(?=[ \t]+[A-Za-z_])/
+ON_SCOPE.2: /(?<=[ \t])on[ \t]+(?:create|update)(?=[ \t]*(?::|[A-Za-z_]))/
 LINEAR: "linear"
 IDENT: /[A-Za-z][A-Za-z0-9_]*|_[A-Za-z0-9_]+/
 NUMBER: /\d+(\.\d+)?/

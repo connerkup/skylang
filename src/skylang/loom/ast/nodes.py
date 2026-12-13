@@ -43,6 +43,7 @@ class Field:
 class Invariant:
     name: str
     expression: "Expression"
+    scope: Optional[str] = None
     span: Optional[SourceSpan] = _span_field()
 
 
@@ -85,6 +86,7 @@ class RelationDecl:
     entity: str
     bindings: List[RelationBinding] = field(default_factory=list)
     expression: Optional["Expression"] = None
+    scope: Optional[str] = None
     span: Optional[SourceSpan] = _span_field()
 
 
@@ -380,6 +382,7 @@ class Contract:
     modifiers: List[str] = field(default_factory=list)
     dof_spec: Optional[Union[int, str]] = None
     outcomes: List[str] = field(default_factory=list)
+    ensures: List[Expression] = field(default_factory=list)
     span: Optional[SourceSpan] = _span_field()
 
 
@@ -617,6 +620,7 @@ class PolicyDecl:
     entity: str
     field_name: Optional[str]
     expression: Expression
+    action: Optional[str] = None
     span: Optional[SourceSpan] = _span_field()
 
 

@@ -116,23 +116,25 @@ pub struct Refinement {
     pub span: Span,
 }
 
-/// `policy Name on Entity[.field]: <expr>`
+/// `policy Name on [create|update|read] Entity[.field]: <expr>`
 #[derive(Debug, Clone)]
 pub struct Policy {
     pub name: String,
     pub entity: String,
     pub field: Option<String>,
     pub expr: Expr,
+    pub action: Option<String>,
     pub span: Span,
 }
 
-/// `relation Name on Entity(a -> B, ...): <expr>`
+/// `relation Name on [create|update] Entity(a -> B, ...): <expr>`
 #[derive(Debug, Clone)]
 pub struct Relation {
     pub name: String,
     pub entity: String,
     pub bindings: Vec<(String, String)>,
     pub expr: Expr,
+    pub scope: Option<String>,
     pub span: Span,
 }
 
@@ -156,6 +158,7 @@ pub struct Field {
 pub struct Invariant {
     pub name: String,
     pub expr: Expr,
+    pub scope: Option<String>,
     pub source: String,
     pub span: Span,
 }
@@ -187,6 +190,7 @@ pub struct Contract {
     pub params: Vec<Param>,
     pub guarantees: Vec<String>,
     pub outcomes: Vec<String>,
+    pub ensures: Vec<Expr>,
     pub body: Vec<Stmt>,
     pub span: Span,
 }
@@ -234,7 +238,7 @@ pub enum Stmt {
         span: Span,
     },
     Save {
-        binding: Option<String>,
+        bindings: Vec<String>,
         span: Span,
     },
     Return {
@@ -248,6 +252,25 @@ pub enum Stmt {
         kind: String,
         span: Span,
     },
+}
+
+pub(crate) const INVALID_SAVE_ARGUMENTS: &str = "save arguments must be binding names";
+
+impl Stmt {
+    pub fn written_binding(&self) -> Option<&str> {
+        match self {
+            Self::Lookup { binding, .. } | Self::Let { binding, .. } | Self::Construct { binding, .. } => Some(binding),
+            Self::Assign { target, .. } => match target {
+                Expr::Name(name) => Some(name),
+                Expr::Field(row, _) => match row.as_ref() {
+                    Expr::Name(name) => Some(name),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

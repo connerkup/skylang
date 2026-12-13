@@ -856,11 +856,12 @@ def _emit_router_body(
                 binding = operation.target.target
                 if not isinstance(binding, NameExpr):
                     raise ValueError("non-name mutation target")
-                if binding.name not in lookups:
+                if binding.name in lookups:
+                    pending_mutations.setdefault(binding.name, []).append(operation)
+                elif binding.name not in constructs:
                     raise ValueError(
-                        f"mutation target {binding.name} has no preceding lookup"
+                        f"mutation target {binding.name} has no preceding lookup or construction"
                     )
-                pending_mutations.setdefault(binding.name, []).append(operation)
                 if operation.op == "-=":
                     operation_lines.append(
                         f"{pad}{binding.name}.{_col(operation.target.field)} -= {_ts_expr(operation.value, entity_bindings, enum_names, fabric_names=fabric_names, adts=adts)};"
@@ -1001,30 +1002,34 @@ def _emit_router_body(
     checks = "\n".join(validations)
     iface_body = "\n".join(iface_fields)
     route_method = "get" if is_query else "post"
+    p_param = selected.principal_param[0] if selected.principal_param else None
+    catch_block = '''  } catch (err) {
+    if (err instanceof HttpError) return res.status(err.status).json({ error: err.code });
+    const pgCode = (err as { code?: unknown } | null)?.code;
+    if (pgCode === "23505") return res.status(409).json({ error: "DUPLICATE_RESOURCE" });
+    return res.status(500).json({ error: "TRANSACTION_FAILURE" });
+  }'''
     if params:
-        p_param = selected.principal_param[0] if selected.principal_param else "actor"
-        actor_fallback = (
-            '\n  const _hdrActor = req.headers["x-skylang-actor"];'
-            '\n  const _parsedActor = typeof _hdrActor === "string" ? JSON.parse(_hdrActor) : undefined;'
-            if is_query
-            else ""
-        )
-        input_src = (
-            f'{{ ...((req.query ?? {{}}) as Record<string, unknown>), ...((req.body ?? {{}}) as Record<string, unknown>), ...(req.body?.{p_param} || req.body?.actor || _parsedActor ? {{ {p_param}: req.body?.{p_param} ?? req.body?.actor ?? _parsedActor }} : {{}}) }}'
-            if is_query
-            else f"{{ {params} }}"
-        )
+        if p_param is not None:
+            non_p_params = ", ".join(param.name for param in contract.params if param.name != p_param)
+            if is_query:
+                extract_stmt = ""
+                input_src = f"{{ ...((req.query ?? {{}}) as Record<string, unknown>), {p_param}: _principal }}"
+            else:
+                extract_stmt = f"\n  const {{ {non_p_params} }} = (req.body ?? {{}}) as Record<string, unknown>;" if non_p_params else ""
+                input_src = f"{{ {non_p_params}, {p_param}: _principal }}" if non_p_params else f"{{ {p_param}: _principal }}"
+            principal_guard = "\n  const _principal = (res.locals as Record<string, unknown>).__skylangPrincipal;\n  if (!_principal) return res.status(401).json({ error: \"UNAUTHORIZED\" });"
+        else:
+            principal_guard = ""
+            extract_stmt = "" if is_query else f"\n  const {{ {params} }} = req.body ?? {{}};"
+            input_src = "((req.query ?? {}) as Record<string, unknown>)" if is_query else f"{{ {params} }}"
         route_handler = f'''export const {router} = Router();
 
-{router}.{route_method}("/{contract.name.lower()}", async (req, res) => {{{actor_fallback}
-  {"" if is_query else f"const {{ {params} }} = req.body ?? {{}};"}
+{router}.{route_method}("/{contract.name.lower()}", async (req, res) => {{{principal_guard}{extract_stmt}
   try {{
     const result = await {execute_fn}({input_src} as {input_iface});
     return res.status(result.status).json(result.body);
-  }} catch (err) {{
-    if (err instanceof HttpError) return res.status(err.status).json({{ error: err.code }});
-    return res.status(500).json({{ error: "TRANSACTION_FAILURE" }});
-  }}
+{catch_block}
 }});
 '''
     else:
@@ -1034,10 +1039,7 @@ def _emit_router_body(
   try {{
     const result = await {execute_fn}((req.body ?? {{}}) as {input_iface});
     return res.status(result.status).json(result.body);
-  }} catch (err) {{
-    if (err instanceof HttpError) return res.status(err.status).json({{ error: err.code }});
-    return res.status(500).json({{ error: "TRANSACTION_FAILURE" }});
-  }}
+{catch_block}
 }});
 '''
 
@@ -1048,7 +1050,7 @@ def _emit_router_body(
 export async function {execute_fn}(input: {input_iface}): Promise<{{ status: number; body: any }}> {{
 {extracts}
 {checks}
-{hash_line}  return await db.transaction(async (trx) => {{
+{hash_line}  return await db.transaction(async (trx: any) => {{
 {claim_block}{operations}
   }});
 }}

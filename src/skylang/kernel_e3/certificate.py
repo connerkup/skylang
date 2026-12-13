@@ -10,7 +10,7 @@ import re
 from typing import Any, Dict, List, Optional, Tuple
 
 CERT_SCHEMA = "skylang.proof_cert.v2"
-IR_SCHEMA = "skylang.contract_ir.v1.4"
+IR_SCHEMA = "skylang.contract_ir.v1.5"
 _ROOT_KEYS = ("schema", "system", "contract_ir", "summary", "obligations")
 TIER_CONSTRUCTION = "proved_by_construction"
 TIER_CERTIFICATE = "proved_by_certificate"
@@ -151,7 +151,7 @@ def _has_other(node: Any) -> bool:
 
 def _derive_obligations_full(ir: Dict[str, Any]) -> Tuple[set, set, List[Tuple[Key, Key]]]:
     """Obligations implied by a contract IR (docs/E3_CONTRACT_IR_V1.md): `(required, bindable, alt_req)`."""
-    invs = {e["name"]: [i[0] for i in e["invariants"]] for e in ir["entities"]}
+    invs = {e["name"]: [(i[0], i[2] if len(i) > 2 else None) for i in e["invariants"]] for e in ir["entities"]}
     trans_f = {e["name"]: {t[0] for t in e.get("transitions", [])} for e in ir["entities"]}
     pols = ir.get("policies", [])
     refs = [r[0] for r in ir.get("refinements", [])]
@@ -159,11 +159,7 @@ def _derive_obligations_full(ir: Dict[str, Any]) -> Tuple[set, set, List[Tuple[K
     bindable: set = set()
     alt_req: List[Tuple[Key, Key]] = []
     for c in ir["contracts"]:
-        ents: Dict[str, set] = {}
-        bound: set = set()
-        written: set = set()
-        constructed: set = set()
-        mutated: set = set()
+        ents, lu_b, bound, looked_up, written, constructed, updated, mutated, updated_fields = {}, set(), set(), set(), set(), set(), set(), set(), set()
         closed = _has_other(c["body"])
 
         def walk(body: List[Any]) -> None:
@@ -173,46 +169,52 @@ def _derive_obligations_full(ir: Dict[str, Any]) -> Tuple[set, set, List[Tuple[K
                     closed = closed or s[2] not in invs
                     ents.setdefault(s[1], set()).add(s[2])
                     bound.add(s[2])
-                    if s[0] == "construct":
-                        written.add(s[2])
-                        constructed.add(s[2])
+                    if s[0] == "lookup":
+                        lu_b.add(s[1]); looked_up.add(s[2])
+                    else:
+                        written.add(s[2]); constructed.add(s[2])
                 elif s[0] == "assign" and "." in s[1]:
                     root, fld = s[1].split(".", 1)
                     if root in ents:
                         written.update(ents[root])
-                        for e in ents[root]:
-                            mutated.add((e, fld))
+                        if root in lu_b:
+                            updated.update(ents[root])
+                            updated_fields.update((e, fld) for e in ents[root])
+                        mutated.update((e, fld) for e in ents[root])
                     else:
                         closed = True
                 elif s[0] == "if":
-                    walk(s[2])
-                    walk(s[3])
+                    walk(s[2]); walk(s[3])
 
         walk(c["body"])
         cn = c["name"]
         for ent in written:
-            required.update((cn, ent, inv) for inv in invs.get(ent, []))
-        for ent, fld in mutated:
+            required.update((cn, ent, inv) for inv, sc in invs.get(ent, [])
+                            if sc is None or (sc == "create" and ent in constructed) or (sc == "update" and ent in updated))
+        required.update((cn, cn, f"ensures.{i}") for i in range(len(c.get("ensures", []))))
+        for ent, fld in updated_fields:
             if fld in trans_f.get(ent, ()):
                 required.add((cn, ent, f"transitions.{fld}"))
-        for pn, pe, pf, _ in pols:
-            if pe in constructed or (pf is None and pe in bound) or (pf is not None and (pe, pf) in mutated):
+        for pn, pe, pf, _, *pa in pols:
+            act = pa[0] if pa else None
+            trig = (pe in constructed if act == "create" else pe in looked_up if act == "read"
+                    else ((pe, pf) in updated_fields if pf else pe in updated) if act == "update"
+                    else (pe in constructed or (pf is None and pe in bound) or (pf is not None and (pe, pf) in mutated)))
+            if trig:
                 alt_req.append(((cn, pe, f"policy.{pn}"), (cn, "arithmetic", f"policy.{pn}")))
         if not closed:
             for ent in bound:
-                bindable.update((cn, ent, inv) for inv in invs[ent])
+                bindable.update((cn, ent, inv) for inv, sc in invs[ent] if sc is None)
                 bindable.update((cn, ent, f"transitions.{f}") for f in trans_f.get(ent, ()))
                 bindable.update((cn, ent, f"refine.{r}") for r in refs)
-            for pn, pe, _pf, _ in pols:
+            for pn, pe, *_ in pols:
                 if pe in bound:
                     bindable.update(((cn, pe, f"policy.{pn}"), (cn, "arithmetic", f"policy.{pn}")))
             bindable.update((cn, cn, f"refine.{r}") for r in refs)
             bindable.add((cn, "arithmetic", "overflow"))
     sys_name = ir["system"]
-    for ent in ir["entities"]:
-        bindable.add((sys_name, ent["name"], "non_vacuity.entity"))
-    for rel in ir.get("relations", []):
-        bindable.add((sys_name, rel[1], f"non_vacuity.relation.{rel[0]}"))
+    bindable.update((sys_name, ent["name"], "non_vacuity.entity") for ent in ir["entities"])
+    bindable.update((sys_name, rel[1], f"non_vacuity.relation.{rel[0]}") for rel in ir.get("relations", []) if len(rel) <= 4)
     return required, bindable, alt_req
 
 
@@ -493,13 +495,12 @@ def _step(s: Any, q: _Path, ctx: Any, ovf: Any = None, sec: Any = None) -> List[
                     q.masks[k] = (vs, (1 << len(vs)) - 1)
                 if fn in vals:
                     _bind_val(q, k, vals[fn])
-            if t == "construct":
-                sec("construct", q, b, en)
             return [q]
         if t == "lookup":
             q.fields[s[1]] = {f: q.fresh(ty) for f, ty in ents[s[2]]["fields"]}
-            for _name, inv in ents[s[2]]["invariants"]:
-                q.assume(inv, q.fields[s[1]], ent_types[s[2]], (ents, ent_types, {}), None, ovf)
+            for inv in ents[s[2]]["invariants"]:
+                if len(inv) <= 2:
+                    q.assume(inv[1], q.fields[s[1]], ent_types[s[2]], (ents, ent_types, {}), None, ovf)
         else:
             given = {}
             for f, x in s[3]:
@@ -529,6 +530,8 @@ def _step(s: Any, q: _Path, ctx: Any, ovf: Any = None, sec: Any = None) -> List[
                 _bind_val(q, s[1], s[3])
             else:
                 _drop_key(q, s[1])
+            if "." in s[1]:
+                q.written.add(s[1].split(".", 1)[0])
             sec("post", q, s[1], s[3])
             return [q]
         parts = s[1].split(".")
@@ -581,7 +584,7 @@ def derive_cases(ir: Dict[str, Any], contract: str, entity: str, invariant: str)
     ctx = (ents, ent_types, {f[0]: f for f in ir["functions"]})
     body = next(c for c in ir["contracts"] if c["name"] == contract)
     is_ovf = entity == "arithmetic" and invariant == "overflow"
-    inv = None if is_ovf else dict(ents[entity]["invariants"])[invariant]
+    inv = None if is_ovf else {i[0]: i[1] for i in ents[entity]["invariants"] if len(i) <= 2}[invariant]
     p = _Path()
     for name, ty in body["params"]:
         p.env[name], p.types[name] = p.fresh(ty), ty
@@ -721,7 +724,8 @@ def check_ir_sec(ir: Dict[str, Any], entry: Dict[str, Any], is_policy: bool) -> 
         allowed = {(a, b) for a, b in next(t for t in ents[en].get("transitions", []) if t[0] == fld)[1]}
 
         def hook(ev: str, q: _Path, path: str, rhs: Any) -> None:
-            if ev == "pre" and "." in path and path.split(".", 1)[1] == fld and q.ents.get(path.split(".", 1)[0]) == en:
+            root, _, field = path.partition(".")
+            if ev == "pre" and field == fld and q.lookups.get(root) == en:
                 if path not in q.masks:
                     raise ValueError(f"{en}.{fld} is not a bounded Enum")
                 vs, pre = q.masks[path]
@@ -734,6 +738,7 @@ def check_ir_sec(ir: Dict[str, Any], entry: Dict[str, Any], is_policy: bool) -> 
     else:
         prins, pname = {p[0]: p[1] for p in ir.get("principals", [])}, entry["invariant"][len("policy."):]
         pol = next(p for p in ir.get("policies", []) if p[0] == pname and p[1] == entry["entity"])
+        act = pol[4] if len(pol) > 4 else None
         actor = next((pn for pn, pt in con["params"] if pt in prins), None)
         for fn, ft in (prins[dict(con["params"])[actor]] if actor else []):
             if (vs := _parse_enum(ft)) is not None:
@@ -745,13 +750,20 @@ def check_ir_sec(ir: Dict[str, Any], entry: Dict[str, Any], is_policy: bool) -> 
             if _eval_pol(q, pol[3], {"actor": actor, "row": b}) is not True:
                 raise ValueError(f"policy {pname} not proved for {b}")
 
-        def hook(ev: str, q: _Path, a: str, b: Any) -> None:
-            if (ev == "construct" and b == pol[1]) or (ev == "post" and "." in a and a.split(".", 1)[1] == pol[2] and q.ents.get(a.split(".", 1)[0]) == pol[1]):
-                chk(q, a if ev == "construct" else a.split(".", 1)[0])
+        def hook(ev: str, q: _Path, path: str, _: Any) -> None:
+            root, dot, field = path.partition(".")
+            if (ev == "post" and dot and field == pol[2] and q.ents.get(root) == pol[1]
+                    and (act is None or (act == "update" and root in q.lookups))):
+                chk(q, root)
 
-        for q in (_exec(con["body"], p0, (ents, {}, {}), None, hook) if pol[2] is None else []):
-            for b, en in sorted(q.lookups.items()):
-                if en == pol[1]:
+        end = _exec(con["body"], p0, (ents, {}, {}), None, hook)
+        for q in end:
+            for b, en in sorted(q.ents.items()):
+                if b in q.lookups:
+                    applies = pol[2] is None and (act in (None, "read") or (act == "update" and b in q.written))
+                else:
+                    applies = act in (None, "create")
+                if en == pol[1] and applies:
                     chk(q, b)
     return True, "ok"
 
@@ -852,9 +864,9 @@ def check_ir_non_vacuity(ir: Dict[str, Any], entry: Dict[str, Any]) -> Tuple[boo
             if fname not in rdata:
                 raise ValueError(f"{ename} missing field {fname!r}")
             _check_val(rdata[fname], fty, refs, enums)
-        for iname, iexpr in ents[ename]["invariants"]:
-            if _ground_eval(iexpr, rdata, {}, enums) is not True:
-                raise ValueError(f"entity {ename} invariant {iname} failed")
+        for inv in ents[ename]["invariants"]:
+            if len(inv) <= 2 and _ground_eval(inv[1], rdata, {}, enums) is not True:
+                raise ValueError(f"entity {ename} invariant {inv[0]} failed")
 
     try:
         inv, target_ent = str(entry.get("invariant", "")), str(entry.get("entity", ""))
@@ -862,7 +874,7 @@ def check_ir_non_vacuity(ir: Dict[str, Any], entry: Dict[str, Any]) -> Tuple[boo
             check_row(target_ent, rows.get("row"))
         elif inv.startswith("non_vacuity.relation."):
             rname = inv[len("non_vacuity.relation."):]
-            rel = next((r for r in ir.get("relations", []) if r[0] == rname and r[1] == target_ent), None)
+            rel = next((r for r in ir.get("relations", []) if r[0] == rname and r[1] == target_ent and len(r) <= 4), None)
             if rel is None:
                 raise ValueError(f"unknown relation {target_ent}.{rname}")
             src = rows.get("row")

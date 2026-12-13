@@ -41,7 +41,7 @@ mod tests {
             .map(|i| format!(r#"{{"name":"C{i}","params":[],"body":[["lookup","x","E",["int",1]]]}}"#))
             .collect();
         parse_json(&format!(
-            r#"{{"schema":"skylang.contract_ir.v1.4","system":"{system}","principals":[],"refinements":[],"entities":[{{"name":"E","fields":[],"invariants":[{}],"transitions":[]}}],"functions":[],"policies":[],"contracts":[{}]}}"#,
+            r#"{{"schema":"skylang.contract_ir.v1.5","system":"{system}","principals":[],"refinements":[],"entities":[{{"name":"E","fields":[],"invariants":[{}],"transitions":[]}}],"functions":[],"policies":[],"contracts":[{}]}}"#,
             invs.join(","),
             cons.join(",")
         ))
@@ -138,7 +138,7 @@ mod tests {
 
     fn ir_with(body: &str) -> JsonValue {
         parse_json(&format!(
-            r#"{{"schema":"skylang.contract_ir.v1.4","system":"S","principals":[],"refinements":[],"entities":[{{"name":"E","fields":[["q","Int"]],"invariants":[["a",["bool",true]],["b",["bool",true]]],"transitions":[]}}],"functions":[],"policies":[],"contracts":[{{"name":"C","params":[],"body":{body}}}]}}"#
+            r#"{{"schema":"skylang.contract_ir.v1.5","system":"S","principals":[],"refinements":[],"entities":[{{"name":"E","fields":[["q","Int"]],"invariants":[["a",["bool",true]],["b",["bool",true]]],"transitions":[]}}],"functions":[],"policies":[],"contracts":[{{"name":"C","params":[],"body":{body}}}]}}"#
         ))
         .unwrap()
     }
@@ -205,7 +205,7 @@ mod tests {
     /// `C(n: Int)`: `ensure n >= 0`, look up `x: E`, `x.q <op> <rhs>`; `E.nonneg` is `q >= 0`.
     fn farkas_ir(op: &str, rhs: &str) -> JsonValue {
         parse_json(&format!(
-            r#"{{"schema":"skylang.contract_ir.v1.4","system":"S","principals":[],"refinements":[],"entities":[{{"name":"E","fields":[["q","Int"]],"invariants":[["nonneg",["bin",">=",["name","q"],["int",0]]]],"transitions":[]}}],"functions":[["M.f",[["a","Int"]],"Int",[],[["bin",">=",["name","result"],["int",0]]]]],"policies":[],"contracts":[{{"name":"C","params":[["n","Int"]],"body":[["ensure",["bin",">=",["name","n"],["int",0]]],["lookup","x","E",["int",1]],["assign","x.q","{op}",{rhs}]]}}]}}"#
+            r#"{{"schema":"skylang.contract_ir.v1.5","system":"S","principals":[],"refinements":[],"entities":[{{"name":"E","fields":[["q","Int"]],"invariants":[["nonneg",["bin",">=",["name","q"],["int",0]]]],"transitions":[]}}],"functions":[["M.f",[["a","Int"]],"Int",[],[["bin",">=",["name","result"],["int",0]]]]],"policies":[],"contracts":[{{"name":"C","params":[["n","Int"]],"body":[["ensure",["bin",">=",["name","n"],["int",0]]],["lookup","x","E",["int",1]],["assign","x.q","{op}",{rhs}]]}}]}}"#
         ))
         .unwrap()
     }
@@ -242,7 +242,7 @@ mod tests {
                 r#"[["ensure",["bin",">=",["name","n"],["int",0]]],["ensure",["bin","<=",["name","n"],["int",10]]],["lookup","x","E",["int",1]],["ensure",["bin","<=",["name","q_cap"],["int",100]]],["ensure",["bin","<=",["field",["name","x"],"q"],["name","q_cap"]]]{extra_let},["assign","x.q","{op}",{rhs}]]"#
             );
             parse_json(&format!(
-                r#"{{"schema":"skylang.contract_ir.v1.4","system":"S","principals":[],"refinements":[],"entities":[{{"name":"E","fields":[["q","Int"]],"invariants":[["nonneg",["bin",">=",["name","q"],["int",0]]]],"transitions":[]}}],"functions":[["M.f",[["a","Int"]],"Int",[],[["bin",">=",["name","result"],["int",0]],["bin","<=",["name","result"],["int",5]]]]],"policies":[],"contracts":[{{"name":"C","params":[["n","Int"],["q_cap","Int"],["big","Quantity"]],"body":{body}}}]}}"#
+                r#"{{"schema":"skylang.contract_ir.v1.5","system":"S","principals":[],"refinements":[],"entities":[{{"name":"E","fields":[["q","Int"]],"invariants":[["nonneg",["bin",">=",["name","q"],["int",0]]]],"transitions":[]}}],"functions":[["M.f",[["a","Int"]],"Int",[],[["bin",">=",["name","result"],["int",0]],["bin","<=",["name","result"],["int",5]]]]],"policies":[],"contracts":[{{"name":"C","params":[["n","Int"],["q_cap","Int"],["big","Quantity"]],"body":{body}}}]}}"#
             ))
             .unwrap()
         };
@@ -296,7 +296,7 @@ mod tests {
     fn ir_transitions_and_ir_policy_bind_to_the_source() {
         let mk_ir = |guard: &str, body_extra: &str, pol_expr: &str| {
             parse_json(&format!(
-                r#"{{"schema":"skylang.contract_ir.v1.4","system":"S","principals":[["Actor",[["id","UUID"],["orgId","UUID"],["role","Enum(Member,Admin)"]]]],"refinements":[],"entities":[{{"name":"E","fields":[["id","UUID"],["orgId","UUID"],["n","Int"],["st","Enum(Open,Frozen,Closed)"]],"invariants":[],"transitions":[["st",[["Open","Closed"]]]]}}],"functions":[],"policies":[["tenant","E",null,{pol_expr}],["edit_n","E","n",["bin","==",["field",["name","actor"],"role"],["name","Admin"]]]],"contracts":[{{"name":"C","params":[["actor","Actor"],["id","UUID"]],"body":[["lookup","e","E",["name","id"]],["ensure",{guard}],["assign","e.st","=",["name","Closed"]],["assign","e.n","+=",["int",1]]{body_extra}]}}]}}"#
+                r#"{{"schema":"skylang.contract_ir.v1.5","system":"S","principals":[["Actor",[["id","UUID"],["orgId","UUID"],["role","Enum(Member,Admin)"]]]],"refinements":[],"entities":[{{"name":"E","fields":[["id","UUID"],["orgId","UUID"],["n","Int"],["st","Enum(Open,Frozen,Closed)"]],"invariants":[],"transitions":[["st",[["Open","Closed"]]]]}}],"functions":[],"policies":[["tenant","E",null,{pol_expr}],["edit_n","E","n",["bin","==",["field",["name","actor"],"role"],["name","Admin"]]]],"contracts":[{{"name":"C","params":[["actor","Actor"],["id","UUID"]],"body":[["lookup","e","E",["name","id"]],["ensure",{guard}],["assign","e.st","=",["name","Closed"]],["assign","e.n","+=",["int",1]]{body_extra}]}}]}}"#
             ))
             .unwrap()
         };
@@ -348,7 +348,7 @@ mod tests {
     fn ir_non_vacuity_checks_concrete_rows_and_rejects_tampering() {
         let mk_ir = |min_qty: i128| {
             parse_json(&format!(
-                r#"{{"schema":"skylang.contract_ir.v1.4","system":"S","principals":[],"refinements":[["PosPrice","Currency(USD)",["bin",">",["name","self"],["dec","0.00"]]]],"entities":[{{"name":"Org","fields":[["id","UUID"]],"invariants":[]}},{{"name":"Item","fields":[["id","UUID"],["orgId","UUID"],["price","PosPrice"],["qty","Quantity"],["status","Enum(Draft,Active)"],["tags","List<String>"],["note","Optional<String>"]],"invariants":[["min_qty",["bin",">=",["name","qty"],["int",{min_qty}]]],["active_note",["bin","||",["bin","!=",["name","status"],["name","Active"]],["field",["name","note"],"isSome"]]]]}}],"relations":[["org_match","Item",[["orgId","Org"]],["bin","==",["field",["name","row"],"orgId"],["field",["name","orgId"],"id"]]]],"functions":[],"policies":[],"contracts":[]}}"#
+                r#"{{"schema":"skylang.contract_ir.v1.5","system":"S","principals":[],"refinements":[["PosPrice","Currency(USD)",["bin",">",["name","self"],["dec","0.00"]]]],"entities":[{{"name":"Org","fields":[["id","UUID"]],"invariants":[]}},{{"name":"Item","fields":[["id","UUID"],["orgId","UUID"],["price","PosPrice"],["qty","Quantity"],["status","Enum(Draft,Active)"],["tags","List<String>"],["note","Optional<String>"]],"invariants":[["min_qty",["bin",">=",["name","qty"],["int",{min_qty}]]],["active_note",["bin","||",["bin","!=",["name","status"],["name","Active"]],["field",["name","note"],"isSome"]]]]}}],"relations":[["org_match","Item",[["orgId","Org"]],["bin","==",["field",["name","row"],"orgId"],["field",["name","orgId"],"id"]]]],"functions":[],"policies":[],"contracts":[]}}"#
             ))
             .unwrap()
         };

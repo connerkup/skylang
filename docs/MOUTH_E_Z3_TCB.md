@@ -54,3 +54,22 @@ The previous single cap (`kernel_e3/*.py` under 900 total lines, checker and pro
 When the gate passes, the checker is locked again (v2) and is not reopened for D or general C1.
 
 See [`DOCTRINE_V0.1.md`](DOCTRINE_V0.1.md) (totality by construction) · [`PROGRESSIVE_TYPING_V0.1.md`](PROGRESSIVE_TYPING_V0.1.md) (novice auto-holds; craftsman leaves the construction) · [`SKYLANG_STACK_IDENTITY.md`](SKYLANG_STACK_IDENTITY.md).
+
+## Amendment 4: Loom v1.4 scoped semantics (R2 remediation, 2026-12-12)
+
+Issue #21 tracks this bounded correction to the v2 lock. IR v1.5 replaces
+an in-place v1.4 wire-format change. Invariant scopes, policy/relation actions,
+and contract ensures are documented in `E3_CONTRACT_IR_V1.md`. Both trusted
+checkers distinguish writes to newly constructed fields from updates through
+lookup bindings. This changes obligation coverage only; it adds no proof theory
+or budget. Update entity policies apply on writing paths. Two-state obligations
+outside the constructive fragment remain explicitly `proved_by_z3_oracle`.
+
+The amended E3 v2 checker lock (2026-12-12) pins these Git blob IDs:
+
+- `src/skylang/kernel_e3/certificate.py`: `1f14bdcdc733f17a8db4897472faa939c38cdc97`
+- `rust/crates/skylang-e3/src/certificate.rs`: `b2347b3bdd4422047ce9dec27e3fd2a6bedfd991`
+
+The rebuilt release verifier passed source-binding cross-verification and
+the Loom v1.4 policy regressions. Checker budget and symmetric example proof
+parity tests passed. The benchmark's separate R2 gate governs Stage 1.

@@ -645,6 +645,13 @@ fn eval_call(
     ctx: &SysCtx,
     step_ctr: &mut u64,
 ) -> Result<Val, RtErr> {
+    if name == "old" {
+        let [arg] = args else { return Err(RtErr::new("runtime_error", "old expects one argument")); };
+        let Some(Val::Row(pre)) = vars.get("$old") else {
+            return Err(RtErr::new("runtime_error", "old requires a pre-state snapshot"));
+        };
+        return eval_expr(arg, pre, ctx, false, step_ctr);
+    }
     let mut vals = Vec::with_capacity(args.len());
     for a in args {
         vals.push(eval_expr(a, vars, ctx, false, step_ctr)?);
@@ -725,9 +732,17 @@ fn check_refinement_chain(
 }
 
 fn check_entity_invariants(ent: &Entity, row: &BTreeMap<String, Val>, ctx: &SysCtx) -> Result<(), RtErr> {
+    check_scoped_invariants(ent, row, None, ctx)
+}
+
+fn check_scoped_invariants(ent: &Entity, row: &BTreeMap<String, Val>, pre: Option<&BTreeMap<String, Val>>, ctx: &SysCtx) -> Result<(), RtErr> {
     let mut dummy = 0u64;
+    let mut scope = row.clone();
+    if let Some(pre) = pre { scope.insert("$old".into(), Val::Row(pre.clone())); }
     for inv in &ent.invariants {
-        match eval_expr(&inv.expr, row, ctx, false, &mut dummy)? {
+        if matches!(inv.scope.as_deref(), Some("update")) && pre.is_none()
+            || matches!(inv.scope.as_deref(), Some("create")) && pre.is_some() { continue; }
+        match eval_expr(&inv.expr, &scope, ctx, false, &mut dummy)? {
             Val::Bool(true) => {}
             Val::Bool(false) => {
                 return Err(RtErr::new(
@@ -761,6 +776,7 @@ fn check_policy_list<'a>(
     pols: &[&'a Policy],
     actor_val: Option<&Val>,
     row_map: &BTreeMap<String, Val>,
+    pre: Option<&BTreeMap<String, Val>>,
     vars: &BTreeMap<String, Val>,
     ctx: &SysCtx,
     step_ctr: &mut u64,
@@ -775,6 +791,12 @@ fn check_policy_list<'a>(
         let mut scope = vars.clone();
         scope.insert("actor".to_string(), act.clone());
         scope.insert("row".to_string(), Val::Row(row_map.clone()));
+        if let Some(pre) = pre {
+            let mut old_scope = vars.clone();
+            old_scope.insert("actor".into(), act.clone());
+            old_scope.insert("row".into(), Val::Row(pre.clone()));
+            scope.insert("$old".into(), Val::Row(old_scope));
+        }
         let ok = eval_expr(&pol.expr, &scope, ctx, false, step_ctr)?;
         if ok != Val::Bool(true) {
             return Err(RtErr::new(
@@ -1085,6 +1107,7 @@ struct ExecEnv<'a> {
     vars: BTreeMap<String, Val>,
     bindings: BTreeMap<String, String>,
     lookups: BTreeMap<String, String>,
+    pre_rows: BTreeMap<String, BTreeMap<String, Val>>,
     dirty: BTreeSet<String>,
     saved: BTreeSet<String>,
     actor_param: Option<String>,
@@ -1106,6 +1129,12 @@ impl<'a> ExecEnv<'a> {
 
     fn exec_stmts(&mut self, stmts: &[Stmt]) -> Result<(), RtErr> {
         for stmt in stmts {
+            if let Some(binding) = stmt.written_binding().filter(|binding| self.saved.contains(*binding)) {
+                return Err(RtErr::new(
+                    "unsupported",
+                    format!("cannot mutate binding {binding} after save"),
+                ));
+            }
             match stmt {
                 Stmt::Lookup { binding, entity, key, reject, span } => {
                     let kv = eval_expr(key, &self.vars, self.ctx, false, &mut self.step_ctr)?;
@@ -1120,6 +1149,7 @@ impl<'a> ExecEnv<'a> {
                         .cloned();
                     match found {
                         Some(row) => {
+                            self.pre_rows.insert(binding.clone(), row.clone());
                             self.vars.insert(binding.clone(), Val::Row(row));
                             self.bindings.insert(binding.clone(), entity.clone());
                             self.lookups.insert(binding.clone(), entity.clone());
@@ -1218,15 +1248,11 @@ impl<'a> ExecEnv<'a> {
                         }
                         row.insert(fname.clone(), v);
                     }
-                    let actor_val = self.actor_param.as_ref().and_then(|ap| self.vars.get(ap)).cloned();
-                    if let Some(pols) = self.ctx.pols_by_ent.get(&ent.name) {
-                        let all_p: Vec<&Policy> = pols.iter().collect();
-                        check_policy_list(&all_p, actor_val.as_ref(), &row, &self.vars, self.ctx, &mut self.step_ctr)?;
-                    }
                     self.vars.insert(binding.clone(), Val::Row(row));
                     self.bindings.insert(binding.clone(), ent.name.clone());
                     self.dirty.insert(binding.clone());
                     self.lookups.remove(binding);
+                    self.pre_rows.remove(binding);
                     self.log(span.line, "construct", &format!("{binding} = {entity}(...)"), "constructed row".to_string(), "ok");
                 }
                 Stmt::If { condition, source, then_body, else_body, span } => {
@@ -1241,12 +1267,15 @@ impl<'a> ExecEnv<'a> {
                     );
                     self.exec_stmts(if taken { then_body } else { else_body })?;
                 }
-                Stmt::Save { binding, span } => {
-                    let targets: Vec<String> = match binding {
-                        Some(b) => vec![b.clone()],
-                        None => self.dirty.iter().cloned().collect(),
+                Stmt::Save { bindings, span } => {
+                    let dirty;
+                    let targets = if bindings.is_empty() {
+                        dirty = self.dirty.iter().cloned().collect::<Vec<_>>();
+                        &dirty
+                    } else {
+                        bindings
                     };
-                    for b in &targets {
+                    for b in targets {
                         self.persist_binding(b)?;
                     }
                     self.log(
@@ -1322,7 +1351,7 @@ impl<'a> ExecEnv<'a> {
                 let old_val = row_map.get(fld).cloned().unwrap_or(Val::Null);
 
                 // 1. State-machine transition check before mutation.
-                if op == "=" {
+                if op == "=" && self.lookups.contains_key(bname) {
                     if let Some(td) = ent.transitions.iter().find(|t| &t.field == fld) {
                         if let (Val::Str(from_s), Val::Str(to_s)) = (&old_val, &new_val) {
                             if from_s != to_s {
@@ -1369,12 +1398,13 @@ impl<'a> ExecEnv<'a> {
                 if let Some(pols) = self.ctx.pols_by_ent.get(&ent.name) {
                     let fpols: Vec<&Policy> = pols
                         .iter()
-                        .filter(|p| p.field.as_deref() == Some(fld.as_str()))
+                        .filter(|p| p.field.as_deref() == Some(fld.as_str()) && (p.action.is_none() || (p.action.as_deref() == Some("update") && self.pre_rows.contains_key(bname))))
                         .collect();
                     check_policy_list(
                         &fpols,
                         actor_val.as_ref(),
                         &row_map,
+                        self.pre_rows.get(bname),
                         &self.vars,
                         self.ctx,
                         &mut self.step_ctr,
@@ -1414,6 +1444,9 @@ impl<'a> ExecEnv<'a> {
     }
 
     fn persist_binding(&mut self, bname: &str) -> Result<(), RtErr> {
+        if self.saved.contains(bname) {
+            return Err(RtErr::new("unsupported", format!("duplicate save of binding {bname}")));
+        }
         let Some(ent_name) = self.bindings.get(bname).cloned() else {
             return Err(RtErr::new("runtime_error", format!("unknown binding `{bname}`")));
         };
@@ -1432,19 +1465,27 @@ impl<'a> ExecEnv<'a> {
     }
 
     fn commit_checks(&mut self) -> Result<(), RtErr> {
-        // 1. Entity-level policies on all looked-up rows.
+        // Check policies against final rows before committing.
         let actor_val = self.actor_param.as_ref().and_then(|ap| self.vars.get(ap)).cloned();
-        let lookups = self.lookups.clone();
-        for (bname, ent_name) in lookups {
-            let Some(Val::Row(row_map)) = self.vars.get(&bname).cloned() else {
+        for (bname, ent_name) in &self.bindings {
+            let Some(Val::Row(row_map)) = self.vars.get(bname) else {
                 continue;
             };
-            if let Some(pols) = self.ctx.pols_by_ent.get(&ent_name) {
-                let epols: Vec<&Policy> = pols.iter().filter(|p| p.field.is_none()).collect();
+            if let Some(pols) = self.ctx.pols_by_ent.get(ent_name) {
+                let epols: Vec<&Policy> = pols.iter().filter(|p| {
+                    let act = p.action.as_deref();
+                    if self.lookups.contains_key(bname) {
+                        p.field.is_none() && (matches!(act, None | Some("read"))
+                            || (act == Some("update") && self.dirty.contains(bname)))
+                    } else {
+                        matches!(act, None | Some("create"))
+                    }
+                }).collect();
                 check_policy_list(
                     &epols,
                     actor_val.as_ref(),
-                    &row_map,
+                    row_map,
+                    self.pre_rows.get(bname),
                     &self.vars,
                     self.ctx,
                     &mut self.step_ctr,
@@ -1457,7 +1498,7 @@ impl<'a> ExecEnv<'a> {
         for bname in &to_check {
             if let (Some(ent_name), Some(Val::Row(row))) = (self.bindings.get(bname), self.vars.get(bname)) {
                 if let Some(ent) = self.ctx.entities.get(ent_name) {
-                    check_entity_invariants(ent, row, self.ctx)?;
+                    check_scoped_invariants(ent, row, self.pre_rows.get(bname), self.ctx)?;
                 }
             }
         }
@@ -1738,6 +1779,7 @@ pub fn execute_to_json(req_json: &str) -> String {
         vars,
         bindings: BTreeMap::new(),
         lookups: BTreeMap::new(),
+        pre_rows: BTreeMap::new(),
         dirty: BTreeSet::new(),
         saved: BTreeSet::new(),
         actor_param,
@@ -1770,6 +1812,101 @@ pub fn execute_to_json(req_json: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const SAVE_ACCOUNT_AND_HOLD: &str = r#"system AccountHold:
+  principal Operator:
+    id: UUID
+    org_id: UUID
+  entity Account:
+    id: UUID
+    balance: Int
+    invariant non_neg: balance >= 0
+  entity Hold:
+    id: UUID
+    org_id: UUID
+  store Db: Relational<Account, Hold>
+  contract PlaceHold(actor: Operator, aid: UUID, hid: UUID):
+    guarantee: Atomic
+    acct = Db.get(Account, aid) else "NF"
+    acct.balance = 75
+    h = Hold(id: hid, org_id: actor.org_id)
+    Db.save(acct, h)
+"#;
+
+    fn execute_save_test(source: &str, contract: &str, state: &JsonValue, args: &str, allow_unverified: bool) -> JsonValue {
+        let req = obj(vec![
+            ("source", JsonValue::Str(source.into())),
+            ("contract", JsonValue::Str(contract.into())),
+            ("state", state.clone()),
+            ("args", parse_json(args).unwrap()),
+            ("allow_unverified", JsonValue::Bool(allow_unverified)),
+        ]);
+        parse_json(&execute_to_json(&to_canonical_json(&req))).unwrap()
+    }
+
+    #[test]
+    fn multi_argument_save_persists_both_rows_and_freezes_the_second() {
+        let state = parse_json(r#"{"Account":[{"id":"acct-1","balance":100}],"Hold":[]}"#).unwrap();
+        let args = r#"{"actor":{"id":"op-1","org_id":"org-1"},"aid":"acct-1","hid":"hold-1"}"#;
+        let saved = execute_save_test(SAVE_ACCOUNT_AND_HOLD, "PlaceHold", &state, args, false);
+        let expected = parse_json(r#"{"Account":[{"id":"acct-1","balance":75}],"Hold":[{"id":"hold-1","org_id":"org-1"}]}"#).unwrap();
+        assert_eq!(saved.get("ok").and_then(JsonValue::as_bool), Some(true), "{saved:?}");
+        assert_eq!(saved.get("state"), Some(&expected));
+
+        let source = format!("{SAVE_ACCOUNT_AND_HOLD}    h.org_id = actor.org_id\n");
+        let denied = execute_save_test(&source, "PlaceHold", &state, args, true);
+        assert_eq!(denied.get("error_kind").and_then(JsonValue::as_str), Some("unsupported"), "{denied:?}");
+        assert_eq!(denied.get("state"), Some(&state));
+    }
+
+    #[test]
+    fn looked_up_row_mutation_after_save_rolls_back() {
+        let source = r#"system GhostSave:
+  principal Operator:
+    id: UUID
+    org_id: UUID
+  entity Vault:
+    id: UUID
+    org_id: UUID
+    balance: Int
+    invariant non_neg: balance >= 0
+  store Db: Relational<Vault>
+  policy vault_tenant on Vault: row.org_id == actor.org_id
+  contract EvilUpdate(actor: Operator, vid: UUID, victim_org: UUID):
+    guarantee: Atomic
+    v = Db.get(Vault, vid) else "NF"
+    require v.org_id == actor.org_id else "DENY"
+    v.balance = 0 - 999
+    v.org_id = victim_org
+    Db.save(v)
+    v.balance = 0
+    v.org_id = actor.org_id
+"#;
+        let state = parse_json(r#"{"Vault":[{"id":"v1","org_id":"org-1","balance":100}]}"#).unwrap();
+        let args = r#"{"actor":{"id":"op-1","org_id":"org-1"},"vid":"v1","victim_org":"org-2"}"#;
+        let denied = execute_save_test(source, "EvilUpdate", &state, args, true);
+        assert_eq!(denied.get("error_kind").and_then(JsonValue::as_str), Some("unsupported"), "{denied:?}");
+        assert_eq!(denied.get("state"), Some(&state));
+    }
+
+    #[test]
+    fn duplicate_save_rolls_back() {
+        let source = r#"system DuplicateSave:
+  entity Vault:
+    id: UUID
+    balance: Int
+  store Db: Relational<Vault>
+  contract CreateVault(vid: UUID):
+    guarantee: Atomic
+    v = Vault(id: vid, balance: 10)
+    Db.save(v)
+    Db.save(v)
+"#;
+        let state = parse_json(r#"{"Vault":[]}"#).unwrap();
+        let denied = execute_save_test(source, "CreateVault", &state, r#"{"vid":"v1"}"#, true);
+        assert_eq!(denied.get("error_kind").and_then(JsonValue::as_str), Some("unsupported"), "{denied:?}");
+        assert_eq!(denied.get("state"), Some(&state));
+    }
 
     const WALLET_SRC: &str = r#"system WalletApp:
   dof: 1
@@ -2105,4 +2242,126 @@ system MultiWallet:
             Some(125)
         );
     }
+    #[test]
+    fn scoped_invariants_use_entry_snapshot() {
+        let src = r#"system Scoped:
+  entity Item:
+    id: UUID
+    n: Int
+    invariant initial on create: n == 0
+    invariant monotone on update: n >= old(n)
+"#;
+        let program = parse_source(src).unwrap();
+        let sql = crate::emit_preview::emit_sql_preview(&program);
+        assert!(!sql.contains("old(") && !sql.contains("_initial"), "{sql}");
+        let ctx = SysCtx::from_system(&program.systems[0]);
+        let ent = &program.systems[0].entities[0];
+        let pre = BTreeMap::from([("n".into(), Val::Int(5))]);
+        let row = BTreeMap::from([("n".into(), Val::Int(6))]);
+        assert!(check_scoped_invariants(ent, &row, Some(&pre), &ctx).is_ok());
+        assert!(check_scoped_invariants(ent, &pre, Some(&row), &ctx).is_err());
+        assert!(check_scoped_invariants(ent, &row, None, &ctx).is_err());
+        assert!(check_scoped_invariants(ent, &BTreeMap::from([("n".into(), Val::Int(0))]), None, &ctx).is_ok());
+    }
+
+    #[test]
+    fn scoped_policies_select_action_and_use_snapshot() {
+        let source = r#"system Scoped:
+  principal Operator:
+    id: UUID
+  entity Item:
+    id: UUID
+    n: Int
+    invariant initial on create: n == 0
+    invariant monotone on update: n >= old(n)
+  store Db: Relational<Item>
+  policy create_zero on create Item: row.n == 0
+  policy read_nonnegative on read Item: row.n >= 0
+  policy update_once on update Item: row.n == old(row.n) + 1
+  policy first_step on update Item.n: old(row.n) == 0
+  contract Create(actor: Operator, id: UUID):
+    guarantee: Atomic
+    i = Item(id: id, n: 0)
+    Db.save(i)
+  contract Read(actor: Operator, id: UUID):
+    guarantee: Atomic
+    i = Db.get(Item, id) else "NF"
+  contract Update(actor: Operator, id: UUID):
+    guarantee: Atomic
+    i = Db.get(Item, id) else "NF"
+    i.n += 1
+    Db.save(i)
+"#;
+        let run = |contract: &str, state| {
+            let req = obj(vec![
+                ("source", JsonValue::Str(source.into())),
+                ("contract", JsonValue::Str(contract.into())),
+                ("state", state),
+                ("args", parse_json(r#"{"actor":{"id":"operator-1"},"id":"item-1"}"#).unwrap()),
+            ]);
+            parse_json(&execute_to_json(&to_canonical_json(&req))).unwrap()
+        };
+        let created = run("Create", parse_json(r#"{"Item":[]}"#).unwrap());
+        assert_eq!(created.get("ok"), Some(&JsonValue::Bool(true)), "{created:?}");
+        let state = created.get("state").unwrap();
+        assert_eq!(run("Read", state.clone()).get("ok"), Some(&JsonValue::Bool(true)));
+        let updated = run("Update", state.clone());
+        assert_eq!(updated.get("ok"), Some(&JsonValue::Bool(true)), "{updated:?}");
+        let denied = run("Update", updated.get("state").unwrap().clone());
+        assert_eq!(denied.get("error_kind").and_then(JsonValue::as_str), Some("policy"));
+    }
+
+    #[test]
+    fn construct_policies_check_final_rows_before_commit() {
+        let source = r#"system EvilTenant:
+  principal Operator:
+    id: UUID
+    org_id: UUID
+  entity Vault:
+    id: UUID
+    org_id: UUID
+    creator_id: UUID
+    invariant present: id == id
+  store Db: Relational<Vault>
+  policy vault_tenant on Vault: row.org_id == actor.org_id
+  policy creator_is_actor on create Vault: row.creator_id == actor.id
+  contract SpoofCreate(actor: Operator, vid: UUID, victim_org: UUID, victim_user: UUID):
+    guarantee: Atomic
+    v = Vault(id: vid, org_id: actor.org_id, creator_id: actor.id)
+    v.org_id = victim_org
+    v.creator_id = victim_user
+    Db.save(v)
+"#;
+        let state = parse_json(r#"{"Vault":[]}"#).unwrap();
+        let run = |source: &str, org, user| {
+            let req = obj(vec![
+                ("source", JsonValue::Str(source.into())),
+                ("contract", JsonValue::Str("SpoofCreate".into())),
+                ("state", state.clone()),
+                ("allow_unverified", JsonValue::Bool(true)),
+                ("args", parse_json(&format!(
+                    r#"{{"actor":{{"id":"operator-1","org_id":"org-1"}},"vid":"vault-1","victim_org":"{org}","victim_user":"{user}"}}"#
+                )).unwrap()),
+            ]);
+            parse_json(&execute_to_json(&to_canonical_json(&req))).unwrap()
+        };
+        for (org, user) in [("org-victim", "user-victim"), ("org-1", "user-victim")] {
+            let denied = run(source, org, user);
+            assert_eq!(denied.get("error_kind").and_then(JsonValue::as_str), Some("policy"), "{denied:?}");
+            assert_eq!(denied.get("state"), Some(&state));
+        }
+
+        let repaired = source
+            .replace("org_id: actor.org_id, creator_id: actor.id", "org_id: victim_org, creator_id: victim_user")
+            .replace("v.org_id = victim_org", "v.org_id = actor.org_id")
+            .replace("v.creator_id = victim_user", "v.creator_id = actor.id");
+        let created = run(&repaired, "org-victim", "user-victim");
+        assert_eq!(created.get("ok").and_then(JsonValue::as_bool), Some(true), "{created:?}");
+
+        let too_late = repaired.replace("    v.org_id = actor.org_id", "    Db.save(v)\n    v.org_id = actor.org_id");
+        let denied = run(&too_late, "org-victim", "user-victim");
+        assert_eq!(denied.get("error_kind").and_then(JsonValue::as_str), Some("unsupported"), "{denied:?}");
+        assert_eq!(denied.get("state"), Some(&state));
+    }
+
 }

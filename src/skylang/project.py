@@ -492,6 +492,8 @@ def _check_invariant_entailment(
 
     try:
         for inv in old_ent.invariants:
+            if getattr(inv, "scope", None) is not None:
+                continue
             premises.append(
                 invariant_expr(inv.expression, "__row__", fields_map, {"__row__": fields_map}, enum_values, {})
             )
@@ -501,6 +503,7 @@ def _check_invariant_entailment(
         new_conj = [
             invariant_expr(inv.expression, "__row__", fields_map, {"__row__": fields_map}, enum_values, {})
             for inv in new_ent.invariants
+            if getattr(inv, "scope", None) is None
         ]
         if not new_conj:
             return True, {}
@@ -609,8 +612,8 @@ def diff_against_lock(project_or_file: Path | str) -> LockDiffReport:
         old_fields = {f.name: f.type_name for f in e_old.fields}
         added_fields = [f for f in e_new.fields if f.name not in old_fields]
         added_non_null = [f for f in added_fields if _unwrap_optional(f.type_name) is None]
-        old_invs = {inv.name: expression_to_source(inv.expression) for inv in e_old.invariants}
-        new_invs = {inv.name: expression_to_source(inv.expression) for inv in e_new.invariants}
+        old_invs = {inv.name: expression_to_source(inv.expression) for inv in e_old.invariants if getattr(inv, "scope", None) is None}
+        new_invs = {inv.name: expression_to_source(inv.expression) for inv in e_new.invariants if getattr(inv, "scope", None) is None}
         inv_changed = old_invs != new_invs
 
         if not added_fields and not inv_changed:
@@ -689,8 +692,10 @@ def diff_against_lock(project_or_file: Path | str) -> LockDiffReport:
                     ent_enums = {v for f in ent.fields if f.type_name == "Enum" for v in f.type_args}
                     old_ent_enums = {v for f in old_ents[en].fields if f.type_name == "Enum" for v in f.type_args}
                     all_ent_enums = ent_enums | old_ent_enums
-                    old_invs_map = {i.name: _rendered_invariant(i, all_ent_enums) for i in old_ents[en].invariants}
+                    old_invs_map = {i.name: _rendered_invariant(i, all_ent_enums) for i in old_ents[en].invariants if getattr(i, "scope", None) is None}
                     for inv in ent.invariants:
+                        if getattr(inv, "scope", None) is not None:
+                            continue
                         rendered = _rendered_invariant(inv, all_ent_enums)
                         if inv.name not in old_invs_map or old_invs_map[inv.name] != rendered:
                             stmts.append(f"ALTER TABLE {tbl} DROP CONSTRAINT IF EXISTS {_col(inv.name)};")

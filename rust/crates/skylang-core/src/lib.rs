@@ -499,5 +499,68 @@ system S {
         assert!(!report.passed, "n: -5 must not satisfy n >= 0");
         assert!(report.obligations.iter().any(|o| o.invariant == "nonneg" && o.status == "sat"));
     }
+
+    const SAVE_ROWS: &str = r#"system Saves:
+  entity Item:
+    id: UUID
+    n: Int
+  store Db: Relational<Item>
+  contract SaveRows(aid: UUID, bid: UUID):
+    guarantee: Atomic
+    a = Db.get(Item, aid) else "NF"
+    a.n = 10
+    b = Item(id: bid, n: 20)
+    Db.save(a, b)
+"#;
+
+    #[test]
+    fn save_retains_all_binding_names() {
+        let prog = parse_source(SAVE_ROWS).unwrap();
+        let stmt = prog.systems[0].contracts[0].body.last().unwrap();
+        let crate::ast::Stmt::Save { bindings, .. } = stmt else {
+            panic!("expected save, got {stmt:?}");
+        };
+        assert_eq!(bindings, &["a", "b"]);
+        assert!(verify_program_constructive(&prog).passed);
+    }
+
+    #[test]
+    fn save_with_a_non_name_argument_fails_closed() {
+        let source = SAVE_ROWS.replace("Db.save(a, b)", "Db.save(a, b.n)");
+        let prog = parse_source(&source).unwrap();
+        let stmt = prog.systems[0].contracts[0].body.last().unwrap();
+        assert!(matches!(stmt, crate::ast::Stmt::Other { .. }), "{stmt:?}");
+        let report = verify_program_constructive(&prog);
+        assert!(report.halted);
+        assert!(report.diagnostics.iter().any(|d| d.code == "LXE303"
+            && d.message.contains("save arguments must be binding names")));
+    }
+
+    #[test]
+    fn saved_bindings_reject_writes_and_duplicate_saves() {
+        for (stmt, message) in [
+            ("a.n = 30", "cannot mutate binding a after save"),
+            ("b.n = 30", "cannot mutate binding b after save"),
+            ("b = Item(id: bid, n: 30)", "cannot mutate binding b after save"),
+            ("Db.save(b)", "duplicate save of binding b"),
+        ] {
+            let prog = parse_source(&format!("{SAVE_ROWS}    {stmt}\n")).unwrap();
+            let report = verify_program_constructive(&prog);
+            assert!(report.halted, "{stmt}");
+            assert!(report.diagnostics.iter().any(|d| d.code == "LXE303"
+                && d.message.contains(message)), "{stmt}");
+        }
+
+        for (save, message) in [
+            ("Db.save(a, a)", "duplicate save of binding a"),
+            ("Db.save()\n    a.n = 30", "cannot mutate binding a after save"),
+        ] {
+            let source = SAVE_ROWS.replace("Db.save(a, b)", save);
+            let report = verify_program_constructive(&parse_source(&source).unwrap());
+            assert!(report.halted, "{save}");
+            assert!(report.diagnostics.iter().any(|d| d.code == "LXE303"
+                && d.message.contains(message)), "{save}");
+        }
+    }
 }
 

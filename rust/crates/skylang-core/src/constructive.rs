@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use skylang_e3::certificate::{build_proof_certificate, check_ir_non_vacuity, MAX_CASES, TIER_CONSTRUCTION, TIER_REQUIRES_Z3};
 use skylang_e3::json::JsonValue;
 
-use crate::ast::{Contract, Entity, Expr, Policy, Principal, Program, Refinement, Stmt};
+use crate::ast::{Contract, Entity, Expr, Policy, Principal, Program, Refinement, Stmt, INVALID_SAVE_ARGUMENTS};
 
 pub use domain::{type_bounds, AbstractEnv, Interval};
 use domain::*;
@@ -29,12 +29,15 @@ fn exec_paths(
     trans_state: &mut BTreeMap<(String, String), TransState>,
     pol_state: &mut BTreeMap<(String, String), PolState>,
     ref_state: &mut BTreeMap<(String, String), RefState>,
-) -> Vec<AbstractEnv> {
+) -> Result<Vec<AbstractEnv>, String> {
     for stmt in stmts {
         let mut nxt = Vec::new();
         for mut env in paths {
             if env.unreachable {
                 continue;
+            }
+            if let Some(binding) = stmt.written_binding().filter(|binding| env.saved.contains(*binding)) {
+                return Err(format!("cannot mutate binding {binding} after save"));
             }
             match stmt {
                 Stmt::Lookup { binding, entity, .. } => {
@@ -107,7 +110,7 @@ fn exec_paths(
                         let target_b_ent: Option<(String, String, String)> =
                             if let Some((bname, fld)) = key.split_once('.') {
                                 if let Some(ent) = env.bindings.get(bname).and_then(|en| entities.get(en)) {
-                                    if op == "=" {
+                                    if op == "=" && env.lookups.contains_key(bname) {
                                         if let Some(td) = ent.transitions.iter().find(|t| t.field == fld) {
                                             let allowed: BTreeSet<(String, String)> = td
                                                 .rules
@@ -235,9 +238,17 @@ fn exec_paths(
                             }
                         }
                         if let Some((ref bname, ref ename, ref fld)) = target_b_ent {
+                            env.written.insert(bname.clone());
                             if let Some(pols) = pols_by_ent.get(ename) {
-                                let fpols: Vec<&Policy> =
-                                    pols.iter().filter(|p| p.field.as_deref() == Some(fld.as_str())).collect();
+                                let in_lu = env.lookups.contains_key(bname);
+                                let fpols: Vec<&Policy> = pols
+                                    .iter()
+                                    .filter(|p| {
+                                        p.field.as_deref() == Some(fld.as_str())
+                                            && matches!(p.action.as_deref(), None | Some("update"))
+                                            && (p.action.as_deref() != Some("update") || in_lu)
+                                    })
+                                    .collect();
                                 eval_policies_on(&fpols, &env, actor, bname, pol_state);
                             }
                         }
@@ -293,10 +304,6 @@ fn exec_paths(
                                 check_ref(r, fval, iv, &env, refs, &ent.name, ref_state);
                             }
                         }
-                        if let Some(pols) = pols_by_ent.get(&ent.name) {
-                            let all_p: Vec<&Policy> = pols.iter().collect();
-                            eval_policies_on(&all_p, &env, actor, binding, pol_state);
-                        }
                     }
                     nxt.push(env);
                 }
@@ -336,14 +343,30 @@ fn exec_paths(
                                 trans_state,
                                 pol_state,
                                 ref_state,
-                            ));
+                            )?);
                         }
                     }
                 }
-                Stmt::Save { .. } | Stmt::Return { .. } | Stmt::Outcome { .. } => {
+                Stmt::Save { bindings, .. } => {
+                    let targets: Vec<_> = if bindings.is_empty() {
+                        env.bindings.keys().collect()
+                    } else {
+                        bindings.iter().collect()
+                    };
+                    for binding in targets {
+                        if !env.saved.insert(binding.clone()) {
+                            return Err(format!("duplicate save of binding {binding}"));
+                        }
+                    }
+                    nxt.push(env);
+                }
+                Stmt::Return { .. } | Stmt::Outcome { .. } => {
                     nxt.push(env);
                 }
                 Stmt::Other { kind, .. } => {
+                    if kind == INVALID_SAVE_ARGUMENTS {
+                        return Err(kind.clone());
+                    }
                     needs_z3.push(kind.clone());
                     nxt.push(env);
                 }
@@ -351,11 +374,11 @@ fn exec_paths(
         }
         if nxt.len() > MAX_CASES {
             needs_z3.push("path_limit".to_string());
-            return Vec::new();
+            return Ok(Vec::new());
         }
         paths = nxt;
     }
-    paths
+    Ok(paths)
 }
 
 #[derive(Debug, Clone)]
@@ -487,7 +510,7 @@ fn analyze_contract(
     let mut trans_state = BTreeMap::new();
     let mut pol_state = BTreeMap::new();
     let mut ref_state = BTreeMap::new();
-    let end_paths = exec_paths(
+    let end_paths = match exec_paths(
         &con.body,
         vec![env],
         entities,
@@ -501,11 +524,34 @@ fn analyze_contract(
         &mut trans_state,
         &mut pol_state,
         &mut ref_state,
-    );
+    ) {
+        Ok(paths) => paths,
+        Err(message) => {
+            diags.push(Diagnostic {
+                code: "LXE303".to_string(),
+                message: format!("{}: {message}", con.name),
+                line: con.span.line,
+                col: con.span.col,
+            });
+            return (0, false);
+        }
+    };
     for p in &end_paths {
-        for (b, en) in &p.lookups {
+        for (b, en) in &p.bindings {
             if let Some(pols) = pols_by_ent.get(en) {
-                let epols: Vec<&Policy> = pols.iter().filter(|pol| pol.field.is_none()).collect();
+                let epols: Vec<&Policy> = pols
+                    .iter()
+                    .filter(|pol| {
+                        let act = pol.action.as_deref();
+                        if p.lookups.contains_key(b) {
+                            pol.field.is_none()
+                                && (matches!(act, None | Some("read"))
+                                    || (act == Some("update") && p.written.contains(b)))
+                        } else {
+                            matches!(act, None | Some("create"))
+                        }
+                    })
+                    .collect();
                 eval_policies_on(&epols, p, actor.as_deref(), b, &mut pol_state);
             }
         }
@@ -545,6 +591,25 @@ fn analyze_contract(
             .filter(|p| p.bindings.get(bname) == Some(ename))
             .collect();
         for inv in &ent.invariants {
+            if let Some(sc) = inv.scope.as_deref() {
+                let trig = !rel_paths.is_empty()
+                    && rel_paths.iter().any(|p| {
+                        (sc == "create" && !p.lookups.contains_key(bname))
+                            || (sc == "update" && p.lookups.contains_key(bname) && p.written.contains(bname))
+                    });
+                if trig {
+                    ok_all = false;
+                    obs_count += 1;
+                    results.push(ob(&con.name, ename, &inv.name, "needs_z3", TIER_REQUIRES_Z3));
+                    diags.push(Diagnostic {
+                        code: "LXE301".to_string(),
+                        message: format!("Obligation {} ({}.{}) exceeds E3 Tier 1 ({})", con.name, ename, inv.name, TIER_REQUIRES_Z3),
+                        line: con.span.line,
+                        col: con.span.col,
+                    });
+                }
+                continue;
+            }
             obs_count += 1;
             let (ok, witness) = if rel_paths.is_empty() {
                 (None, None)
@@ -698,6 +763,19 @@ fn analyze_contract(
 
     // Fail closed on obligations the Z3 path checks but this prover does not model
     // (mirrors `_unmodelled_obligations` in kernel_e3/constructive.py).
+    for idx in 0..con.ensures.len() {
+        ok_all = false;
+        obs_count += 1;
+        let ename_e = con.name.clone();
+        let inv_n = format!("ensures.{idx}");
+        results.push(ob(&con.name, &ename_e, &inv_n, "needs_z3", TIER_REQUIRES_Z3));
+        diags.push(Diagnostic {
+            code: "LXE301".to_string(),
+            message: format!("Obligation {} ({}.{}) exceeds E3 Tier 1 ({})", con.name, ename_e, inv_n, TIER_REQUIRES_Z3),
+            line: con.span.line,
+            col: con.span.col,
+        });
+    }
     let bound: BTreeSet<&String> = bindings.values().collect();
     for ename in bound {
         for name in unmodelled.get(ename).into_iter().flatten() {
@@ -893,7 +971,7 @@ pub fn verify_program_constructive(prog: &Program) -> NativeCheckReport {
             });
         } else {
             let row = synth_entity_row(ent, &seeded, &refs);
-            let has_ax = !ent.invariants.is_empty() || ent.fields.iter().any(|f| refs.contains_key(&f.type_name));
+            let has_ax = ent.invariants.iter().any(|i| i.scope.is_none()) || ent.fields.iter().any(|f| refs.contains_key(&f.type_name));
             if !matches!(ir, JsonValue::Null) && has_ax {
                 let rows = BTreeMap::from([("row".to_string(), JsonValue::Object(row.clone()))]);
                 let entry_map = non_vacuity_entry(&sys.name, &ent.name, "non_vacuity.entity", rows);
@@ -907,7 +985,7 @@ pub fn verify_program_constructive(prog: &Program) -> NativeCheckReport {
         }
     }
     for rel in &sys.relations {
-        if matches!(ir, JsonValue::Null) { break; }
+        if matches!(ir, JsonValue::Null) || rel.scope.is_some() { continue; }
         let Some(src) = seed_rows.get(&rel.entity).cloned() else { continue };
         let mut rows_map = BTreeMap::from([("row".to_string(), JsonValue::Object(src.clone()))]);
         let mut ok_fk = true;

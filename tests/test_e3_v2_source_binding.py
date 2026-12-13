@@ -76,7 +76,7 @@ system Treasury {
 
 def _ir(body):
     return {
-        "schema": "skylang.contract_ir.v1.4",
+        "schema": "skylang.contract_ir.v1.5",
         "system": "S",
         "principals": [],
         "refinements": [],
@@ -177,7 +177,7 @@ def test_constructive_certificate_binds_to_its_source(tmp_path: Path):
 def _farkas_ir(op, rhs):
     """`C(n: Int)`: `ensure n >= 0`, look up `x: E`, `x.q <op> rhs`; `E.nonneg` is `q >= 0`."""
     return {
-        "schema": "skylang.contract_ir.v1.4",
+        "schema": "skylang.contract_ir.v1.5",
         "system": "S",
         "principals": [],
         "refinements": [],
@@ -220,7 +220,7 @@ def test_ir_farkas_binds_overflow_to_the_source():
             {"name": "E", "fields": [["q", "Int"], ["tag", "String"], ["st", "Enum(A,B)"]], "invariants": [["nonneg", ["bin", ">=", ["name", "q"], ["int", 0]]]], "transitions": []}
         ] + (extra_entities or [])
         return {
-            "schema": "skylang.contract_ir.v1.4",
+            "schema": "skylang.contract_ir.v1.5",
             "system": "S",
             "principals": [],
             "refinements": [],

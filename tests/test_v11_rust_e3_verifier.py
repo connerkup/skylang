@@ -49,7 +49,7 @@ def _ir_for(system: str, entries: list) -> dict:
     invariants = sorted({e["invariant"] for e in entries})
     contracts = sorted({e["contract"] for e in entries})
     return {
-        "schema": "skylang.contract_ir.v1.4",
+        "schema": "skylang.contract_ir.v1.5",
         "system": system,
         "principals": [],
         "refinements": [],
@@ -67,7 +67,7 @@ def _cert(system: str, entries: list) -> dict:
 def _farkas_cert(op: str, rhs: list, cases: list, assumes: list) -> dict:
     """`C(n: Int)`: `ensure n >= 0`, look up `x: E`, `x.q <op> rhs`; certify `E.nonneg` (`q >= 0`)."""
     ir = {
-        "schema": "skylang.contract_ir.v1.4",
+        "schema": "skylang.contract_ir.v1.5",
         "system": "F",
         "principals": [],
         "refinements": [],
@@ -289,7 +289,7 @@ def test_all_nine_witness_kinds_and_adversarial_tamper_parity(tmp_path: Path):
     # Overflow content binding: valid witness passes both checkers; edited source, unbound
     # witness on overflow, and narrowing `let` fail closed in both Python and Rust.
     ovf_ir = lambda extra, cap=10: {
-        "schema": "skylang.contract_ir.v1.4",
+        "schema": "skylang.contract_ir.v1.5",
         "system": "O",
         "principals": [],
         "refinements": [],
@@ -342,7 +342,7 @@ def test_all_nine_witness_kinds_and_adversarial_tamper_parity(tmp_path: Path):
 
     # Differential ir_non_vacuity (entity + relation) valid vs tampered
     nv_ir = {
-        "schema": "skylang.contract_ir.v1.4",
+        "schema": "skylang.contract_ir.v1.5",
         "system": "NV",
         "principals": [],
         "refinements": [],

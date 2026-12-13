@@ -69,6 +69,7 @@ class SideCondition:
     kind: str
     formula: z3.BoolRef
     detail: str
+    entity: str = "arithmetic"
 
 
 @dataclass(frozen=True)
@@ -331,6 +332,8 @@ def z3_expr(
     deterministic_forge: bool = False,
     records: Optional[Dict[str, RecordDecl]] = None,
     adts: Optional[Dict[str, Any]] = None,
+    pre_names: Optional[Dict[str, Any]] = None,
+    pre_fields: Optional[Dict[str, Dict[str, Any]]] = None,
 ):
     if isinstance(expr, NameExpr):
         if expr.name in names:
@@ -358,7 +361,7 @@ def z3_expr(
         return z3.IntVal(expr.value)
     if isinstance(expr, UnaryExpr):
         operand = z3_expr(
-            expr.operand, names, fields, enum_values, fresh, type_of, side, forge_sigs, assumptions, deterministic_forge, records
+            expr.operand, names, fields, enum_values, fresh, type_of, side, forge_sigs, assumptions, deterministic_forge, records, adts, pre_names=pre_names, pre_fields=pre_fields
         )
         if expr.op == "!":
             return z3.Not(operand)
@@ -372,7 +375,7 @@ def z3_expr(
                     f"unknown symbolic field {expr.target.name}.{expr.field}"
                 ) from exc
         target_val = z3_expr(
-            expr.target, names, fields, enum_values, fresh, type_of, side, forge_sigs, assumptions, deterministic_forge, records
+            expr.target, names, fields, enum_values, fresh, type_of, side, forge_sigs, assumptions, deterministic_forge, records, adts, pre_names=pre_names, pre_fields=pre_fields
         )
         if isinstance(target_val, Z3Optional):
             if expr.field == "isSome":
@@ -406,19 +409,38 @@ def z3_expr(
                 ) from exc
         raise SymbolicUnsupported(f"unsupported field access .{expr.field}")
     if isinstance(expr, CallExpr):
+        if expr.function == "old" and len(expr.args) == 1:
+            if pre_names is None and pre_fields is None:
+                raise SymbolicUnsupported("old(...) requires a two-state verification context")
+            return z3_expr(
+                expr.args[0],
+                pre_names if pre_names is not None else names,
+                pre_fields if pre_fields is not None else fields,
+                enum_values,
+                fresh,
+                type_of,
+                side,
+                forge_sigs,
+                assumptions,
+                deterministic_forge,
+                records,
+                adts,
+                pre_names=None,
+                pre_fields=None,
+            )
         if expr.function == "UUID.generate" and not expr.args:
             return fresh.setdefault("UUID.generate", z3.String("generated_uuid"))
         if expr.function == "Clock.now" and not expr.args:
             return fresh.setdefault("Clock.now", z3.Int("tx_now"))
         if expr.function == "str.len" and len(expr.args) == 1:
-            s_val = z3_expr(expr.args[0], names, fields, enum_values, fresh, type_of, side, forge_sigs, assumptions, deterministic_forge, records, adts)
+            s_val = z3_expr(expr.args[0], names, fields, enum_values, fresh, type_of, side, forge_sigs, assumptions, deterministic_forge, records, adts, pre_names=pre_names, pre_fields=pre_fields)
             return z3.Length(s_val)
         if expr.function == "str.contains" and len(expr.args) == 2:
-            s_val = z3_expr(expr.args[0], names, fields, enum_values, fresh, type_of, side, forge_sigs, assumptions, deterministic_forge, records, adts)
-            sub_val = z3_expr(expr.args[1], names, fields, enum_values, fresh, type_of, side, forge_sigs, assumptions, deterministic_forge, records, adts)
+            s_val = z3_expr(expr.args[0], names, fields, enum_values, fresh, type_of, side, forge_sigs, assumptions, deterministic_forge, records, adts, pre_names=pre_names, pre_fields=pre_fields)
+            sub_val = z3_expr(expr.args[1], names, fields, enum_values, fresh, type_of, side, forge_sigs, assumptions, deterministic_forge, records, adts, pre_names=pre_names, pre_fields=pre_fields)
             return z3.Contains(s_val, sub_val)
         if expr.function in {"Duration.seconds", "Duration.minutes", "Duration.hours", "Duration.days"} and len(expr.args) == 1:
-            n_val = z3_expr(expr.args[0], names, fields, enum_values, fresh, type_of, side, forge_sigs, assumptions, deterministic_forge, records, adts)
+            n_val = z3_expr(expr.args[0], names, fields, enum_values, fresh, type_of, side, forge_sigs, assumptions, deterministic_forge, records, adts, pre_names=pre_names, pre_fields=pre_fields)
             mult = {"Duration.seconds": 1000, "Duration.minutes": 60000, "Duration.hours": 3600000, "Duration.days": 86400000}[expr.function]
             return n_val * mult
         if adts:
@@ -426,7 +448,7 @@ def z3_expr(
                 for v in adt.variants:
                     if v.name == expr.function and len(expr.args) == len(v.fields):
                         arg_vals = [
-                            z3_expr(a, names, fields, enum_values, fresh, type_of, side, forge_sigs, assumptions, deterministic_forge, records, adts)
+                            z3_expr(a, names, fields, enum_values, fresh, type_of, side, forge_sigs, assumptions, deterministic_forge, records, adts, pre_names=pre_names, pre_fields=pre_fields)
                             for a in expr.args
                         ]
                         vmap = {
@@ -440,7 +462,7 @@ def z3_expr(
                         return Z3ADT(adt_name=adt.name, tag=z3.StringVal(v.name), variants=vmap)
         if expr.function == "some" and len(expr.args) == 1:
             inner_val = z3_expr(
-                expr.args[0], names, fields, enum_values, fresh, type_of, side, forge_sigs, assumptions, deterministic_forge, records
+                expr.args[0], names, fields, enum_values, fresh, type_of, side, forge_sigs, assumptions, deterministic_forge, records, adts, pre_names=pre_names, pre_fields=pre_fields
             )
             if type_of is not None:
                 inner_t = type_of(expr.args[0])
@@ -453,10 +475,10 @@ def z3_expr(
             )
         if expr.function == "unwrapOr" and len(expr.args) == 2:
             opt = z3_expr(
-                expr.args[0], names, fields, enum_values, fresh, type_of, side, forge_sigs, assumptions, deterministic_forge, records
+                expr.args[0], names, fields, enum_values, fresh, type_of, side, forge_sigs, assumptions, deterministic_forge, records, adts, pre_names=pre_names, pre_fields=pre_fields
             )
             fallback = z3_expr(
-                expr.args[1], names, fields, enum_values, fresh, type_of, side, forge_sigs, assumptions, deterministic_forge, records
+                expr.args[1], names, fields, enum_values, fresh, type_of, side, forge_sigs, assumptions, deterministic_forge, records, adts, pre_names=pre_names, pre_fields=pre_fields
             )
             if not isinstance(opt, Z3Optional):
                 raise SymbolicUnsupported("unwrapOr() requires an Optional first argument")
@@ -466,7 +488,7 @@ def z3_expr(
         if forge_sigs and expr.function in forge_sigs:
             sig = forge_sigs[expr.function]
             arg_vals = [
-                z3_expr(a, names, fields, enum_values, fresh, type_of, side, forge_sigs, assumptions, deterministic_forge, records)
+                z3_expr(a, names, fields, enum_values, fresh, type_of, side, forge_sigs, assumptions, deterministic_forge, records, adts, pre_names=pre_names, pre_fields=pre_fields)
                 for a in expr.args
             ]
             sub_names = {p.name: v for p, v in zip(sig.params, arg_vals)}
@@ -538,7 +560,7 @@ def z3_expr(
             return ret_sym
         raise SymbolicUnsupported(f"unsupported proof call {expr.function}")
     if isinstance(expr, MatchExpr):
-        subj = z3_expr(expr.expr, names, fields, enum_values, fresh, type_of, side, forge_sigs, assumptions, deterministic_forge, records, adts)
+        subj = z3_expr(expr.expr, names, fields, enum_values, fresh, type_of, side, forge_sigs, assumptions, deterministic_forge, records, adts, pre_names=pre_names, pre_fields=pre_fields)
         if not isinstance(subj, Z3ADT):
             raise SymbolicUnsupported("match expression requires a Z3ADT subject")
         adt = adts[subj.adt_name] if adts and subj.adt_name in adts else None
@@ -557,9 +579,9 @@ def z3_expr(
             elif isinstance(arm.pattern, WildcardPattern):
                 cond_arm = z3.BoolVal(True)
             if arm.guard is not None:
-                g_z3 = z3_expr(arm.guard, arm_names, fields, enum_values, fresh, type_of, side, forge_sigs, assumptions, deterministic_forge, records, adts)
+                g_z3 = z3_expr(arm.guard, arm_names, fields, enum_values, fresh, type_of, side, forge_sigs, assumptions, deterministic_forge, records, adts, pre_names=pre_names, pre_fields=pre_fields)
                 cond_arm = z3.And(cond_arm, g_z3)
-            body_val = z3_expr(arm.body, arm_names, fields, enum_values, fresh, type_of, side, forge_sigs, assumptions, deterministic_forge, records, adts)
+            body_val = z3_expr(arm.body, arm_names, fields, enum_values, fresh, type_of, side, forge_sigs, assumptions, deterministic_forge, records, adts, pre_names=pre_names, pre_fields=pre_fields)
             if acc is None:
                 acc = body_val
             else:
@@ -569,10 +591,10 @@ def z3_expr(
         return acc
     if isinstance(expr, BinaryExpr):
         left = z3_expr(
-            expr.left, names, fields, enum_values, fresh, type_of, side, forge_sigs, assumptions, deterministic_forge, records, adts
+            expr.left, names, fields, enum_values, fresh, type_of, side, forge_sigs, assumptions, deterministic_forge, records, adts, pre_names=pre_names, pre_fields=pre_fields
         )
         right = z3_expr(
-            expr.right, names, fields, enum_values, fresh, type_of, side, forge_sigs, assumptions, deterministic_forge, records, adts
+            expr.right, names, fields, enum_values, fresh, type_of, side, forge_sigs, assumptions, deterministic_forge, records, adts, pre_names=pre_names, pre_fields=pre_fields
         )
         if expr.op in {"==", "!="} and (
             isinstance(left, Z3Optional) or isinstance(right, Z3Optional)
@@ -674,11 +696,24 @@ def invariant_expr(
     fresh: Dict[str, z3.ExprRef],
     type_of: Optional[Callable[[Expression], str]] = None,
     side: Optional[List[SideCondition]] = None,
+    pre_fields: Optional[Dict[str, Dict[str, Any]]] = None,
 ):
     local_names = dict(names)
     local_names.update(fields[binding])
+    local_names["row"] = fields[binding]
+    local_pre_names: Optional[Dict[str, Any]] = None
+    if pre_fields is not None and binding in pre_fields:
+        local_pre_names = {**names, **pre_fields[binding], "row": pre_fields[binding]}
     return z3_expr(
-        expression, local_names, fields, enum_values, fresh, type_of, side
+        expression,
+        local_names,
+        fields,
+        enum_values,
+        fresh,
+        type_of,
+        side,
+        pre_names=local_pre_names,
+        pre_fields=pre_fields,
     )
 
 
@@ -859,6 +894,7 @@ def encode_contract_world(
         encoding.free_vars.extend(free_syms)
         encoding.premises.extend(prems)
     fields: Dict[str, Dict[str, Any]] = {}
+    world_pre_fields: Dict[str, Dict[str, Any]] = {}
     fresh: Dict[str, z3.ExprRef] = {}
     changed: Set[str] = set()
     constructed: Set[str] = set()
@@ -879,8 +915,11 @@ def encode_contract_world(
             fields[access.binding][declared.name] = sym
             encoding.free_vars.extend(free_syms)
             encoding.premises.extend(prems)
+        world_pre_fields[access.binding] = dict(fields[access.binding])
         encoding.pre_entity_fields.setdefault(access.entity, []).append(dict(fields[access.binding]))
         for invariant in entity.invariants:
+            if getattr(invariant, "scope", None) is not None:
+                continue
             encoding.premises.append(
                 invariant_expr(
                     invariant.expression,
@@ -923,6 +962,8 @@ def encode_contract_world(
                     elem_map = elem if isinstance(elem, dict) else {}
                     inv_names = {**cur_names, **elem_map}
                     for inv in ent.invariants:
+                        if getattr(inv, "scope", None) is not None:
+                            continue
                         encoding.premises.append(
                             guard_f(
                                 z3.Implies(
@@ -1252,6 +1293,11 @@ def encode_contract_world(
                 encoding, key, fields[binding][declared.name], declared.type_name
             )
         for invariant in entity.invariants:
+            sc = getattr(invariant, "scope", None)
+            if sc == "create" and binding not in constructed:
+                continue
+            if sc == "update" and (binding not in changed or binding not in world_pre_fields):
+                continue
             encoding.premises.append(
                 invariant_expr(
                     invariant.expression,
@@ -1260,6 +1306,7 @@ def encode_contract_world(
                     fields,
                     enum_values,
                     fresh,
+                    pre_fields=world_pre_fields if sc == "update" else None,
                 )
             )
 
