@@ -239,7 +239,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[dev]" -r benchmarks/agent_invariants/starters/python/requirements.txt
           sudo apt-get update
-          sudo apt-get install -y postgresql-client-16
+          sudo apt-get install -y postgresql-16 postgresql-client-16
           npm --prefix tooling/tscheck ci
 
       - name: Execute emitted artifacts & SQL migrations against PostgreSQL 16
@@ -248,7 +248,7 @@ jobs:
         run: |
           pytest -v tests/test_postgres_integration.py tests/test_postgres_laser_forge.py tests/test_postgres_grid_control_tower.py tests/test_postgres_build.py tests/test_v08_durable_workflows.py tests/test_v10_scalable_runtime.py tests/test_emitter_security_and_idempotency.py
 
-      - name: Verify Stage 0 baselines and scripted Stage 1 trials on PostgreSQL 16
+      - name: Verify Stage 0 and zero-spend Stage 1 trials on PostgreSQL 16
         env:
           LX_DATABASE_URL: postgresql://lx:lx@127.0.0.1:5432/lx
           SKYLANG_STAGE0_CARGO_TARGET_DIR: ${{ runner.temp }}/stage0-rust
@@ -256,4 +256,4 @@ jobs:
         run: |
           export PATH="/usr/lib/postgresql/16/bin:$PATH"
           cargo build --release --workspace --manifest-path rust/Cargo.toml
-          pytest -v -W error tests/test_benchmark_stage0.py tests/test_benchmark_stage1_harness.py
+          pytest -v -W error tests/test_benchmark_stage0.py tests/test_benchmark_stage1_harness.py tests/test_benchmark_stage1_host_cli.py

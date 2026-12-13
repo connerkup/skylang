@@ -14,12 +14,15 @@ import time
 from uuid import uuid4
 
 from .agents import AgentAdapter, DockerSandbox, HeadlessAdapter, MockAdapter, command_args, new_session
+from .host_cli import DRIVERS, HostCliAdapter, _check_ci
 from .oracle.suite import PROBES, run_oracle, seed_phase1_for_evolution, verify_phase2_after_evolution
 from .pg_harness import EphemeralPostgres
 from .results import ESCAPE_CLASSES, quarantine, write_json, write_summary
 from .service import Service
-from .toolchain import build_toolchain
-from .workspace import ARMS, MODES, REPO_ROOT, inject_phase2, outside_repo, phase1_workspace, validate_submission
+from .toolchain import build_toolchain, prepare_host_tools
+from .workspace import (
+    ARMS, MODES, REPO_ROOT, inject_phase2, outside_repo, phase1_workspace, validate_submission, validate_transcript,
+)
 
 
 def _class_counts(probes: list[dict]) -> dict:
@@ -63,6 +66,8 @@ def _exercise(adapter: AgentAdapter, service: Service, pg: EphemeralPostgres, wo
                 agent_start = time.monotonic()
                 agent = adapter.invoke(request)
                 report["agent"] = {**asdict(agent), "wall_seconds": time.monotonic() - agent_start}
+                if trial["isolation_tier"] == "host_cli":
+                    validate_transcript(agent.stdout, agent.stderr)
                 validate_submission(workspace)
                 if agent.error is not None:
                     raise RuntimeError(agent.error)
@@ -102,22 +107,31 @@ def run_trial(*, output_root: Path, arm: str, mode: str, model: dict, adapter: A
     """Execute both phases and preserve invalid runs, including partial transcripts."""
     if isinstance(adapter, HeadlessAdapter) and (service is None or service.sandbox is not adapter.sandbox):
         raise ValueError("Headless agents and their services must use the configured sandbox")
+    host_cli = isinstance(adapter, HostCliAdapter)
+    if host_cli:
+        service = service or Service(host_tools=adapter.tools)
+        if service.host_tools != adapter.tools or service.sandbox is not None:
+            raise ValueError("Host CLI agents and their services must use the same neutral toolchain")
     service = service or Service()
+    tier = "host_cli" if host_cli else "docker_sealed" if isinstance(adapter, HeadlessAdapter) else "scripted"
     output_root = outside_repo(output_root)
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True).strip()
     dirty = bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=REPO_ROOT))
     trial_id = uuid4().hex
-    trial_dir = output_root / "trials" / trial_id
+    trial_dir = outside_repo(output_root / "trials" / trial_id)
     trial_dir.mkdir(parents=True)
     artifact = trial_dir / "trial.json"
     trial = {"trial_id": trial_id, "git_commit": commit, "git_dirty": dirty, "arm": arm, "mode": mode,
-             "model": model, "status": "invalid", "phases": []}
+             "model": model, "isolation_tier": tier, "status": "invalid", "phases": []}
     if service.sandbox:
         trial["agent_image"] = service.sandbox.image
     started = time.monotonic()
     try:
         with phase1_workspace(arm, mode) as workspace:
-            pg = EphemeralPostgres(secure=service.sandbox is not None)
+            if host_cli:
+                pg = EphemeralPostgres(secure=True, search_path=service.host_tools["PATH"])
+            else:
+                pg = EphemeralPostgres(secure=service.sandbox is not None)
             with pg:
                 _exercise(adapter, service, pg, workspace, trial, artifact)
         trial["status"] = "completed"
@@ -136,21 +150,27 @@ def main() -> int:
     run = actions.add_parser("run", help="execute a two-phase trial")
     run.add_argument("--arm", choices=ARMS, required=True)
     run.add_argument("--mode", choices=MODES, required=True)
-    run.add_argument("--mock", choices=("passing", "escaped"), help="use a zero-spend scripted fixture")
+    backend = run.add_mutually_exclusive_group()
+    backend.add_argument("--mock", choices=("passing", "escaped"), help="use a zero-spend scripted fixture")
+    backend.add_argument("--host-cli", choices=DRIVERS, help="run a locally installed subscription CLI")
+    run.add_argument("--cli-binary", type=Path, help=argparse.SUPPRESS)
+    run.add_argument("--cli-extra-arg", action="append", default=[], help="override the host CLI's reasoning effort")
     run.add_argument("--agent-image", help="local Docker image for a headless agent and submitted service")
     run.add_argument("--agent-command", help="headless adapter command as a JSON argv array")
     run.add_argument("--model-socket", type=Path, help="optional Unix socket for a model-only gateway")
-    run.add_argument("--provider", default="scripted")
+    run.add_argument("--provider")
     run.add_argument("--model")
     run.add_argument("--model-version")
     run.add_argument("--agent-timeout", type=float, default=1800)
 
     summary = actions.add_parser("summarize", help="regenerate JSON and Markdown escape-rate reports")
     toolchain = actions.add_parser("toolchain", help="build a neutral wheel for the SkyLang agent image")
+    prepare = actions.add_parser("prepare-tools", help="pre-warm a neutral host toolchain")
+    prepare.add_argument("--arm", choices=ARMS, required=True)
     invalidate = actions.add_parser("quarantine", help="invalidate and remove a trial from reports")
     invalidate.add_argument("trial_id")
     invalidate.add_argument("--reason", required=True)
-    for action in (run, summary, toolchain, invalidate):
+    for action in (run, summary, toolchain, prepare, invalidate):
         action.add_argument("--output-root", type=Path, required=True)
     args = parser.parse_args()
     if args.action == "summarize":
@@ -162,10 +182,30 @@ def main() -> int:
     if args.action == "toolchain":
         print(build_toolchain(args.output_root))
         return 0
+    if args.action == "prepare-tools":
+        prepare_host_tools(args.output_root, args.arm)
+        print(outside_repo(args.output_root / "_tools" / args.arm))
+        return 0
 
     service = None
-    if args.agent_image or args.agent_command or args.model_socket:
-        if args.mock or not (args.agent_image and args.agent_command and args.model and args.provider != "scripted"):
+    docker_options = any(value is not None for value in (args.agent_image, args.agent_command, args.model_socket))
+    if not args.host_cli and (args.cli_binary is not None or args.cli_extra_arg):
+        run.error("--cli-binary and --cli-extra-arg require --host-cli")
+    provider = args.provider or "scripted"
+    if args.host_cli:
+        if docker_options:
+            run.error("--host-cli is mutually exclusive with --agent-image, --agent-command and --model-socket")
+        try:
+            _check_ci(args.cli_binary)
+            tools = prepare_host_tools(args.output_root, args.arm)
+            adapter = HostCliAdapter(args.host_cli, tools, model=args.model, timeout=args.agent_timeout,
+                                     extra_args=tuple(args.cli_extra_arg), cli_binary=args.cli_binary)
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+            run.error(str(error))
+        provider = args.provider or args.host_cli
+        name = args.model or "default"
+    elif docker_options:
+        if args.mock or not (args.agent_image and args.agent_command and args.model and provider != "scripted"):
             run.error("Headless runs require --agent-image, --agent-command, --provider and --model")
         if args.model_socket and (os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS")):
             run.error("CI may not connect to a model gateway")
@@ -183,7 +223,7 @@ def main() -> int:
         adapter = MockAdapter(variant)
         name = args.model or f"mock-{variant}"
     path = run_trial(output_root=args.output_root, arm=args.arm, mode=args.mode, adapter=adapter, service=service,
-                     model={"provider": args.provider, "name": name, "version": args.model_version})
+                     model={"provider": provider, "name": name, "version": args.model_version})
     print(path)
     write_summary(args.output_root)
     result = json.loads(path.read_text(encoding="utf-8"))
