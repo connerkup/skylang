@@ -120,6 +120,8 @@ DOMAIN_MUTATIONS = [
     ("22_refund_fee_in_refundtransfer", "acct.balance += refund_amount", "acct.balance += (refund_amount + h.fee)", 0),
     ("23_drop_reserved_dec_approve", "acct.daily_reserved -= h.amount", "// forgot daily_reserved decrement", 0),
     ("24_drop_tenant_getaccount", "row.id == account_id && row.org_id == actor.org_id", "row.id == account_id", 0),
+    ("25_spoof_created_account_tenant", "Db.save(acct)", "acct.org_id = account_id\n    Db.save(acct)", 0),
+    ("26_spoof_created_hold_initiator", "Db.save(h)", "h.initiator_id = account_id\n    Db.save(h)", 0),
 ]
 
 
