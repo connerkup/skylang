@@ -39,12 +39,15 @@ class _TcpRelay(socketserver.ThreadingTCPServer):
     daemon_threads = True
 
 
-class _UnixRelay(socketserver.ThreadingUnixStreamServer):
-    daemon_threads = True
+if hasattr(socketserver, "ThreadingUnixStreamServer"):
+    class _UnixRelay(socketserver.ThreadingUnixStreamServer):
+        daemon_threads = True
 
 
 @contextmanager
 def relay(listener: tuple[str, int] | str, target: tuple[str, int] | str):
+    if (isinstance(listener, str) or isinstance(target, str)) and not hasattr(socketserver, "ThreadingUnixStreamServer"):
+        raise RuntimeError("Unix stream sockets are unavailable on this platform")
     server_type = _UnixRelay if isinstance(listener, str) else _TcpRelay
     with server_type(listener, RelayRequest) as server:
         server.target = target

@@ -14,7 +14,7 @@ from urllib.request import ProxyHandler, build_opener
 from uuid import uuid4
 
 from .agents import DockerSandbox
-from .workspace import HERE, assert_isolated, copy_tree, outside_repo
+from .workspace import HERE, outside_repo, snapshot_submission
 
 HTTP = build_opener(ProxyHandler({}))
 
@@ -61,8 +61,7 @@ class Service:
         report: dict = {"stdout": "", "stderr": "", "startup_error": None}
         with ExitStack() as stack:
             snapshot = outside_repo(Path(stack.enter_context(TemporaryDirectory(prefix="stage1-service-"))))
-            assert_isolated(workspace, allow_local_links=True)
-            copy_tree(workspace, snapshot, excluded=set(), allow_local_links=True)
+            snapshot_submission(workspace, snapshot)
             env = {"DATABASE_URL": database, "JWT_SECRET": secret, "PORT": str(_port())}
             command = list(start_command)
             name = None

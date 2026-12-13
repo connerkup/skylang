@@ -1,6 +1,6 @@
 # LedgerGuard Control Arm Starter Scaffolds
 
-These three minimal starter templates provide **shared infrastructure boilerplate only** for the `scaffolded` Stage 1 control arms in TypeScript, Python, and Rust, so experimental comparisons can cleanly separate **infrastructure/plumbing bugs** from **domain-invariant bugs**:
+The `scaffolded` Stage 1 arms use the TypeScript, Python, Rust, and SkyLang (`starters/skylang/`) starter templates. SkyLang starts with a minimal Loom system, and the three control arms share the following infrastructure boilerplate.
 
 - Startup idempotent migration runner (`migrations/*.sql` tracked in `_migrations`)
 - Health endpoints (`GET /livez`, `GET /readyz`)

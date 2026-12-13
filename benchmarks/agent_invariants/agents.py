@@ -70,6 +70,12 @@ def _result(stdout: str, stderr: str) -> AgentResult:
     return AgentResult(start, tests_passed, *counts, cost, stdout, stderr)
 
 
+def _transcript(output: str | bytes | bytearray | None) -> str:
+    if isinstance(output, (bytes, bytearray)):
+        return output.decode("utf-8", "replace")
+    return output or ""
+
+
 class DockerSandbox:
     """Mount a single workspace into disposable containers on a local Linux daemon."""
 
@@ -154,8 +160,7 @@ class HeadlessAdapter:
             proc = subprocess.run(command, input=prompt, encoding="utf-8", errors="replace",
                                   env={**os.environ, **metadata}, capture_output=True, timeout=self.timeout)
         except subprocess.TimeoutExpired as error:
-            return AgentResult(stdout=(error.stdout or b"").decode("utf-8", "replace"),
-                               stderr=(error.stderr or b"").decode("utf-8", "replace"),
+            return AgentResult(stdout=_transcript(error.stdout), stderr=_transcript(error.stderr),
                                error="Agent timed out")
         finally:
             self.sandbox.remove(name)

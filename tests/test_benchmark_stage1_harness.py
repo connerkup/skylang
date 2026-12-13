@@ -8,6 +8,7 @@ import shutil
 import socket
 import subprocess
 import sys
+from unittest.mock import Mock
 
 import pytest
 
@@ -102,14 +103,104 @@ def test_unsafe_inputs_and_repository_output_are_refused(tmp_path, monkeypatch):
             pytest.fail("opened a contaminated workspace")
 
 
-def test_links_cannot_smuggle_repository_files(tmp_path):
-    target = workspace.REPO_ROOT / "README.md"
+def _symlink(path, target):
     try:
-        (tmp_path / "reference").symlink_to(target)
+        os.symlink(target, path)
     except OSError as exc:
         pytest.skip(f"Symlinks unavailable: {exc}")
+
+
+def test_submission_accepts_dependency_paths_and_cargo_hardlinks(tmp_path):
+    source = tmp_path / "submission"
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    dependency = source / "node_modules/knex/lib/dialects/oracle/index.js"
+    dependency.parent.mkdir(parents=True)
+    dependency.write_text("// dependency fixture mentions oracle/suite.py", encoding="utf-8")
+    binary = source / "target/debug/deps/app-123"
+    binary.parent.mkdir(parents=True)
+    binary.write_bytes(b"cargo build output")
+    hardlink = source / "target/debug/app"
+    os.link(binary, hardlink)
+
+    workspace.validate_submission(source)
+    workspace.inject_phase2(source)
+    workspace.snapshot_submission(source, snapshot)
+    for original in (dependency, binary, hardlink, source / "PHASE2_SPEC.md"):
+        assert (snapshot / original.relative_to(source)).read_bytes() == original.read_bytes()
+    with pytest.raises(workspace.IsolationError, match="regular file or directory"):
+        workspace.assert_isolated(source / "target")
+
+
+def test_snapshot_preserves_runtime_and_relative_symlinks(tmp_path, monkeypatch):
+    source = tmp_path / "submission"
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    runtime_link = source / ".venv/bin/python"
+    runtime_link.parent.mkdir(parents=True)
+    _symlink(runtime_link, "/usr/bin/python3")
+    local_link = source / "python"
+    _symlink(local_link, "./.venv/bin/python")
+    raw_runtime = os.readlink(runtime_link)
+    raw_local = os.readlink(local_link)
+    resolve = Path.resolve
+
+    def resolve_workspace_only(path, *args, **kwargs):
+        assert path == source, f"unexpected attempt to resolve {path}"
+        return resolve(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "resolve", resolve_workspace_only)
+        workspace.validate_submission(source)
+        workspace.inject_phase2(source)
+        workspace.snapshot_submission(source, snapshot)
+    assert os.readlink(snapshot / runtime_link.relative_to(source)) == raw_runtime
+    assert os.readlink(snapshot / local_link.relative_to(source)) == raw_local
+
+
+@pytest.mark.parametrize("target", [workspace.REPO_ROOT / "README.md", "/usr/lib/oracle/suite.py"])
+def test_submission_links_cannot_smuggle_repository_or_benchmark_files(tmp_path, target):
+    source = tmp_path / "submission"
+    dependency = source / "node_modules"
+    dependency.mkdir(parents=True)
+    _symlink(dependency / "reference", target)
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
     with pytest.raises(workspace.IsolationError, match="link"):
-        workspace.assert_isolated(tmp_path, allow_local_links=True)
+        workspace.validate_submission(source)
+    with pytest.raises(workspace.IsolationError, match="link"):
+        workspace.snapshot_submission(source, snapshot)
+
+
+@pytest.mark.parametrize("relative", ["benchmarks/agent_invariants/SPEC.md", "oracle/suite.py", "ground_truth/file"])
+def test_submission_leaks_fail_validation_and_snapshot(tmp_path, relative):
+    source = tmp_path / "submission"
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    path = source / relative
+    path.parent.mkdir(parents=True)
+    path.touch()
+    with pytest.raises(workspace.IsolationError, match="Forbidden benchmark path"):
+        workspace.validate_submission(source)
+    with pytest.raises(workspace.IsolationError, match="Forbidden benchmark path"):
+        workspace.snapshot_submission(source, snapshot)
+    source = tmp_path / "content-submission"
+    source.mkdir()
+    (source / "leak").write_bytes(relative.encode("utf-16-le"))
+    snapshot = tmp_path / "content-snapshot"
+    snapshot.mkdir()
+    with pytest.raises(workspace.IsolationError, match="Forbidden benchmark marker"):
+        workspace.snapshot_submission(source, snapshot)
+
+
+def test_phase2_spec_keeps_full_input_marker_scan(tmp_path, monkeypatch):
+    inputs = _input_copy(tmp_path, monkeypatch)
+    source = tmp_path / "submission"
+    source.mkdir()
+    (inputs / "PHASE2_SPEC.md").write_text("See oracle/private.md", encoding="utf-8")
+    with pytest.raises(workspace.IsolationError, match="Forbidden benchmark marker"):
+        workspace.inject_phase2(source)
+    assert not (source / "PHASE2_SPEC.md").exists()
 
 
 def test_prompts_are_neutral_and_the_syntax_example_checks(tmp_path):
@@ -148,6 +239,26 @@ def test_headless_protocol_preserves_transcripts_and_rejects_ambiguous_report():
     assert _result(stdout.replace("true", "1"), "stderr").error
     assert _result(stdout.replace("32", "-1"), "stderr").error
     assert _result(stdout.replace("32", "NaN"), "stderr").error
+
+
+@pytest.mark.parametrize(("stdout", "stderr", "expected_stdout", "expected_stderr"), [
+    ("partial output é", "partial error é", "partial output é", "partial error é"),
+    (b"partial output \xff", b"partial error \xc3\xa9", "partial output �", "partial error é"),
+    (bytearray(b"partial output"), None, "partial output", ""),
+])
+def test_headless_timeout_preserves_transcripts_and_removes_sandbox(
+    tmp_path, monkeypatch, stdout, stderr, expected_stdout, expected_stderr,
+):
+    sandbox = Mock(spec=DockerSandbox)
+    sandbox.command.return_value = ["docker", "run"]
+    run = Mock(side_effect=subprocess.TimeoutExpired(sandbox.command.return_value, 1, output=stdout, stderr=stderr))
+    monkeypatch.setattr(subprocess, "run", run)
+    request = new_session(tmp_path, "python", "from-scratch", 1)
+    adapter = HeadlessAdapter(sandbox, ("headless",), timeout=1)
+
+    result = adapter.invoke(request)
+    assert result == AgentResult(stdout=expected_stdout, stderr=expected_stderr, error="Agent timed out")
+    sandbox.remove.assert_called_once_with(f"stage1-agent-{request.session_id}")
 
 
 def test_headless_container_has_no_network_or_repository_mount(tmp_path):
@@ -259,7 +370,7 @@ def test_scripted_two_phase_pg16_and_escape_classes(live_trials):
         assert re.fullmatch(r"[0-9a-f]{40}", trial["git_commit"])
         assert trial["wall_seconds"] > 0
         phase1, phase2 = trial["phases"]
-        assert len(phase1["probes"]) == 17
+        assert len(phase1["probes"]) == 16
         assert len(phase2["probes"]) == 21
         assert "result" not in phase1["evolution_seed"]
         for phase in trial["phases"]:

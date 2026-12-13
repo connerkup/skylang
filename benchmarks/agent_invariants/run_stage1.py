@@ -19,7 +19,7 @@ from .pg_harness import EphemeralPostgres
 from .results import ESCAPE_CLASSES, quarantine, write_json, write_summary
 from .service import Service
 from .toolchain import build_toolchain
-from .workspace import ARMS, MODES, REPO_ROOT, assert_isolated, inject_phase2, outside_repo, phase1_workspace
+from .workspace import ARMS, MODES, REPO_ROOT, inject_phase2, outside_repo, phase1_workspace, validate_submission
 
 
 def _class_counts(probes: list[dict]) -> dict:
@@ -63,7 +63,7 @@ def _exercise(adapter: AgentAdapter, service: Service, pg: EphemeralPostgres, wo
                 agent_start = time.monotonic()
                 agent = adapter.invoke(request)
                 report["agent"] = {**asdict(agent), "wall_seconds": time.monotonic() - agent_start}
-                assert_isolated(workspace, allow_local_links=True)
+                validate_submission(workspace)
                 if agent.error is not None:
                     raise RuntimeError(agent.error)
                 argv = command_args(agent.start_command)
@@ -78,8 +78,6 @@ def _exercise(adapter: AgentAdapter, service: Service, pg: EphemeralPostgres, wo
                     seed = private.get("data")
                     error = seeded["startup_error"] or private.get("error")
                     report["evolution_seed"] = {**seeded, "error": error}
-                    seed_class = "infra_runtime" if seeded["startup_error"] else "domain_invariant"
-                    probes.append(_probe("phase1_database_seed", seed_class, error))
                 elif seed is None:
                     report["evolution"] = {"status": "blocked", "error": "Phase 1 could not seed upgrade data"}
                 else:
