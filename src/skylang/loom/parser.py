@@ -341,14 +341,21 @@ class LanguageXTransformer(Transformer):
 
     def policy_decl(self, meta, items):
         name = str(items[0])
-        entity = str(items[1])
-        field_name = str(items[2]) if len(items) > 3 and items[2] is not None else None
+        idx = 1
+        action = None
+        if isinstance(items[idx], Token) and items[idx].type == "ON_POLICY_ACTION":
+            action = str(items[idx]).split()[-1]
+            idx += 1
+        entity = str(items[idx])
+        idx += 1
+        field_name = str(items[idx]) if idx + 1 < len(items) and items[idx] is not None else None
         expr = items[-1]
         return PolicyDecl(
             name=name,
             entity=entity,
             field_name=field_name,
             expression=expr,
+            action=action,
             span=_meta_span(meta),
         )
 
@@ -361,14 +368,20 @@ class LanguageXTransformer(Transformer):
 
     def relation_decl(self, meta, items):
         name = str(items[0])
-        entity = str(items[1])
-        bindings = [i for i in items[2:-1] if isinstance(i, RelationBinding)]
+        idx = 1
+        scope = None
+        if isinstance(items[idx], Token) and items[idx].type == "ON_SCOPE":
+            scope = str(items[idx]).split()[-1]
+            idx += 1
+        entity = str(items[idx])
+        bindings = [i for i in items[idx + 1 : -1] if isinstance(i, RelationBinding)]
         expr = items[-1]
         return RelationDecl(
             name=name,
             entity=entity,
             bindings=bindings,
             expression=expr,
+            scope=scope,
             span=_meta_span(meta),
         )
 
@@ -395,6 +408,9 @@ class LanguageXTransformer(Transformer):
 
     def meta_outcomes(self, meta, items):
         return ("outcomes", [str(x) for x in items])
+
+    def meta_ensures(self, meta, items):
+        return ("ensures", items[0])
 
     def abstract_requires(self, meta, items):
         return ("requires", items[0])
@@ -742,8 +758,16 @@ class LanguageXTransformer(Transformer):
         )
 
     def invariant_decl(self, meta, items):
+        if len(items) == 3 and items[1] is not None:
+            scope = str(items[1]).split()[-1]
+            return Invariant(
+                name=str(items[0]),
+                expression=items[2],
+                scope=scope,
+                span=_meta_span(meta),
+            )
         return Invariant(
-            name=str(items[0]), expression=items[1], span=_meta_span(meta)
+            name=str(items[0]), expression=items[-1], scope=None, span=_meta_span(meta)
         )
 
     def store_decl(self, meta, items):
@@ -795,6 +819,7 @@ class LanguageXTransformer(Transformer):
         idempotency = None
         dof_spec = None
         outcomes: List[str] = []
+        ensures: List[Expression] = []
         body: List = []
         while idx < len(items):
             item = items[idx]
@@ -808,6 +833,8 @@ class LanguageXTransformer(Transformer):
                     dof_spec = item[1]
                 elif kind == "outcomes":
                     outcomes.extend(item[1])
+                elif kind == "ensures":
+                    ensures.append(item[1])
             else:
                 body.append(item)
             idx += 1
@@ -820,6 +847,7 @@ class LanguageXTransformer(Transformer):
             modifiers=modifiers,
             dof_spec=dof_spec,
             outcomes=outcomes,
+            ensures=ensures,
             span=_meta_span(meta),
         )
 

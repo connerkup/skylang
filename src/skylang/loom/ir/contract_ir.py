@@ -101,7 +101,12 @@ def contract_ir(program: ast.Program) -> Optional[Dict[str, Any]]:
             {
                 "name": ent.name,
                 "fields": [[f.name, _ty(f.type_name, f.type_args)] for f in ent.fields],
-                "invariants": [[inv.name, expr_ir(inv.expression)] for inv in ent.invariants],
+                "invariants": [
+                    [inv.name, expr_ir(inv.expression), inv.scope]
+                    if getattr(inv, "scope", None)
+                    else [inv.name, expr_ir(inv.expression)]
+                    for inv in ent.invariants
+                ],
                 "transitions": [
                     [t.field_name, sorted([r.from_state, to] for r in t.rules for to in r.to_states)]
                     for t in getattr(ent, "transitions", [])
@@ -128,10 +133,15 @@ def contract_ir(program: ast.Program) -> Optional[Dict[str, Any]]:
         "entities": entities,
         "functions": sorted(functions, key=lambda f: f[0]),
         "policies": [
-            [p.name, p.entity, p.field_name, expr_ir(p.expression)] for p in getattr(sys0, "policies", [])
+            [p.name, p.entity, p.field_name, expr_ir(p.expression), p.action]
+            if getattr(p, "action", None)
+            else [p.name, p.entity, p.field_name, expr_ir(p.expression)]
+            for p in getattr(sys0, "policies", [])
         ],
         "relations": [
-            [r.name, r.entity, [[b.fk_field, b.target_entity] for b in r.bindings], expr_ir(r.expression)]
+            [r.name, r.entity, [[b.fk_field, b.target_entity] for b in r.bindings], expr_ir(r.expression), r.scope]
+            if getattr(r, "scope", None)
+            else [r.name, r.entity, [[b.fk_field, b.target_entity] for b in r.bindings], expr_ir(r.expression)]
             for r in getattr(sys0, "relations", [])
         ],
         "contracts": [
@@ -139,6 +149,7 @@ def contract_ir(program: ast.Program) -> Optional[Dict[str, Any]]:
                 "name": c.name,
                 "params": [[p.name, _ty(p.type_name, p.type_args)] for p in c.params],
                 "body": _body(c.body),
+                **({"ensures": [expr_ir(e) for e in c.ensures]} if getattr(c, "ensures", []) else {}),
             }
             for c in sys0.contracts
         ],

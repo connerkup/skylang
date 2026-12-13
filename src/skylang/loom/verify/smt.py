@@ -21,6 +21,7 @@ from skylang.kernel_e3.certificate import (
     TIER_Z3_ORACLE,
     build_proof_certificate,
     check_ir_farkas,
+    check_ir_sec,
     derive_cases,
     derive_obligations,
     verify_witness,
@@ -263,6 +264,8 @@ def _verify_program_impl(
                     for pi, p in enumerate(fprems):
                         tracked.append((f"domain:{ent.name}.{f.name}#{pi}", p))
                 for inv in ent.invariants:
+                    if getattr(inv, "scope", None) is not None:
+                        continue
                     inv_z3 = invariant_expr(
                         inv.expression, ent.name, {}, {ent.name: efields}, s_enums, {}
                     )
@@ -290,6 +293,8 @@ def _verify_program_impl(
                 pass
 
         for rel in getattr(system, "relations", []):
+            if getattr(rel, "scope", None) is not None:
+                continue
             src_ent = ents.get(rel.entity)
             if src_ent is None:
                 continue
@@ -317,6 +322,8 @@ def _verify_program_impl(
                             tracked_rel.append((f"domain:{bent.name}.{f.name}#{pi}", p))
                     all_ent_fields[bname] = bmap
                     for inv in bent.invariants:
+                        if getattr(inv, "scope", None) is not None:
+                            continue
                         inv_z3 = invariant_expr(
                             inv.expression, bname, {}, all_ent_fields, s_enums, {}
                         )
@@ -407,6 +414,8 @@ def _verify_program_impl(
                             tracked_abs.append((f"domain:{ent.name}.{f.name}#{pi}", pr))
                     abs_fields[ent.name] = efmap
                     for inv in ent.invariants:
+                        if getattr(inv, "scope", None) is not None:
+                            continue
                         inv_z3 = invariant_expr(
                             inv.expression, ent.name, {}, abs_fields, s_enums, {}
                         )
@@ -606,13 +615,16 @@ def _verify_program_impl(
             active_names: Optional[Dict[str, Any]] = None,
             active_types: Optional[Dict[str, str]] = None,
             active_fields: Optional[Dict[str, Dict[str, Any]]] = None,
+            pre_names: Optional[Dict[str, Any]] = None,
+            pre_fields: Optional[Dict[str, Dict[str, Any]]] = None,
+            allow_old: bool = False,
         ) -> Any:
             side: List[SideCondition] = []
             cur_names = names if active_names is None else active_names
             cur_types = live_types if active_types is None else active_types
             cur_fields = fields if active_fields is None else active_fields
             type_of = expression_type_resolver(
-                transition, system, binding, extra_scope=cur_types
+                transition, system, binding, extra_scope=cur_types, allow_old=allow_old
             )
             assumptions: List[z3.BoolRef] = []
             if binding is None:
@@ -628,10 +640,20 @@ def _verify_program_impl(
                     assumptions=assumptions,
                     records=records,
                     adts=adts,
+                    pre_names=pre_names,
+                    pre_fields=pre_fields,
                 )
             else:
                 value = invariant_expr(
-                    expr, binding, cur_names, cur_fields, enum_values, fresh, type_of, side
+                    expr,
+                    binding,
+                    cur_names,
+                    cur_fields,
+                    enum_values,
+                    fresh,
+                    type_of,
+                    side,
+                    pre_fields=pre_fields,
                 )
             scope = list(premises) + ([guard] if guard is not None else [])
             for condition in side:
@@ -734,6 +756,8 @@ def _verify_program_impl(
                         pol
                         for pol in policies_by_entity.get(entity.name, [])
                         if pol.field_name == operation.target.field
+                        and getattr(pol, "action", None) in (None, "update")
+                        and (getattr(pol, "action", None) != "update" or binding in pre_fields)
                     ]
                     if field_policies:
                         scope = list(premises) + ([guard] if guard is not None else [])
@@ -745,6 +769,7 @@ def _verify_program_impl(
                                             f"policy.{pol.name}",
                                             z3.BoolVal(False),
                                             f"{pol.name}: {entity.name}.{operation.target.field} requires a principal parameter",
+                                            entity=entity.name,
                                         ),
                                         scope,
                                     )
@@ -754,12 +779,22 @@ def _verify_program_impl(
                                 p_names = dict(cur_names)
                                 p_names["actor"] = cur_names[actor_name]
                                 p_names["row"] = cur_fields[binding]
+                                p_pre_names: Optional[Dict[str, Any]] = None
+                                p_pre_fields: Optional[Dict[str, Dict[str, Any]]] = None
+                                if getattr(pol, "action", None) == "update" and binding in pre_fields:
+                                    p_pre_names = dict(pre_names_snap)
+                                    p_pre_names["actor"] = cur_names[actor_name]
+                                    p_pre_names["row"] = pre_fields[binding]
+                                    p_pre_fields = pre_fields
                                 pol_z3 = collect(
                                     pol.expression,
                                     guard=guard,
                                     active_names=p_names,
                                     active_types=cur_types,
                                     active_fields=cur_fields,
+                                    pre_names=p_pre_names,
+                                    pre_fields=p_pre_fields,
+                                    allow_old=(getattr(pol, "action", None) == "update"),
                                 )
                                 pending.append(
                                     (
@@ -767,6 +802,7 @@ def _verify_program_impl(
                                             f"policy.{pol.name}",
                                             pol_z3,
                                             f"{pol.name} on {entity.name}.{operation.target.field}",
+                                            entity=entity.name,
                                         ),
                                         scope,
                                     )
@@ -1186,7 +1222,11 @@ def _verify_program_impl(
                             )
                     cur_fields[operation.binding] = encoded
                     constructed.add(operation.binding)
-                    ent_policies = policies_by_entity.get(operation.entity, [])
+                    ent_policies = [
+                        pol
+                        for pol in policies_by_entity.get(operation.entity, [])
+                        if getattr(pol, "action", None) in (None, "create")
+                    ]
                     if ent_policies:
                         scope = list(premises) + ([guard] if guard is not None else [])
                         for pol in ent_policies:
@@ -1197,6 +1237,7 @@ def _verify_program_impl(
                                             f"policy.{pol.name}",
                                             z3.BoolVal(False),
                                             f"{pol.name}: constructing {operation.entity} requires a principal parameter",
+                                            entity=operation.entity,
                                         ),
                                         scope,
                                     )
@@ -1219,6 +1260,7 @@ def _verify_program_impl(
                                             f"policy.{pol.name}",
                                             pol_z3,
                                             f"{pol.name} on {operation.entity}",
+                                            entity=operation.entity,
                                         ),
                                         scope,
                                     )
@@ -1241,6 +1283,8 @@ def _verify_program_impl(
                         elem_types = dict(cur_types)
                         elem_types[operation.row_var] = operation.entity
                         for inv in w_ent.invariants:
+                            if getattr(inv, "scope", None) is not None:
+                                continue
                             inv_names = {**cur_names, **elem_map}
                             inv_fields = dict(cur_fields)
                             inv_fields[operation.row_var] = elem_map
@@ -1266,7 +1310,7 @@ def _verify_program_impl(
                     ent_policies = [
                         pol
                         for pol in policies_by_entity.get(operation.entity, [])
-                        if pol.field_name is None
+                        if pol.field_name is None and getattr(pol, "action", None) in (None, "read")
                     ]
                     if ent_policies:
                         # Witness row to check policy holds for EVERY matching row
@@ -1289,6 +1333,8 @@ def _verify_program_impl(
                         w_fields = dict(cur_fields)
                         w_fields[operation.row_var] = rw_map
                         for inv in w_ent.invariants:
+                            if getattr(inv, "scope", None) is not None:
+                                continue
                             rw_inv_names = {**cur_names, **rw_map}
                             rw_prems.append(
                                 z3_expr(
@@ -1318,6 +1364,7 @@ def _verify_program_impl(
                                             f"policy.{pol.name}",
                                             z3.BoolVal(False),
                                             f"{pol.name}: Db.where({operation.entity}) requires a principal parameter",
+                                            entity=operation.entity,
                                         ),
                                         scope,
                                     )
@@ -1340,6 +1387,7 @@ def _verify_program_impl(
                                             f"policy.{pol.name}",
                                             pol_z3,
                                             f"{pol.name} across Db.where({operation.entity})",
+                                            entity=operation.entity,
                                         ),
                                         scope,
                                     )
@@ -1395,6 +1443,7 @@ def _verify_program_impl(
                     tracked_premises.append((f"param:{param_name}#{pi}", p))
 
             pre_fields: Dict[str, Dict[str, Any]] = {}
+            pre_names_snap: Dict[str, Any] = dict(names)
             read_lookups: List[Tuple[str, str]] = []
             for access in transition.reads:
                 if access.field == "__where__":
@@ -1418,12 +1467,16 @@ def _verify_program_impl(
                         tracked_premises.append((f"field:{access.binding}.{declared.name}#{pi}", p))
                 pre_fields[access.binding] = dict(fields[access.binding])
                 for invariant in entity.invariants:
+                    if getattr(invariant, "scope", None) is not None:
+                        continue
                     inv_f = collect(invariant.expression, access.binding)
                     premises.append(inv_f)
                     tracked_premises.append((f"pre_invariant:{entity.name}.{invariant.name}", inv_f))
 
             for read_b, read_ent_name in read_lookups:
                 for rel in relations_by_entity.get(read_ent_name, []):
+                    if getattr(rel, "scope", None) is not None:
+                        continue
                     cands_per_binding = [
                         [c for c, ce in read_lookups if ce == rb.target_entity]
                         for rb in rel.bindings
@@ -1465,7 +1518,7 @@ def _verify_program_impl(
                 ent_policies = [
                     pol
                     for pol in policies_by_entity.get(entity_name, [])
-                    if pol.field_name is None
+                    if pol.field_name is None and getattr(pol, "action", None) in (None, "read")
                 ]
                 for pol in ent_policies:
                     scope = list(premises)
@@ -1476,6 +1529,7 @@ def _verify_program_impl(
                                     f"policy.{pol.name}",
                                     z3.BoolVal(False),
                                     f"{pol.name}: reading {entity_name} requires a principal parameter",
+                                    entity=entity_name,
                                 ),
                                 scope,
                             )
@@ -1497,6 +1551,58 @@ def _verify_program_impl(
                                     f"policy.{pol.name}",
                                     pol_z3,
                                     f"{pol.name} on {entity_name} ({binding_name})",
+                                    entity=entity_name,
+                                ),
+                                scope,
+                            )
+                        )
+            for binding_name in sorted(changed):
+                if binding_name not in pre_fields:
+                    continue
+                entity_name = transition.bindings[binding_name]
+                upd_policies = [
+                    pol
+                    for pol in policies_by_entity.get(entity_name, [])
+                    if pol.field_name is None and getattr(pol, "action", None) == "update"
+                ]
+                for pol in upd_policies:
+                    scope = list(premises)
+                    if transition.principal_param is None:
+                        pending.append(
+                            (
+                                SideCondition(
+                                    f"policy.{pol.name}",
+                                    z3.BoolVal(False),
+                                    f"{pol.name}: updating {entity_name} requires a principal parameter",
+                                    entity=entity_name,
+                                ),
+                                scope,
+                            )
+                        )
+                    else:
+                        actor_name, _actor_t = transition.principal_param
+                        p_names = dict(names)
+                        p_names["actor"] = names[actor_name]
+                        p_names["row"] = fields[binding_name]
+                        p_pre_names = dict(pre_names_snap)
+                        p_pre_names["actor"] = names[actor_name]
+                        p_pre_names["row"] = pre_fields[binding_name]
+                        pol_z3 = collect(
+                            pol.expression,
+                            active_names=p_names,
+                            active_types=live_types,
+                            active_fields=fields,
+                            pre_names=p_pre_names,
+                            pre_fields=pre_fields,
+                            allow_old=True,
+                        )
+                        pending.append(
+                            (
+                                SideCondition(
+                                    f"policy.{pol.name}",
+                                    pol_z3,
+                                    f"{pol.name} on update {entity_name} ({binding_name})",
+                                    entity=entity_name,
                                 ),
                                 scope,
                             )
@@ -1562,7 +1668,7 @@ def _verify_program_impl(
                 report.passed = False
             ob = Obligation(
                 contract=transition.contract,
-                entity="arithmetic",
+                entity=condition.entity,
                 invariant=condition.kind,
                 formula=condition.detail,
                 status=status,
@@ -1573,8 +1679,15 @@ def _verify_program_impl(
 
         for binding in sorted(changed | constructed):
             entity = entities[transition.bindings[binding]]
-            binding_type_of = expression_type_resolver(transition, system, binding)
             for invariant in entity.invariants:
+                sc = getattr(invariant, "scope", None)
+                if sc == "create" and binding not in constructed:
+                    continue
+                if sc == "update" and (binding not in changed or binding not in pre_fields):
+                    continue
+                binding_type_of = expression_type_resolver(
+                    transition, system, binding, allow_old=(sc == "update")
+                )
                 try:
                     post = invariant_expr(
                         invariant.expression,
@@ -1584,6 +1697,7 @@ def _verify_program_impl(
                         enum_values,
                         fresh,
                         binding_type_of,
+                        pre_fields=pre_fields if sc == "update" else None,
                     )
                     status, counterexample = _discharge(premises, post)
                     if status != "unsat":
@@ -1686,7 +1800,12 @@ def _verify_program_impl(
         for binding in sorted(changed | constructed):
             entity = entities[transition.bindings[binding]]
             for rel in relations_by_entity.get(entity.name, []):
-                if binding not in constructed and binding in pre_fields:
+                rsc = getattr(rel, "scope", None)
+                if rsc == "create" and binding not in constructed:
+                    continue
+                if rsc == "update" and (binding not in changed or binding not in pre_fields):
+                    continue
+                if rsc is None and binding not in constructed and binding in pre_fields:
                     touched = _rel_touched_entity_fields(rel, entity)
                     if all(
                         fields[binding][f] is pre_fields[binding][f]
@@ -1722,10 +1841,26 @@ def _verify_program_impl(
                                 "row": fields[binding],
                                 **{rb.fk_field: fields[c] for rb, c in zip(rel.bindings, combo)},
                             }
+                            if transition.principal_param is not None:
+                                rel_names["actor"] = names[transition.principal_param[0]]
                             rel_fields = {
                                 **fields,
                                 **{rb.fk_field: fields[c] for rb, c in zip(rel.bindings, combo)},
                             }
+                            rel_pre_names: Optional[Dict[str, Any]] = None
+                            rel_pre_fields: Optional[Dict[str, Dict[str, Any]]] = None
+                            if rsc in ("create", "update"):
+                                rel_pre_names = dict(pre_names_snap)
+                                if transition.principal_param is not None:
+                                    rel_pre_names["actor"] = names[transition.principal_param[0]]
+                                rel_pre_fields = dict(pre_fields)
+                                if binding in pre_fields:
+                                    rel_pre_names.update(pre_fields[binding])
+                                    rel_pre_names["row"] = pre_fields[binding]
+                                for rb, c in zip(rel.bindings, combo):
+                                    if c in pre_fields:
+                                        rel_pre_names[rb.fk_field] = pre_fields[c]
+                                        rel_pre_fields[rb.fk_field] = pre_fields[c]
                             rel_z3 = z3_expr(
                                 rel.expression,
                                 rel_names,
@@ -1735,6 +1870,9 @@ def _verify_program_impl(
                                 side=None,
                                 forge_sigs=forge_sigs,
                                 records=records,
+                                adts=adts,
+                                pre_names=rel_pre_names,
+                                pre_fields=rel_pre_fields,
                             )
                             combo_clauses.append(z3.And(*id_matches, rel_z3))
                     body = z3.Or(*combo_clauses) if combo_clauses else z3.BoolVal(False)
@@ -1768,6 +1906,52 @@ def _verify_program_impl(
                         )
                     )
                     report.passed = False
+
+        for idx, ens in enumerate(getattr(transition, "ensures_exprs", [])):
+            try:
+                ens_z3 = z3_expr(
+                    ens,
+                    names,
+                    fields,
+                    enum_values,
+                    fresh,
+                    side=None,
+                    forge_sigs=forge_sigs,
+                    records=records,
+                    adts=adts,
+                    pre_names=pre_names_snap,
+                    pre_fields=pre_fields,
+                )
+                status, counterexample = _discharge(premises, ens_z3)
+                if status != "unsat":
+                    report.passed = False
+                report.obligations.append(
+                    Obligation(
+                        contract=transition.contract,
+                        entity=transition.contract,
+                        invariant=f"ensures.{idx}",
+                        formula=expression_to_source(ens),
+                        status=status,
+                        counterexample=counterexample,
+                        proof_tier=TIER_Z3_ORACLE,
+                    )
+                )
+            except (
+                SymbolicUnsupported,
+                ValueError,
+                TypeError,
+                z3.Z3Exception,
+            ) as exc:
+                report.obligations.append(
+                    Obligation(
+                        contract=transition.contract,
+                        entity=transition.contract,
+                        invariant=f"ensures.{idx}",
+                        formula=str(exc),
+                        status="unsupported",
+                    )
+                )
+                report.passed = False
 
         if cache_enabled:
             active_cache.put(t_key, report.obligations[t_obs_start:])
@@ -1986,6 +2170,8 @@ def _verify_program_impl(
 
                 type_of_from = make_entity_type_resolver(entity_from)
                 for invariant in entity_from.invariants:
+                    if getattr(invariant, "scope", None) is not None:
+                        continue
                     try:
                         val = invariant_expr(
                             invariant.expression,
@@ -2036,6 +2222,8 @@ def _verify_program_impl(
                     continue
 
                 for invariant in entity_to.invariants:
+                    if getattr(invariant, "scope", None) is not None:
+                        continue
                     try:
                         post = invariant_expr(
                             invariant.expression,
@@ -2081,6 +2269,17 @@ def _verify_program_impl(
     # witness (E3 v2 source binding); the rest are reported as Z3 oracle proofs.
     bindable = derive_obligations(ir)[1] if ir is not None else set()
     overflow_cache: Dict[str, Optional[Tuple[Dict[str, Any], List[str]]]] = {}
+
+    def _ir_sec_ok(ob: Obligation, is_policy: bool) -> bool:
+        try:
+            return check_ir_sec(
+                ir,
+                {"contract": ob.contract, "entity": ob.entity, "invariant": ob.invariant},
+                is_policy,
+            )[0]
+        except (KeyError, IndexError, TypeError, ValueError, StopIteration):
+            return False
+
     for ob in report.obligations:
         tier_key = f"{ob.contract}/{ob.entity}/{ob.invariant}"
         if ob.status == "unsat":
@@ -2090,6 +2289,12 @@ def _verify_program_impl(
             if ckey not in bindable:
                 ob.proof_tier = TIER_Z3_ORACLE
                 witness = {"kind": "z3_oracle"}
+            elif ob.invariant.startswith("policy.") and _ir_sec_ok(ob, True):
+                ob.proof_tier = TIER_CONSTRUCTION
+                witness = {"kind": "ir_policy"}
+            elif ob.invariant.startswith("transitions.") and _ir_sec_ok(ob, False):
+                ob.proof_tier = TIER_CONSTRUCTION
+                witness = {"kind": "ir_transitions"}
             elif w_cand is not None and verify_witness(w_cand)[0]:
                 ob.proof_tier = TIER_CONSTRUCTION
                 witness = w_cand

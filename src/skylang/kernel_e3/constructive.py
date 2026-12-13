@@ -92,6 +92,7 @@ class AbstractEnv:
     neqs: set[Tuple[str, str]] = field(default_factory=set)
     lookups: Dict[str, str] = field(default_factory=dict)
     bindings: Dict[str, str] = field(default_factory=dict)
+    written: set[str] = field(default_factory=set)
     nxt: int = 0
     unreachable: bool = False
 
@@ -100,7 +101,7 @@ class AbstractEnv:
             dict(self.intervals), dict(self.diffs), set(self.known_some), set(self.known_none),
             dict(self.known_eq_str), {k: set(v) for k, v in self.known_neq_str.items()},
             dict(self.var_types), dict(self.enum_masks), dict(self.canon), set(self.neqs),
-            dict(self.lookups), dict(self.bindings), self.nxt, self.unreachable,
+            dict(self.lookups), dict(self.bindings), set(self.written), self.nxt, self.unreachable,
         )
 
     def tighten(self, key: str, iv: Interval) -> None:
@@ -475,7 +476,8 @@ def _entity_seed_env(entity, binding: str, *, apply_invs: bool = True, refs: Opt
             if fty in rmap and rmap[fty].predicate is not None:
                 _refine_env(rmap[fty].predicate, True, env, refs=rmap, self_key=key)
         for inv in entity.invariants:
-            _refine_env(inv.expression, True, env, binding=binding, refs=rmap)
+            if getattr(inv, "scope", None) is None:
+                _refine_env(inv.expression, True, env, binding=binding, refs=rmap)
     return env, env.unreachable
 
 
@@ -648,7 +650,13 @@ def _exec_paths(
                         if refs[tname].predicate is not None:
                             _refine_env(refs[tname].predicate, True, env, refs=refs, self_key=key)
                 if b_ent is not None:
-                    fpols = [p for p in pols_by_ent.get(b_ent[1], []) if p.field_name == b_ent[2]]
+                    env.written.add(b_ent[0])
+                    fpols = [
+                        p for p in pols_by_ent.get(b_ent[1], [])
+                        if p.field_name == b_ent[2]
+                        and getattr(p, "action", None) in (None, "update")
+                        and (getattr(p, "action", None) != "update" or b_ent[0] in env.lookups)
+                    ]
                     _eval_policies_on(fpols, env, actor, b_ent[0], pol_state)
                 nxt.append(env)
             elif isinstance(stmt, ast.ConstructStatement):
@@ -683,7 +691,8 @@ def _exec_paths(
                                 needs_z3.append(f"{key} := {expression_to_source(fval)}")
                         if fty in refs:
                             _check_ref(refs[fty], fval, iv, env, refs, ent.name, ref_state)
-                    _eval_policies_on(pols_by_ent.get(ent.name, []), env, actor, stmt.binding, pol_state)
+                    cpols = [p for p in pols_by_ent.get(ent.name, []) if getattr(p, "action", None) in (None, "create")]
+                    _eval_policies_on(cpols, env, actor, stmt.binding, pol_state)
                 nxt.append(env)
             elif isinstance(stmt, ast.IfStatement):
                 for truth, body in ((True, stmt.then_body), (False, stmt.else_body)):
@@ -751,7 +760,15 @@ def _analyze_transition(
     end_paths = _exec_paths(tr.operations, [env], entities, refs, pols_by_ent, actor, tr.contract, bindings, needs_z3, overflows, trans_state, pol_state, ref_state)
     for p in end_paths:
         for b, en in sorted(p.lookups.items()):
-            _eval_policies_on([pol for pol in pols_by_ent.get(en, []) if pol.field_name is None], p, actor, b, pol_state)
+            epols = [
+                pol for pol in pols_by_ent.get(en, [])
+                if pol.field_name is None
+                and (
+                    getattr(pol, "action", None) in (None, "read")
+                    or (getattr(pol, "action", None) == "update" and b in p.written)
+                )
+            ]
+            _eval_policies_on(epols, p, actor, b, pol_state)
 
     obs, tiers, entries, ok_all = [], {}, [], True
     if overflows:
@@ -765,6 +782,19 @@ def _analyze_transition(
             continue
         rel_paths = [p for p in end_paths if p.bindings.get(bname) == ename]
         for inv in ent.invariants:
+            sc = getattr(inv, "scope", None)
+            if sc is not None:
+                trig = any(
+                    (sc == "create" and bname not in p.lookups)
+                    or (sc == "update" and bname in p.lookups and bname in p.written)
+                    for p in rel_paths
+                ) if rel_paths else False
+                if trig:
+                    ok_all = False
+                    key = f"{tr.contract}/{ename}/{inv.name}"
+                    obs.append(Obligation(tr.contract, ename, inv.name, expression_to_source(inv.expression), "needs_z3", proof_tier=TIER_REQUIRES_Z3))
+                    tiers[key] = TIER_REQUIRES_Z3
+                continue
             key, formula = f"{tr.contract}/{ename}/{inv.name}", expression_to_source(inv.expression)
             if not rel_paths:
                 ok, witness = None, None
@@ -835,6 +865,11 @@ def _analyze_transition(
             ok_all = False
             obs.append(Obligation(tr.contract, tent, inv_name, st["formula"], "needs_z3", proof_tier=TIER_REQUIRES_Z3))
             tiers[key] = TIER_REQUIRES_Z3
+    for idx, ens in enumerate(getattr(tr, "ensures_exprs", [])):
+        ok_all = False
+        inv_name = f"ensures.{idx}"
+        obs.append(Obligation(tr.contract, tr.contract, inv_name, expression_to_source(ens), "needs_z3", proof_tier=TIER_REQUIRES_Z3))
+        tiers[f"{tr.contract}/{tr.contract}/{inv_name}"] = TIER_REQUIRES_Z3
     return obs, tiers, entries, ok_all
 
 
@@ -935,7 +970,7 @@ def verify_program_constructive(program: ast.Program, transitions: TransitionPro
         else:
             row = _synth_entity_row(ent, env, refs)
             seed_ok[ename] = (ent, env, row)
-            has_ax = bool(ent.invariants) or any(_full_ty(f.type_name, getattr(f, "type_args", None)) in refs for f in ent.fields)
+            has_ax = any(getattr(inv, "scope", None) is None for inv in ent.invariants) or any(_full_ty(f.type_name, getattr(f, "type_args", None)) in refs for f in ent.fields)
             if ir is not None and has_ax:
                 e = {"contract": sys_name, "entity": ename, "invariant": "non_vacuity.entity", "formula": "exists row",
                      "status": "unsat", "proof_tier": TIER_CONSTRUCTION, "witness": {"kind": "ir_non_vacuity", "rows": {"row": row}}, "assumes": []}
@@ -944,6 +979,8 @@ def verify_program_constructive(program: ast.Program, transitions: TransitionPro
                     tiers[f"{sys_name}/{ename}/non_vacuity.entity"] = TIER_CONSTRUCTION
                     entries.append(e)
     for rel in (getattr(sys0, "relations", []) if sys0 and ir is not None else []):
+        if getattr(rel, "scope", None) is not None:
+            continue
         if rel.entity not in seed_ok or any(b.target_entity not in seed_ok for b in rel.bindings):
             continue
         src = dict(seed_ok[rel.entity][2])

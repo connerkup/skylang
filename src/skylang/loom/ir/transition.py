@@ -111,6 +111,7 @@ class Transition:
     principal_param: Optional[Tuple[str, str]] = None
     is_query: bool = False
     return_type: str = ""
+    ensures_exprs: List[Expression] = field(default_factory=list)
 
 
 @dataclass
@@ -303,8 +304,14 @@ def inline_defs_in_program(program: Program) -> None:
         for ent in sys_item.entities:
             for inv in ent.invariants:
                 inv.expression = _rewrite_expr(inv.expression)
+        for pol in getattr(sys_item, "policies", []):
+            pol.expression = _rewrite_expr(pol.expression)
+        for rel in getattr(sys_item, "relations", []):
+            if rel.expression is not None:
+                rel.expression = _rewrite_expr(rel.expression)
         for c in sys_item.contracts:
             c.body = _rewrite_stmts(c.body)
+            c.ensures = [_rewrite_expr(e) for e in getattr(c, "ensures", [])]
         for q in getattr(sys_item, "queries", []):
             q.body = _rewrite_stmts(q.body)
 
@@ -326,6 +333,8 @@ def _expression_type(
     principals: Dict[str, PrincipalDecl] | None = None,
     refinements: Dict[str, Any] | None = None,
     adts: Dict[str, Any] | None = None,
+    *,
+    allow_old: bool = False,
 ) -> str:
     if isinstance(expr, NameExpr):
         if expr.name in params:
@@ -350,7 +359,7 @@ def _expression_type(
         return "Int"
     if isinstance(expr, UnaryExpr):
         operand_t = _expression_type(
-            expr.operand, params, bindings, entities, enum_values, records, forge_sigs, principals
+            expr.operand, params, bindings, entities, enum_values, records, forge_sigs, principals, allow_old=allow_old
         )
         if expr.op == "!":
             if operand_t != "Bool":
@@ -375,7 +384,7 @@ def _expression_type(
         if isinstance(expr.target, NameExpr) and expr.target.name not in params:
             raise TransitionLoweringError(f"unknown binding {expr.target.name!r}")
         target_t = _expression_type(
-            expr.target, params, bindings, entities, enum_values, records, forge_sigs, principals
+            expr.target, params, bindings, entities, enum_values, records, forge_sigs, principals, allow_old=allow_old
         )
         opt_inner = _unwrap_optional(target_t)
         if opt_inner is not None:
@@ -429,6 +438,12 @@ def _expression_type(
             f"field access .{expr.field} not supported on {target_t}"
         )
     if isinstance(expr, CallExpr):
+        if expr.function == "old" and len(expr.args) == 1:
+            if not allow_old:
+                raise TransitionLoweringError("old() is only allowed in two-state invariants, relations, policies, and ensures clauses")
+            return _expression_type(
+                expr.args[0], params, bindings, entities, enum_values, records, forge_sigs, principals, refinements, adts, allow_old=False
+            )
         if expr.function == "UUID.generate" and not expr.args:
             return "UUID"
         if expr.function == "Clock.now" and not expr.args:
@@ -446,7 +461,7 @@ def _expression_type(
                         return adt.name
         if expr.function == "some" and len(expr.args) == 1:
             inner_t = _expression_type(
-                expr.args[0], params, bindings, entities, enum_values, records, forge_sigs, principals
+                expr.args[0], params, bindings, entities, enum_values, records, forge_sigs, principals, allow_old=allow_old
             )
             if _unwrap_optional(inner_t) is not None or _unwrap_list(inner_t) is not None or inner_t == "Enum":
                 raise TransitionLoweringError(
@@ -455,10 +470,10 @@ def _expression_type(
             return f"Optional<{inner_t}>"
         if expr.function == "unwrapOr" and len(expr.args) == 2:
             opt_t = _expression_type(
-                expr.args[0], params, bindings, entities, enum_values, records, forge_sigs, principals
+                expr.args[0], params, bindings, entities, enum_values, records, forge_sigs, principals, allow_old=allow_old
             )
             fallback_t = _expression_type(
-                expr.args[1], params, bindings, entities, enum_values, records, forge_sigs, principals
+                expr.args[1], params, bindings, entities, enum_values, records, forge_sigs, principals, allow_old=allow_old
             )
             inner_t = _unwrap_optional(opt_t)
             if inner_t is None or inner_t == "None":
@@ -479,7 +494,7 @@ def _expression_type(
                 )
             for arg, param in zip(expr.args, sig.params):
                 arg_t = _expression_type(
-                    arg, params, bindings, entities, enum_values, records, forge_sigs, principals
+                    arg, params, bindings, entities, enum_values, records, forge_sigs, principals, allow_old=allow_old
                 )
                 arg_w = _widen_zero(arg, arg_t, param.type_name)
                 if not _compatible(param.type_name, arg_w, arg):
@@ -492,7 +507,7 @@ def _expression_type(
         if not expr.arms:
             raise TransitionLoweringError("empty match expression")
         subj_t = _expression_type(
-            expr.expr, params, bindings, entities, enum_values, records, forge_sigs, principals, refinements, adts
+            expr.expr, params, bindings, entities, enum_values, records, forge_sigs, principals, refinements, adts, allow_old=allow_old
         )
         adt = adts.get(subj_t) if adts else None
         from skylang.loom.ast.nodes import ConstructorPattern, VarPattern
@@ -508,16 +523,16 @@ def _expression_type(
                             arm_scope[p_arg.name] = fld.type_name
             arm_types.append(
                 _expression_type(
-                    arm.body, arm_scope, bindings, entities, enum_values, records, forge_sigs, principals, refinements, adts
+                    arm.body, arm_scope, bindings, entities, enum_values, records, forge_sigs, principals, refinements, adts, allow_old=allow_old
                 )
             )
         return arm_types[0]
     if isinstance(expr, BinaryExpr):
         left = _expression_type(
-            expr.left, params, bindings, entities, enum_values, records, forge_sigs, principals, refinements
+            expr.left, params, bindings, entities, enum_values, records, forge_sigs, principals, refinements, allow_old=allow_old
         )
         right = _expression_type(
-            expr.right, params, bindings, entities, enum_values, records, forge_sigs, principals, refinements
+            expr.right, params, bindings, entities, enum_values, records, forge_sigs, principals, refinements, allow_old=allow_old
         )
         if expr.op in {"&&", "||"}:
             if left != "Bool" or right != "Bool":
@@ -626,6 +641,7 @@ def expression_type_resolver(
     binding: str | None = None,
     *,
     extra_scope: Dict[str, str] | None = None,
+    allow_old: bool = False,
 ):
     """Expose the lowering type rules so the proof model can size overflow bounds.
 
@@ -667,6 +683,7 @@ def expression_type_resolver(
     if binding is not None:
         entity_name = transition.bindings.get(binding)
         if entity_name is not None:
+            scope["row"] = entity_name
             for declared in entities[entity_name].fields:
                 scope[declared.name] = declared.type_name
 
@@ -682,6 +699,7 @@ def expression_type_resolver(
             principals,
             refinements,
             adts,
+            allow_old=allow_old,
         )
 
     return resolve
@@ -753,6 +771,7 @@ def _lower_system_execs(system: System, *, is_query: bool) -> List[Transition]:
             principal_param=(principal_hits[0] if principal_hits else None),
             is_query=is_query,
             return_type=(getattr(contract, "return_type", "") if is_query else ""),
+            ensures_exprs=([] if is_query else list(getattr(contract, "ensures", []))),
         )
         dirty: set[str] = set()
         saved: set[str] = set()
@@ -1237,6 +1256,24 @@ def _lower_system_execs(system: System, *, is_query: bool) -> List[Transition]:
                     )
 
         lower_block(contract.body, top_scope, top_locals, in_branch=False, in_loop=False)
+        for ens in getattr(contract, "ensures", []):
+            ens_t = _expression_type(
+                ens,
+                top_scope,
+                transition.bindings,
+                entities,
+                enum_values,
+                records,
+                forge_sigs,
+                principals,
+                refinements,
+                adts,
+                allow_old=True,
+            )
+            if ens_t != "Bool":
+                raise TransitionLoweringError(
+                    f"{contract.name}: ensures clause must be Bool, got {ens_t}"
+                )
         unsaved = sorted(dirty - saved)
         if unsaved:
             raise TransitionLoweringError(

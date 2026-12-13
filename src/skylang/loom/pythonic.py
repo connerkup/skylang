@@ -257,7 +257,7 @@ def desugar_pythonic_loom(source: str) -> str:
 
         # If currently inside `contract_meta`, check if this line is metadata or first body stmt
         if stack and stack[-1][1] == "contract_meta":
-            if text.startswith(("guarantee:", "idempotency:", "dof:", "outcomes:")):
+            if text.startswith(("guarantee:", "idempotency:", "dof:", "outcomes:", "ensures ")):
                 out.append((" " * indent) + text)
                 continue
             if text == "onExecute:":

@@ -125,7 +125,14 @@ pub fn contract_ir(prog: &Program) -> Option<JsonValue> {
                 ("fields", arr(ent.fields.iter().map(|f| arr(vec![s(&f.name), ty(&f.type_name)])).collect())),
                 (
                     "invariants",
-                    arr(ent.invariants.iter().map(|i| arr(vec![s(&i.name), expr_ir(&i.expr)])).collect()),
+                    arr(ent
+                        .invariants
+                        .iter()
+                        .map(|i| match i.scope.as_deref() {
+                            Some(sc) => arr(vec![s(&i.name), expr_ir(&i.expr), s(sc)]),
+                            None => arr(vec![s(&i.name), expr_ir(&i.expr)]),
+                        })
+                        .collect()),
                 ),
                 ("transitions", arr(transitions)),
             ])
@@ -136,18 +143,25 @@ pub fn contract_ir(prog: &Program) -> Option<JsonValue> {
         .iter()
         .map(|p| {
             let field = p.field.as_deref().map(s).unwrap_or(JsonValue::Null);
-            arr(vec![s(&p.name), s(&p.entity), field, expr_ir(&p.expr)])
+            match p.action.as_deref() {
+                Some(act) => arr(vec![s(&p.name), s(&p.entity), field, expr_ir(&p.expr), s(act)]),
+                None => arr(vec![s(&p.name), s(&p.entity), field, expr_ir(&p.expr)]),
+            }
         })
         .collect();
     let contracts = sys
         .contracts
         .iter()
         .map(|c| {
-            obj(vec![
+            let mut pairs = vec![
                 ("name", s(&c.name)),
                 ("params", arr(c.params.iter().map(|p| arr(vec![s(&p.name), ty(&p.type_name)])).collect())),
                 ("body", body(&c.body)),
-            ])
+            ];
+            if !c.ensures.is_empty() {
+                pairs.push(("ensures", arr(c.ensures.iter().map(expr_ir).collect())));
+            }
+            obj(pairs)
         })
         .collect();
     let mut sigs: Vec<_> = sys.functions.iter().collect();
@@ -182,7 +196,10 @@ pub fn contract_ir(prog: &Program) -> Option<JsonValue> {
         .iter()
         .map(|r| {
             let bs = r.bindings.iter().map(|(f, t)| arr(vec![s(f), s(t)])).collect();
-            arr(vec![s(&r.name), s(&r.entity), arr(bs), expr_ir(&r.expr)])
+            match r.scope.as_deref() {
+                Some(sc) => arr(vec![s(&r.name), s(&r.entity), arr(bs), expr_ir(&r.expr), s(sc)]),
+                None => arr(vec![s(&r.name), s(&r.entity), arr(bs), expr_ir(&r.expr)]),
+            }
         })
         .collect();
     Some(obj(vec![

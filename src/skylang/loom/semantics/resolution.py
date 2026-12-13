@@ -247,6 +247,35 @@ class ResolvedProgram:
             ) from exc
 
 
+def _validate_old_expr(expr: Any, *, allow_old: bool, context: str, span: Optional[SourceSpan]) -> None:
+    from skylang.loom.ast.nodes import BinaryExpr, CallExpr, FieldExpr, MatchExpr, UnaryExpr
+
+    if expr is None:
+        return
+    if isinstance(expr, CallExpr):
+        if expr.function == "old":
+            if not allow_old:
+                raise ResolutionError(f"old() is not allowed in {context}", code="LXR004", span=getattr(expr, "span", None) or span)
+            if len(expr.args) != 1:
+                raise ResolutionError(f"old() expects 1 argument in {context}", code="LXR004", span=getattr(expr, "span", None) or span)
+            _validate_old_expr(expr.args[0], allow_old=False, context=f"nested old() in {context}", span=span)
+            return
+        for a in expr.args:
+            _validate_old_expr(a, allow_old=allow_old, context=context, span=span)
+    elif isinstance(expr, UnaryExpr):
+        _validate_old_expr(expr.operand, allow_old=allow_old, context=context, span=span)
+    elif isinstance(expr, FieldExpr):
+        _validate_old_expr(expr.target, allow_old=allow_old, context=context, span=span)
+    elif isinstance(expr, BinaryExpr):
+        _validate_old_expr(expr.left, allow_old=allow_old, context=context, span=span)
+        _validate_old_expr(expr.right, allow_old=allow_old, context=context, span=span)
+    elif isinstance(expr, MatchExpr):
+        _validate_old_expr(expr.expr, allow_old=allow_old, context=context, span=span)
+        for arm in expr.arms:
+            _validate_old_expr(arm.guard, allow_old=allow_old, context=context, span=span)
+            _validate_old_expr(arm.body, allow_old=allow_old, context=context, span=span)
+
+
 def _register(table: Dict[str, object], key: str, value: object, *, span: Optional[SourceSpan], kind: str) -> None:
     if key in table:
         raise ResolutionError(f"duplicate {kind} {key}", span=span)
@@ -516,6 +545,13 @@ def resolve_system(system: System, *, source_dir: Optional[Path] = None) -> Reso
     # Pass 2: validate entity fields and unique constraints.
     for entity in system.entities:
         field_names = {f.name for f in entity.fields}
+        for inv in entity.invariants:
+            _validate_old_expr(
+                inv.expression,
+                allow_old=(getattr(inv, "scope", None) == "update"),
+                context=f"invariant {entity.name}.{inv.name}",
+                span=inv.span or entity.span,
+            )
         for fld in entity.fields:
             _validate_type_ref(
                 fld.type_name,
@@ -619,7 +655,27 @@ def resolve_system(system: System, *, source_dir: Optional[Path] = None) -> Reso
                     span=rb.span or rel.span,
                 )
 
+        if rel.expression is not None:
+            _validate_old_expr(
+                rel.expression,
+                allow_old=(getattr(rel, "scope", None) in ("create", "update")),
+                context=f"relation {rel.name}",
+                span=rel.span,
+            )
+
     for policy in getattr(system, "policies", []):
+        if getattr(policy, "action", None) in ("create", "read") and policy.field_name is not None:
+            raise ResolutionError(
+                f"policy {policy.name} with action {policy.action!r} cannot target a specific field {policy.entity}.{policy.field_name}",
+                code="LXR004",
+                span=policy.span,
+            )
+        _validate_old_expr(
+            policy.expression,
+            allow_old=(getattr(policy, "action", None) == "update"),
+            context=f"policy {policy.name}",
+            span=policy.span,
+        )
         if policy.entity not in resolved.entities:
             raise ResolutionError(
                 f"policy {policy.name} targets unknown entity {policy.entity}",
@@ -717,6 +773,13 @@ def resolve_system(system: System, *, source_dir: Optional[Path] = None) -> Reso
             raise ResolutionError(
                 f"contract {contract.name} declares dof: 0 (overspecified / empty world set)",
                 code="LXD002",
+                span=contract.span,
+            )
+        for ens in getattr(contract, "ensures", []):
+            _validate_old_expr(
+                ens,
+                allow_old=True,
+                context=f"ensures clause on contract {contract.name}",
                 span=contract.span,
             )
         item = ResolvedContract(system.name, contract)

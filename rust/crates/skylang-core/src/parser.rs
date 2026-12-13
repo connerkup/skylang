@@ -967,7 +967,7 @@ impl Cursor {
         })
     }
 
-    /// `policy Name on Entity[.field]: <expr>`
+    /// `policy Name on [create|update|read] Entity[.field]: <expr>`
     fn parse_policy(&mut self) -> Result<Policy, ParseError> {
         let tok = self.next(); // 'policy'
         let (name, _) = self.expect_ident()?;
@@ -980,6 +980,13 @@ impl Cursor {
                 col: t.col,
             });
         }
+        let action = if (self.at_ident("create") || self.at_ident("update") || self.at_ident("read"))
+            && matches!(self.toks.get(self.pos + 1).map(|t| &t.kind), Some(TokKind::Ident(_)))
+        {
+            Some(self.expect_ident()?.0)
+        } else {
+            None
+        };
         let (entity, _) = self.expect_ident()?;
         let field = if self.eat_sym(".") {
             Some(self.expect_ident()?.0)
@@ -995,10 +1002,11 @@ impl Cursor {
             entity,
             field,
             expr,
+            action,
         })
     }
 
-    /// `relation Name on Entity(a -> B, ...): <expr>` (expression may be on an indented line)
+    /// `relation Name on [create|update] Entity(a -> B, ...): <expr>` (expression may be on an indented line)
     fn parse_relation(&mut self) -> Result<Relation, ParseError> {
         let tok = self.next(); // 'relation'
         let (name, _) = self.expect_ident()?;
@@ -1010,6 +1018,16 @@ impl Cursor {
                 line: t.line,
                 col: t.col,
             });
+        }
+        let scope = if (self.at_ident("create") || self.at_ident("update"))
+            && matches!(self.toks.get(self.pos + 1).map(|t| &t.kind), Some(TokKind::Ident(_)))
+        {
+            Some(self.expect_ident()?.0)
+        } else {
+            None
+        };
+        if scope.is_some() {
+            self.push_unverified(format!("scoped relation {name}"), &tok);
         }
         let (entity, _) = self.expect_ident()?;
         self.expect_sym("(")?;
@@ -1043,6 +1061,7 @@ impl Cursor {
             entity,
             bindings,
             expr: predicate,
+            scope,
         })
     }
 
@@ -1174,12 +1193,28 @@ impl Cursor {
                 transitions.push(st);
             } else if self.eat_ident("invariant") {
                 let (iname, ispan) = self.expect_ident()?;
+                let scope = if self.eat_ident("on") {
+                    let (sc, sspan) = self.expect_ident()?;
+                    if !matches!(sc.as_str(), "create" | "update") {
+                        return Err(ParseError {
+                            code: "LXP001".to_string(),
+                            message: format!("expected `create` or `update` in invariant {iname}, got {sc:?}"),
+                            line: sspan.line,
+                            col: sspan.col,
+                        });
+                    }
+                    self.push_unverified(format!("scoped invariant {name}.{iname}"), &tok);
+                    Some(sc)
+                } else {
+                    None
+                };
                 self.expect_sym(":")?;
                 let expr = self.parse_expr()?;
                 let source = expr.to_source();
                 invariants.push(Invariant {
                     name: iname,
                     expr,
+                    scope,
                     source,
                     span: ispan,
                 });
@@ -1313,6 +1348,7 @@ impl Cursor {
         let brace = self.parse_block_start()?;
         let mut guarantees = Vec::new();
         let mut outcomes = Vec::new();
+        let mut ensures = Vec::new();
         let mut body = Vec::new();
 
         while !self.at_block_end(brace) {
@@ -1344,6 +1380,11 @@ impl Cursor {
                     }
                 }
                 self.skip_newlines();
+            } else if self.eat_ident("ensures") {
+                let ens_expr = self.parse_expr()?;
+                self.push_unverified(format!("contract {name} ensures"), &tok);
+                ensures.push(ens_expr);
+                self.skip_line();
             } else if self.eat_ident("onExecute") {
                 let obrace = self.parse_block_start()?;
                 while !self.at_block_end(obrace) {
@@ -1366,6 +1407,7 @@ impl Cursor {
             params,
             guarantees,
             outcomes,
+            ensures,
             body,
             span: Span {
                 line: tok.line,

@@ -92,6 +92,8 @@ def _checks(entity: Entity, refinements: dict | None = None, adt_names: set[str]
     checks = []
     entity_enums = {v for f in entity.fields if f.type_name == "Enum" for v in f.type_args}
     for inv in entity.invariants:
+        if getattr(inv, "scope", None) is not None:
+            continue
         rendered = _sql_expr(inv.expression, entity_enums)
         if rendered.startswith("(") and rendered.endswith(")"):
             rendered = rendered[1:-1]
@@ -461,8 +463,8 @@ def emit_transition_sql(program: Program) -> dict[str, str]:
                 continue
             tbl = _table_name(ent_to)
             ent_enums = {v for f in list(ent_from.fields) + list(ent_to.fields) if f.type_name == "Enum" for v in f.type_args}
-            from_invs = {inv.name: _rendered_invariant(inv, ent_enums) for inv in ent_from.invariants}
-            to_invs = {inv.name: _rendered_invariant(inv, ent_enums) for inv in ent_to.invariants}
+            from_invs = {inv.name: _rendered_invariant(inv, ent_enums) for inv in ent_from.invariants if getattr(inv, "scope", None) is None}
+            to_invs = {inv.name: _rendered_invariant(inv, ent_enums) for inv in ent_to.invariants if getattr(inv, "scope", None) is None}
             from_fields = {f.name for f in ent_from.fields}
 
             for inv_name, expr_sql in from_invs.items():
