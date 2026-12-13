@@ -321,7 +321,9 @@ def _check_starter_boot(pg: EphemeralPostgres, psql_bin: Path) -> List[Dict[str,
     with tempfile.TemporaryDirectory(prefix="skylang_stage0_rust_") as directory:
         work = Path(directory)
         crate = copy_rust_starter(work / "crate")
-        target = Path(os.environ.get("SKYLANG_STAGE0_CARGO_TARGET_DIR", work / "build")).resolve()
+        # The binary embeds this copy's migration path. A concurrent run must
+        # not be able to replace it with a binary pointing at a different copy.
+        target = work / "build"
         _run_starter_cargo(crate, "build", target)
         binary = "ledgerguard-rust-starter" + (".exe" if os.name == "nt" else "")
         _boot_starter([str(target / "debug" / binary)], work, pg, psql_bin)
