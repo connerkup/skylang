@@ -391,3 +391,114 @@ def test_branch_guarded_entity_update_policy(tmp_path):
     result = compile_source(bad, run_surfaces=False, use_cache=False)
     assert result.halted
     assert not result.verify.passed
+
+
+GHOST_SAVE = """
+system GhostSave:
+  principal Operator:
+    id: UUID
+    org_id: UUID
+  entity Vault:
+    id: UUID
+    org_id: UUID
+    balance: Int
+    invariant non_neg: balance >= 0
+  store Db: Relational<Vault>
+  policy vault_tenant on Vault: row.org_id == actor.org_id
+  contract EvilUpdate(actor: Operator, vid: UUID, victim_org: UUID):
+    guarantee: Atomic
+    v = Db.get(Vault, vid) else "NF"
+    require v.org_id == actor.org_id else "DENY"
+    v.balance = 0 - 999
+    v.org_id = victim_org
+    Db.save(v)
+    v.balance = 0
+    v.org_id = actor.org_id
+"""
+
+MULTI_SAVE = """
+system AccountHold:
+  principal Operator:
+    id: UUID
+    org_id: UUID
+  entity Account:
+    id: UUID
+    balance: Int
+    invariant non_neg: balance >= 0
+  entity Hold:
+    id: UUID
+    org_id: UUID
+  store Db: Relational<Account, Hold>
+  contract PlaceHold(actor: Operator, aid: UUID, hid: UUID):
+    guarantee: Atomic
+    acct = Db.get(Account, aid) else "NF"
+    acct.balance = 75
+    h = Hold(id: hid, org_id: actor.org_id)
+    Db.save(acct, h)
+    h.org_id = actor.org_id
+"""
+
+DUPLICATE_SAVE = """
+system DuplicateSave:
+  entity Vault:
+    id: UUID
+    balance: Int
+    invariant non_neg: balance >= 0
+  store Db: Relational<Vault>
+  contract CreateVault(vid: UUID):
+    guarantee: Atomic
+    v = Vault(id: vid, balance: 10)
+    Db.save(v)
+    Db.save(v)
+"""
+
+
+@pytest.mark.parametrize(
+    ("source", "message"),
+    [
+        pytest.param(GHOST_SAVE, "cannot mutate binding v after save", id="looked-up-row"),
+        pytest.param(MULTI_SAVE, "cannot mutate binding h after save", id="second-save-argument"),
+        pytest.param(DUPLICATE_SAVE, "duplicate save of binding v", id="duplicate-save"),
+    ],
+)
+def test_invalid_saves_halt_python_and_native(source, message, tmp_path):
+    result = compile_source(source, run_surfaces=False, use_cache=False)
+    assert result.halted
+    assert any(d["code"] == "LXS001" and message in d["message"] for d in result.diagnostics)
+
+    src_file = tmp_path / "invalid_save.lx"
+    src_file.write_text(source, encoding="utf-8")
+    proc = subprocess.run(
+        [str(NATIVE_BIN), "check", str(src_file), "--json"], capture_output=True, text=True,
+    )
+    assert proc.returncode == 2, proc.stdout + proc.stderr
+    native = json.loads(proc.stdout)
+    assert native["halted"]
+    assert any(d["code"] == "LXE303" and message in d["message"] for d in native["diagnostics"])
+
+
+def test_cannot_save_emit_then_mutate_a_looked_up_row():
+    source = """
+system GhostEmit:
+  entity Vault:
+    id: UUID
+    balance: Int
+    invariant non_neg: balance >= 0
+  store Db: Relational<Vault>
+  stream Audit: EventQueue<Vault>
+  contract EvilEmit(vid: UUID, req_id: UUID):
+    guarantee: Atomic, ExactlyOnce
+    idempotency: req_id
+    v = Db.get(Vault, vid) else "NF"
+    v.balance = 0 - 999
+    Db.save(v)
+    Audit.emit(v)
+    v.balance = 0
+    Db.save(v)
+"""
+    result = compile_source(source, run_surfaces=False, use_cache=False)
+    assert result.halted
+    assert any(
+        d["code"] == "LXS001" and "cannot mutate binding v after save" in d["message"]
+        for d in result.diagnostics
+    )

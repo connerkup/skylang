@@ -1129,6 +1129,12 @@ impl<'a> ExecEnv<'a> {
 
     fn exec_stmts(&mut self, stmts: &[Stmt]) -> Result<(), RtErr> {
         for stmt in stmts {
+            if let Some(binding) = stmt.written_binding().filter(|binding| self.saved.contains(*binding)) {
+                return Err(RtErr::new(
+                    "unsupported",
+                    format!("cannot mutate binding {binding} after save"),
+                ));
+            }
             match stmt {
                 Stmt::Lookup { binding, entity, key, reject, span } => {
                     let kv = eval_expr(key, &self.vars, self.ctx, false, &mut self.step_ctr)?;
@@ -1261,12 +1267,15 @@ impl<'a> ExecEnv<'a> {
                     );
                     self.exec_stmts(if taken { then_body } else { else_body })?;
                 }
-                Stmt::Save { binding, span } => {
-                    let targets: Vec<String> = match binding {
-                        Some(b) => vec![b.clone()],
-                        None => self.dirty.iter().cloned().collect(),
+                Stmt::Save { bindings, span } => {
+                    let dirty;
+                    let targets = if bindings.is_empty() {
+                        dirty = self.dirty.iter().cloned().collect::<Vec<_>>();
+                        &dirty
+                    } else {
+                        bindings
                     };
-                    for b in &targets {
+                    for b in targets {
                         self.persist_binding(b)?;
                     }
                     self.log(
@@ -1303,12 +1312,6 @@ impl<'a> ExecEnv<'a> {
                 let Expr::Name(bname) = obj.as_ref() else {
                     return Err(RtErr::new("runtime_error", "nested field assignment unsupported"));
                 };
-                if self.saved.contains(bname) && !self.lookups.contains_key(bname) {
-                    return Err(RtErr::new(
-                        "unsupported",
-                        format!("cannot mutate constructed binding {bname} after save"),
-                    ));
-                }
                 let ent_name = self
                     .bindings
                     .get(bname)
@@ -1441,6 +1444,9 @@ impl<'a> ExecEnv<'a> {
     }
 
     fn persist_binding(&mut self, bname: &str) -> Result<(), RtErr> {
+        if self.saved.contains(bname) {
+            return Err(RtErr::new("unsupported", format!("duplicate save of binding {bname}")));
+        }
         let Some(ent_name) = self.bindings.get(bname).cloned() else {
             return Err(RtErr::new("runtime_error", format!("unknown binding `{bname}`")));
         };
@@ -1806,6 +1812,101 @@ pub fn execute_to_json(req_json: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const SAVE_ACCOUNT_AND_HOLD: &str = r#"system AccountHold:
+  principal Operator:
+    id: UUID
+    org_id: UUID
+  entity Account:
+    id: UUID
+    balance: Int
+    invariant non_neg: balance >= 0
+  entity Hold:
+    id: UUID
+    org_id: UUID
+  store Db: Relational<Account, Hold>
+  contract PlaceHold(actor: Operator, aid: UUID, hid: UUID):
+    guarantee: Atomic
+    acct = Db.get(Account, aid) else "NF"
+    acct.balance = 75
+    h = Hold(id: hid, org_id: actor.org_id)
+    Db.save(acct, h)
+"#;
+
+    fn execute_save_test(source: &str, contract: &str, state: &JsonValue, args: &str, allow_unverified: bool) -> JsonValue {
+        let req = obj(vec![
+            ("source", JsonValue::Str(source.into())),
+            ("contract", JsonValue::Str(contract.into())),
+            ("state", state.clone()),
+            ("args", parse_json(args).unwrap()),
+            ("allow_unverified", JsonValue::Bool(allow_unverified)),
+        ]);
+        parse_json(&execute_to_json(&to_canonical_json(&req))).unwrap()
+    }
+
+    #[test]
+    fn multi_argument_save_persists_both_rows_and_freezes_the_second() {
+        let state = parse_json(r#"{"Account":[{"id":"acct-1","balance":100}],"Hold":[]}"#).unwrap();
+        let args = r#"{"actor":{"id":"op-1","org_id":"org-1"},"aid":"acct-1","hid":"hold-1"}"#;
+        let saved = execute_save_test(SAVE_ACCOUNT_AND_HOLD, "PlaceHold", &state, args, false);
+        let expected = parse_json(r#"{"Account":[{"id":"acct-1","balance":75}],"Hold":[{"id":"hold-1","org_id":"org-1"}]}"#).unwrap();
+        assert_eq!(saved.get("ok").and_then(JsonValue::as_bool), Some(true), "{saved:?}");
+        assert_eq!(saved.get("state"), Some(&expected));
+
+        let source = format!("{SAVE_ACCOUNT_AND_HOLD}    h.org_id = actor.org_id\n");
+        let denied = execute_save_test(&source, "PlaceHold", &state, args, true);
+        assert_eq!(denied.get("error_kind").and_then(JsonValue::as_str), Some("unsupported"), "{denied:?}");
+        assert_eq!(denied.get("state"), Some(&state));
+    }
+
+    #[test]
+    fn looked_up_row_mutation_after_save_rolls_back() {
+        let source = r#"system GhostSave:
+  principal Operator:
+    id: UUID
+    org_id: UUID
+  entity Vault:
+    id: UUID
+    org_id: UUID
+    balance: Int
+    invariant non_neg: balance >= 0
+  store Db: Relational<Vault>
+  policy vault_tenant on Vault: row.org_id == actor.org_id
+  contract EvilUpdate(actor: Operator, vid: UUID, victim_org: UUID):
+    guarantee: Atomic
+    v = Db.get(Vault, vid) else "NF"
+    require v.org_id == actor.org_id else "DENY"
+    v.balance = 0 - 999
+    v.org_id = victim_org
+    Db.save(v)
+    v.balance = 0
+    v.org_id = actor.org_id
+"#;
+        let state = parse_json(r#"{"Vault":[{"id":"v1","org_id":"org-1","balance":100}]}"#).unwrap();
+        let args = r#"{"actor":{"id":"op-1","org_id":"org-1"},"vid":"v1","victim_org":"org-2"}"#;
+        let denied = execute_save_test(source, "EvilUpdate", &state, args, true);
+        assert_eq!(denied.get("error_kind").and_then(JsonValue::as_str), Some("unsupported"), "{denied:?}");
+        assert_eq!(denied.get("state"), Some(&state));
+    }
+
+    #[test]
+    fn duplicate_save_rolls_back() {
+        let source = r#"system DuplicateSave:
+  entity Vault:
+    id: UUID
+    balance: Int
+  store Db: Relational<Vault>
+  contract CreateVault(vid: UUID):
+    guarantee: Atomic
+    v = Vault(id: vid, balance: 10)
+    Db.save(v)
+    Db.save(v)
+"#;
+        let state = parse_json(r#"{"Vault":[]}"#).unwrap();
+        let denied = execute_save_test(source, "CreateVault", &state, r#"{"vid":"v1"}"#, true);
+        assert_eq!(denied.get("error_kind").and_then(JsonValue::as_str), Some("unsupported"), "{denied:?}");
+        assert_eq!(denied.get("state"), Some(&state));
+    }
 
     const WALLET_SRC: &str = r#"system WalletApp:
   dof: 1

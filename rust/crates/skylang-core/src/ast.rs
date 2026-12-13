@@ -238,7 +238,7 @@ pub enum Stmt {
         span: Span,
     },
     Save {
-        binding: Option<String>,
+        bindings: Vec<String>,
         span: Span,
     },
     Return {
@@ -252,6 +252,25 @@ pub enum Stmt {
         kind: String,
         span: Span,
     },
+}
+
+pub(crate) const INVALID_SAVE_ARGUMENTS: &str = "save arguments must be binding names";
+
+impl Stmt {
+    pub fn written_binding(&self) -> Option<&str> {
+        match self {
+            Self::Lookup { binding, .. } | Self::Let { binding, .. } | Self::Construct { binding, .. } => Some(binding),
+            Self::Assign { target, .. } => match target {
+                Expr::Name(name) => Some(name),
+                Expr::Field(row, _) => match row.as_ref() {
+                    Expr::Name(name) => Some(name),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

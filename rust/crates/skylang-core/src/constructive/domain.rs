@@ -217,8 +217,7 @@ pub struct AbstractEnv {
     pub lookups: BTreeMap<String, String>,
     pub bindings: BTreeMap<String, String>,
     pub written: BTreeSet<String>,
-    pub saved_creates: BTreeSet<String>,
-    pub write_after_create_save: Option<String>,
+    pub saved: BTreeSet<String>,
     pub nxt: usize,
     pub unreachable: bool,
 }
@@ -371,8 +370,7 @@ impl AbstractEnv {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
             written: BTreeSet::new(),
-            saved_creates: self.saved_creates.union(&other.saved_creates).cloned().collect(),
-            write_after_create_save: self.write_after_create_save.clone().or_else(|| other.write_after_create_save.clone()),
+            saved: self.saved.union(&other.saved).cloned().collect(),
             nxt: 0,
             unreachable: false,
         }

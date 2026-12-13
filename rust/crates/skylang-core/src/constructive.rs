@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use skylang_e3::certificate::{build_proof_certificate, check_ir_non_vacuity, MAX_CASES, TIER_CONSTRUCTION, TIER_REQUIRES_Z3};
 use skylang_e3::json::JsonValue;
 
-use crate::ast::{Contract, Entity, Expr, Policy, Principal, Program, Refinement, Stmt};
+use crate::ast::{Contract, Entity, Expr, Policy, Principal, Program, Refinement, Stmt, INVALID_SAVE_ARGUMENTS};
 
 pub use domain::{type_bounds, AbstractEnv, Interval};
 use domain::*;
@@ -29,12 +29,15 @@ fn exec_paths(
     trans_state: &mut BTreeMap<(String, String), TransState>,
     pol_state: &mut BTreeMap<(String, String), PolState>,
     ref_state: &mut BTreeMap<(String, String), RefState>,
-) -> Vec<AbstractEnv> {
+) -> Result<Vec<AbstractEnv>, String> {
     for stmt in stmts {
         let mut nxt = Vec::new();
         for mut env in paths {
             if env.unreachable {
                 continue;
+            }
+            if let Some(binding) = stmt.written_binding().filter(|binding| env.saved.contains(*binding)) {
+                return Err(format!("cannot mutate binding {binding} after save"));
             }
             match stmt {
                 Stmt::Lookup { binding, entity, .. } => {
@@ -106,9 +109,6 @@ fn exec_paths(
                         };
                         let target_b_ent: Option<(String, String, String)> =
                             if let Some((bname, fld)) = key.split_once('.') {
-                                if env.saved_creates.contains(bname) {
-                                    env.write_after_create_save = Some(bname.to_string());
-                                }
                                 if let Some(ent) = env.bindings.get(bname).and_then(|en| entities.get(en)) {
                                     if op == "=" && env.lookups.contains_key(bname) {
                                         if let Some(td) = ent.transitions.iter().find(|t| t.field == fld) {
@@ -343,22 +343,30 @@ fn exec_paths(
                                 trans_state,
                                 pol_state,
                                 ref_state,
-                            ));
+                            )?);
                         }
                     }
                 }
-                Stmt::Save { binding, .. } => {
-                    env.saved_creates.extend(
-                        env.bindings.keys().filter(|b| {
-                            !env.lookups.contains_key(*b) && binding.as_ref().is_none_or(|target| target == *b)
-                        }).cloned()
-                    );
+                Stmt::Save { bindings, .. } => {
+                    let targets: Vec<_> = if bindings.is_empty() {
+                        env.bindings.keys().collect()
+                    } else {
+                        bindings.iter().collect()
+                    };
+                    for binding in targets {
+                        if !env.saved.insert(binding.clone()) {
+                            return Err(format!("duplicate save of binding {binding}"));
+                        }
+                    }
                     nxt.push(env);
                 }
                 Stmt::Return { .. } | Stmt::Outcome { .. } => {
                     nxt.push(env);
                 }
                 Stmt::Other { kind, .. } => {
+                    if kind == INVALID_SAVE_ARGUMENTS {
+                        return Err(kind.clone());
+                    }
                     needs_z3.push(kind.clone());
                     nxt.push(env);
                 }
@@ -366,11 +374,11 @@ fn exec_paths(
         }
         if nxt.len() > MAX_CASES {
             needs_z3.push("path_limit".to_string());
-            return Vec::new();
+            return Ok(Vec::new());
         }
         paths = nxt;
     }
-    paths
+    Ok(paths)
 }
 
 #[derive(Debug, Clone)]
@@ -502,7 +510,7 @@ fn analyze_contract(
     let mut trans_state = BTreeMap::new();
     let mut pol_state = BTreeMap::new();
     let mut ref_state = BTreeMap::new();
-    let end_paths = exec_paths(
+    let end_paths = match exec_paths(
         &con.body,
         vec![env],
         entities,
@@ -516,16 +524,18 @@ fn analyze_contract(
         &mut trans_state,
         &mut pol_state,
         &mut ref_state,
-    );
-    if let Some(b) = end_paths.iter().find_map(|p| p.write_after_create_save.as_ref()) {
-        diags.push(Diagnostic {
-            code: "LXE303".to_string(),
-            message: format!("{}: cannot mutate constructed binding {b} after save", con.name),
-            line: con.span.line,
-            col: con.span.col,
-        });
-        return (0, false);
-    }
+    ) {
+        Ok(paths) => paths,
+        Err(message) => {
+            diags.push(Diagnostic {
+                code: "LXE303".to_string(),
+                message: format!("{}: {message}", con.name),
+                line: con.span.line,
+                col: con.span.col,
+            });
+            return (0, false);
+        }
+    };
     for p in &end_paths {
         for (b, en) in &p.bindings {
             if let Some(pols) = pols_by_ent.get(en) {

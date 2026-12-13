@@ -3,6 +3,7 @@
 use crate::ast::{
     Contract, Entity, Expr, Field, Invariant, Param, Principal, Program, Span, Stmt, Store, System,
     Unsupported, Adt, Def, FnSig, Policy, Record, Refinement, Relation, StateTransitions,
+    INVALID_SAVE_ARGUMENTS,
 };
 
 #[derive(Debug, Clone)]
@@ -1570,12 +1571,18 @@ impl Cursor {
         }
         if let Expr::Call(ref cname, ref args) = expr {
             if cname.ends_with(".save") {
-                let binding = match args.first() {
-                    Some(Expr::Name(n)) => Some(n.clone()),
-                    _ => None,
-                };
+                let bindings = args
+                    .iter()
+                    .map(|arg| match arg {
+                        Expr::Name(name) => Some(name.clone()),
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<_>>>();
                 self.skip_line();
-                return Ok(Stmt::Save { binding, span });
+                return Ok(match bindings {
+                    Some(bindings) => Stmt::Save { bindings, span },
+                    None => Stmt::Other { kind: INVALID_SAVE_ARGUMENTS.to_string(), span },
+                });
             }
         }
         // Unknown statement (`for ... {`, `match ...`): skip it with its body, balanced,
