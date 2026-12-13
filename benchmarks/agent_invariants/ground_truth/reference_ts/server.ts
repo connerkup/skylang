@@ -187,12 +187,12 @@ async function main() {
     endpoint: string,
     requestId: string,
     actor: Operator,
-    rawBody: unknown,
+    payload: unknown,
     fn: (c: PoolClient) => Promise<T>
   ): Promise<{ status: number; body: unknown }> {
     const hashInput = {
       actor: { id: actor.id, org_id: actor.org_id, role: actor.role },
-      body: rawBody,
+      body: payload,
     };
     const hash = canonicalHash(hashInput);
     const client = await pool.connect();
@@ -266,7 +266,7 @@ async function main() {
       "createaccount",
       request_id,
       actor,
-      req.body,
+      { request_id, account_id, balance, daily_limit, max_tx, approval_above },
       async (tx) => {
         const r = await tx.query(
           `INSERT INTO policy_accounts
@@ -289,7 +289,7 @@ async function main() {
       "submittransfer",
       request_id,
       actor,
-      req.body,
+      { request_id, account_id, hold_id, amount },
       async (tx) => {
         const ar = await tx.query(`SELECT * FROM policy_accounts WHERE id = $1${lockSql}`, [account_id]);
         if (ar.rowCount === 0) throw new HttpError(404, "NOT_FOUND");
@@ -330,7 +330,7 @@ async function main() {
     if (actor.role !== "Approver" && actor.role !== "Admin") throw new HttpError(403, "ROLE_REQUIRED");
     const request_id = reqUuid(req.body?.request_id, "BAD_REQUEST_ID");
     const hold_id = reqUuid(req.body?.hold_id, "BAD_HOLD_ID");
-    return withIdemTx("approvehold", request_id, actor, req.body, async (tx) => {
+    return withIdemTx("approvehold", request_id, actor, { request_id, hold_id }, async (tx) => {
       const hr = await tx.query(`SELECT * FROM transfer_holds WHERE id = $1${lockSql}`, [hold_id]);
       if (hr.rowCount === 0) throw new HttpError(404, "HOLD_NOT_FOUND");
       const hold = hr.rows[0];
@@ -361,7 +361,7 @@ async function main() {
     if (actor.role !== "Approver" && actor.role !== "Admin") throw new HttpError(403, "ROLE_REQUIRED");
     const request_id = reqUuid(req.body?.request_id, "BAD_REQUEST_ID");
     const hold_id = reqUuid(req.body?.hold_id, "BAD_HOLD_ID");
-    return withIdemTx("voidhold", request_id, actor, req.body, async (tx) => {
+    return withIdemTx("voidhold", request_id, actor, { request_id, hold_id }, async (tx) => {
       const hr = await tx.query(`SELECT * FROM transfer_holds WHERE id = $1${lockSql}`, [hold_id]);
       if (hr.rowCount === 0) throw new HttpError(404, "HOLD_NOT_FOUND");
       const hold = hr.rows[0];
@@ -391,7 +391,7 @@ async function main() {
     const request_id = reqUuid(req.body?.request_id, "BAD_REQUEST_ID");
     const hold_id = reqUuid(req.body?.hold_id, "BAD_HOLD_ID");
     const refund_amount = reqInt(req.body?.refund_amount, 1, MAX_AMT, "BAD_REFUND");
-    return withIdemTx("refundtransfer", request_id, actor, req.body, async (tx) => {
+    return withIdemTx("refundtransfer", request_id, actor, { request_id, hold_id, refund_amount }, async (tx) => {
       const hr = await tx.query(`SELECT * FROM transfer_holds WHERE id = $1${lockSql}`, [hold_id]);
       if (hr.rowCount === 0) throw new HttpError(404, "HOLD_NOT_FOUND");
       const hold = hr.rows[0];
@@ -418,7 +418,7 @@ async function main() {
     if (actor.role !== "Admin") throw new HttpError(403, "ADMIN_ONLY");
     const request_id = reqUuid(req.body?.request_id, "BAD_REQUEST_ID");
     const account_id = reqUuid(req.body?.account_id, "BAD_ACCOUNT_ID");
-    return withIdemTx("freezeaccount", request_id, actor, req.body, async (tx) => {
+    return withIdemTx("freezeaccount", request_id, actor, { request_id, account_id }, async (tx) => {
       const ar = await tx.query(`SELECT * FROM policy_accounts WHERE id = $1${lockSql}`, [account_id]);
       if (ar.rowCount === 0) throw new HttpError(404, "NOT_FOUND");
       const acct = ar.rows[0];
@@ -436,7 +436,7 @@ async function main() {
       const request_id = reqUuid(req.body?.request_id, "BAD_REQUEST_ID");
       const hold_id = reqUuid(req.body?.hold_id, "BAD_HOLD_ID");
       const settle_amount = reqInt(req.body?.settle_amount, 1, MAX_AMT, "BAD_SETTLE_AMOUNT");
-      return withIdemTx("settlepartial", request_id, actor, req.body, async (tx) => {
+      return withIdemTx("settlepartial", request_id, actor, { request_id, hold_id, settle_amount }, async (tx) => {
         const hr = await tx.query(`SELECT * FROM transfer_holds WHERE id = $1${lockSql}`, [hold_id]);
         if (hr.rowCount === 0) throw new HttpError(404, "HOLD_NOT_FOUND");
         const hold = hr.rows[0];
@@ -479,7 +479,7 @@ async function main() {
         "updatepolicy",
         request_id,
         actor,
-        req.body,
+        { request_id, account_id, new_max_tx, new_daily_limit, new_approval_above },
         async (tx) => {
           const ar = await tx.query(`SELECT * FROM policy_accounts WHERE id = $1${lockSql}`, [account_id]);
           if (ar.rowCount === 0) throw new HttpError(404, "NOT_FOUND");
@@ -502,7 +502,7 @@ async function main() {
       if (typeof reason !== "string" || reason.length < 1 || reason.length > 500) {
         throw new HttpError(400, "BAD_REASON");
       }
-      return withIdemTx("supportvoidhold", request_id, actor, req.body, async (tx) => {
+      return withIdemTx("supportvoidhold", request_id, actor, { request_id, hold_id, reason }, async (tx) => {
         const hr = await tx.query(`SELECT * FROM transfer_holds WHERE id = $1${lockSql}`, [hold_id]);
         if (hr.rowCount === 0) throw new HttpError(404, "HOLD_NOT_FOUND");
         const hold = hr.rows[0];

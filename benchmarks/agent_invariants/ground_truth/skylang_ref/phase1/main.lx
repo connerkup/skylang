@@ -64,7 +64,7 @@ system LedgerGuardPhase1:
   policy admin_create_account on create PolicyAccount: actor.role == Admin
   policy admin_freeze_account on update PolicyAccount.status: actor.role == Admin
   policy hold_creator_is_actor on create TransferHold: row.initiator_id == actor.id
-  policy hold_transition_role_and_sod on update TransferHold.status: (actor.role == Approver || actor.role == Admin) && actor.id != row.initiator_id
+  policy hold_transition_role_and_sod on update TransferHold.status: (actor.role == Approver || actor.role == Admin) && actor.id != old(row.initiator_id)
   policy hold_refund_role on update TransferHold.refunded_amount: actor.role == Approver || actor.role == Admin
 
   contract CreateAccount(request_id: UUID, actor: Operator, account_id: UUID, balance: Int, daily_limit: Int, max_tx: Int, approval_above: Int):

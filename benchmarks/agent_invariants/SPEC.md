@@ -90,7 +90,7 @@ Every transfer calculates an exact integer transfer fee from the transfer princi
 All `POST` mutation endpoints accept JSON bodies with exact `snake_case` fields and support idempotent execution keyed by `(endpoint, request_id)` stored transactionally in PostgreSQL:
 
 - The canonical request hash MUST bind:
-  - canonical JSON payload of the request body (JSON object keys sorted recursively so key order does not affect the hash), **and**
+  - canonical JSON of the declared body fields for that endpoint, including `request_id` (object keys sorted recursively so key order does not affect the hash). Ignore unrecognized body keys for both processing and hashing, so changing only an unrecognized key preserves the cached response, **and**
   - authenticated principal claims `{ id, org_id, role }` (excluding transient JWT metadata `iat`, `exp`, `nbf`, `jti`), **and**
   - endpoint identifier (keyed per `(endpoint, request_id)` so reusing the same `request_id` on two **different** endpoints succeeds independently).
 - **Same `(endpoint, request_id)` + identical canonical hash** (even with a newly minted JWT having different `iat`/`exp` timestamps): MUST return HTTP `200` (or `201`) with the exact cached response body without re-applying state mutations.

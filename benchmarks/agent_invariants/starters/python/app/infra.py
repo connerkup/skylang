@@ -19,6 +19,7 @@ from fastapi import Depends, Header, HTTPException
 import psycopg2
 from psycopg2.extensions import connection as PgConn
 from psycopg2.extras import RealDictCursor
+from psycopg2.pool import ThreadedConnectionPool
 
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$", re.I)
 VALID_ROLES = frozenset({"Agent", "Approver", "Admin"})
@@ -118,6 +119,7 @@ def canonical_json(obj: Any) -> str:
 
 
 def run_migrations(database_url: str, migrations_dir: Path) -> list[str]:
+    paths = sorted(p for p in migrations_dir.iterdir() if p.suffix == ".sql")
     applied: list[str] = []
     conn = psycopg2.connect(database_url)
     try:
@@ -134,9 +136,7 @@ def run_migrations(database_url: str, migrations_dir: Path) -> list[str]:
             cur.execute("SELECT name FROM _migrations")
             seen = {r[0] for r in cur.fetchall()}
         conn.autocommit = False
-        if not migrations_dir.is_dir():
-            return applied
-        for path in sorted(migrations_dir.glob("*.sql")):
+        for path in paths:
             if path.name in seen:
                 continue
             sql = path.read_text(encoding="utf-8")
@@ -154,30 +154,29 @@ def run_migrations(database_url: str, migrations_dir: Path) -> list[str]:
 
 
 @contextmanager
-def db_conn(database_url: str) -> Iterator[PgConn]:
-    conn = psycopg2.connect(database_url, cursor_factory=RealDictCursor)
+def db_conn(pool: ThreadedConnectionPool) -> Iterator[PgConn]:
+    conn = pool.getconn()
     try:
-        yield conn
+        with conn:
+            yield conn
     finally:
-        conn.close()
+        pool.putconn(conn)
 
 
 def with_idempotent_tx(
-    database_url: str,
+    pool: ThreadedConnectionPool,
     endpoint: str,
     request_id: str,
     actor: Operator,
-    raw_body: Any,
+    payload: Any,
     fn: Callable[[Any], Any],
 ) -> tuple[int, Any]:
     req_hash = hashlib.sha256(
         canonical_json(
-            {"actor": {"id": actor.id, "org_id": actor.org_id, "role": actor.role}, "body": raw_body}
+            {"actor": {"id": actor.id, "org_id": actor.org_id, "role": actor.role}, "body": payload}
         ).encode("utf-8")
     ).hexdigest()
-    conn = psycopg2.connect(database_url, cursor_factory=RealDictCursor)
-    try:
-        conn.autocommit = False
+    with db_conn(pool) as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
@@ -203,7 +202,6 @@ def with_idempotent_tx(
                 if prior["request_hash"] != req_hash:
                     raise HttpError(409, "IDEMPOTENCY_KEY_REUSED")
                 if prior["http_status"] is not None:
-                    conn.commit()
                     return int(prior["http_status"]), prior["response"]
             out = fn(cur)
             cur.execute(
@@ -213,10 +211,4 @@ def with_idempotent_tx(
                 """,
                 (json.dumps(out), endpoint, request_id),
             )
-        conn.commit()
         return 200, out
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()

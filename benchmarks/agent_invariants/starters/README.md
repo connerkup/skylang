@@ -9,3 +9,12 @@ These three minimal starter templates provide **shared infrastructure boilerplat
 - Strict JSON integer (`isStrictInt`) and RFC-4122 UUID (`isUuid`) input validators
 
 Each starter intentionally contains **zero domain entities, tables, or business logic**. The agent under test must design and implement the domain schema migrations and all business endpoints according to the specification.
+
+Pass only the declared request fields to the idempotency helper. Unknown fields
+are ignored when constructing the payload. The helper hashes that payload and
+the authenticated principal.
+
+Python handlers can pass `request.app.state.pool` to `db_conn` and
+`with_idempotent_tx`. The app owns the pool for its lifespan. The Rust binary
+uses the crate's `migrations/` by default. Set `MIGRATIONS_DIR` to the packaged
+migration directory when distributing the binary separately.

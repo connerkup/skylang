@@ -644,6 +644,8 @@ def _p_idempotency_replay_and_mismatch(c: LedgerClient) -> None:
     reordered_raw = json.dumps({"amount": 2500, "hold_id": hid, "account_id": aid, "request_id": req_sub}, sort_keys=False).encode("utf-8")
     r_keyorder = c.request("POST", "/submittransfer", raw_body=reordered_raw, token=sign_jwt(agent, c.jwt_secret))
     assert _is_2xx(r_keyorder.status) and r_keyorder.body == r1.body, f"JSON key-order changed idempotency result: {r_keyorder.raw}"
+    r_extra = c.post("/submittransfer", {**sub_pl, "client_note": "retry"}, agent)
+    assert _is_2xx(r_extra.status) and r_extra.body == r1.body, f"Unknown field changed replay: {r_extra.raw}"
 
     # 2. P0-2 Live JWT refresh replay (>= 1.1s later with new iat/exp -> MUST return 200 cached, NOT 409!)
     time.sleep(1.15)

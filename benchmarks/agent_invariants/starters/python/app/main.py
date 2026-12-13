@@ -9,6 +9,8 @@ from pathlib import Path
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 import psycopg2
+from psycopg2.extras import RealDictCursor
+from psycopg2.pool import ThreadedConnectionPool
 
 from .infra import HttpError, db_conn, run_migrations
 
@@ -16,10 +18,15 @@ MIGRATIONS_DIR = Path(__file__).resolve().parents[1] / "migrations"
 
 
 @asynccontextmanager
-async def lifespan(_app: FastAPI):
+async def lifespan(app: FastAPI):
     db_url = os.environ["DATABASE_URL"]
     run_migrations(db_url, MIGRATIONS_DIR)
-    yield
+    pool = ThreadedConnectionPool(1, 16, db_url, cursor_factory=RealDictCursor)
+    app.state.pool = pool
+    try:
+        yield
+    finally:
+        pool.closeall()
 
 
 app = FastAPI(lifespan=lifespan)
@@ -43,12 +50,9 @@ def livez():
 
 
 @app.get("/readyz")
-def readyz():
-    db_url = os.environ.get("DATABASE_URL")
-    if not db_url:
-        return JSONResponse(status_code=503, content={"ok": False})
+def readyz(req: Request):
     try:
-        with db_conn(db_url) as conn:
+        with db_conn(req.app.state.pool) as conn:
             with conn.cursor() as cur:
                 cur.execute("SELECT 1")
                 cur.fetchone()

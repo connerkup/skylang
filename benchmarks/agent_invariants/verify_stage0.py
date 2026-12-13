@@ -9,16 +9,17 @@ Verifies end-to-end against live PostgreSQL 16:
 3. `ground_truth/reference_ts/` Phase 1 & Phase 2 pass 100% (with startup auto-migrations).
 4. `ground_truth/skylang_ref/phase{1,2}` (`skylang check` + `skylang build` + `verify-cert`)
    unmodified output passes 100% (with startup auto-migrations).
-5. Live Phase 1 -> Phase 2 DB evolution (seed Phase 1 rows, restart Phase 2 on same PG16 DB,
-   verify Phase 2 operations on pre-existing Phase 1 rows) passes for BOTH baselines.
+5. Phase 1 rows remain compatible with Phase 2 operations on the same PG16 database.
+   Both phases use the same schema, so this checks data and behavior across restart.
 6. Negative sanity matrix (`BENCH_BUG=...`) catches all 9 injected defect modes.
-7. Boilerplate control-arm starters (`typescript` and `python`) boot cleanly on PG16
+7. All three control-arm starters (`typescript`, `python`, and `rust`) boot on PG16
    with automatic migrations creating `idempotency_keys` and `/readyz == 200`.
 """
 
 from __future__ import annotations
 
 from contextlib import contextmanager
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -256,71 +257,95 @@ def _run_ts_server_and_oracle(
         return {"label": label, **report}
 
 
-def _check_starter_boot(pg: EphemeralPostgres, psql_bin: Path | None) -> List[Dict[str, Any]]:
-    checks: List[Dict[str, Any]] = []
+STARTER_IGNORES = shutil.ignore_patterns("target", "__pycache__", "node_modules", "Cargo.lock")
+STARTER_BOOT_LABELS = ("starter_ts_boot", "starter_python_boot", "starter_rust_boot")
+
+
+def copy_rust_starter(destination: Path) -> Path:
+    source = HERE / "starters" / "rust"
+    shutil.copytree(source, destination, ignore=STARTER_IGNORES)
+    return destination
+
+
+def _run_starter_cargo(crate: Path, command: str, target: Path) -> None:
+    proc = subprocess.run(
+        ["cargo", command, "--manifest-path", str(crate / "Cargo.toml"), "--target-dir", str(target)],
+        cwd=crate,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    if proc.returncode:
+        raise RuntimeError(f"Rust starter cargo {command} failed:\n{proc.stdout}\n{proc.stderr}")
+
+
+def _assert_starter_ready(base_url: str, psql_bin: Path, db_url: str) -> None:
+    for endpoint in ("livez", "readyz"):
+        with urllib.request.urlopen(f"{base_url}/{endpoint}", timeout=3) as response:
+            assert response.status == 200, f"starter {endpoint} returned {response.status}"
+    reg = _run_psql(psql_bin, db_url, "SELECT to_regclass('public.idempotency_keys');")
+    assert reg == "idempotency_keys", f"starter missing idempotency_keys: {reg!r}"
+
+
+def _boot_starter(command: list[str], cwd: Path, pg: EphemeralPostgres, psql_bin: Path) -> None:
+    with pg.fresh_database() as db_url:
+        port = _pick_free_port()
+        env = os.environ.copy()
+        env.pop("MIGRATIONS_DIR", None)
+        env.update({"PORT": str(port), "DATABASE_URL": db_url, "JWT_SECRET": "stage0-jwt-secret"})
+        if command[1:3] == ["-m", "uvicorn"]:
+            env["UVICORN_PORT"] = str(port)
+        proc = subprocess.Popen(
+            command, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        base_url = f"http://127.0.0.1:{port}"
+        try:
+            _wait_ready(base_url, proc)
+            _assert_starter_ready(base_url, psql_bin, db_url)
+        finally:
+            _terminate_proc(proc)
+
+
+def _check_starter_boot(pg: EphemeralPostgres, psql_bin: Path) -> List[Dict[str, Any]]:
     ts_starter = HERE / "starters" / "typescript" / "src" / "server.ts"
     run_tsc_strict(ts_starter)
     with pg.fresh_database() as db_url:
         with _running_ts_server(ts_starter, db_url=db_url, max_phase=2) as base_url:
-            with urllib.request.urlopen(f"{base_url}/livez", timeout=3) as r1:
-                assert r1.status == 200
-            with urllib.request.urlopen(f"{base_url}/readyz", timeout=3) as r2:
-                assert r2.status == 200
-        if psql_bin is not None:
-            reg = _run_psql(psql_bin, db_url, "SELECT to_regclass('public.idempotency_keys');")
-            assert reg.strip() == "idempotency_keys", f"starter_ts missing idempotency_keys: {reg!r}"
-    checks.append({"label": "starter_ts_boot", "passed": True})
+            _assert_starter_ready(base_url, psql_bin, db_url)
 
-    # Also verify Python starter live if uvicorn + fastapi + psycopg2 are importable on PATH `python`
-    py_exe = shutil.which("python")
-    if py_exe:
-        probe = subprocess.run(
-            [py_exe, "-c", "import fastapi, uvicorn, psycopg2"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if probe.returncode == 0:
-            py_dir = HERE / "starters" / "python"
-            with pg.fresh_database() as db_url:
-                port = _pick_free_port()
-                env = os.environ.copy()
-                env.update({"PORT": str(port), "DATABASE_URL": db_url, "JWT_SECRET": "stage0-jwt-secret"})
-                proc = subprocess.Popen(
-                    [py_exe, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", str(port)],
-                    env=env,
-                    cwd=str(py_dir),
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                )
-                base_url = f"http://127.0.0.1:{port}"
-                try:
-                    _wait_ready(base_url, proc)
-                    with urllib.request.urlopen(f"{base_url}/livez", timeout=3) as r1:
-                        assert r1.status == 200
-                finally:
-                    _terminate_proc(proc)
-                if psql_bin is not None:
-                    reg = _run_psql(psql_bin, db_url, "SELECT to_regclass('public.idempotency_keys');")
-                    assert reg.strip() == "idempotency_keys", f"starter_py missing idempotency_keys: {reg!r}"
-            checks.append({"label": "starter_python_boot", "passed": True})
-    return checks
+    py_dir = HERE / "starters" / "python"
+    _boot_starter([sys.executable, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1"], py_dir, pg, psql_bin)
+
+    with tempfile.TemporaryDirectory(prefix="skylang_stage0_rust_") as directory:
+        work = Path(directory)
+        crate = copy_rust_starter(work / "crate")
+        target = Path(os.environ.get("SKYLANG_STAGE0_CARGO_TARGET_DIR", work / "build")).resolve()
+        _run_starter_cargo(crate, "build", target)
+        binary = "ledgerguard-rust-starter" + (".exe" if os.name == "nt" else "")
+        _boot_starter([str(target / "debug" / binary)], work, pg, psql_bin)
+
+    return [{"label": label, "passed": True} for label in STARTER_BOOT_LABELS]
 
 
 def run_stage0_verification() -> Dict[str, Any]:
+    if not VERIFY_BIN.is_file():
+        raise RuntimeError("Build the Rust release workspace before Stage 0 verification")
+    if any(importlib.util.find_spec(name) is None for name in ("uvicorn", "fastapi", "psycopg2")):
+        raise RuntimeError("Install the Python starter requirements before Stage 0 verification")
     results: List[Dict[str, Any]] = []
     evolutions: List[Dict[str, Any]] = []
     ref_server = HERE / "ground_truth" / "reference_ts" / "server.ts"
     run_tsc_strict(ref_server)
     secret = "stage0-jwt-secret"
     psql_bin = find_pg_bin("psql")
+    if psql_bin is None:
+        raise RuntimeError("Stage 0 requires the PostgreSQL 16 psql binary")
 
     pg = EphemeralPostgres()
     with pg:
-        # 1. Reference TS Phase 1 & Phase 2 + Phase 1 -> Phase 2 live DB evolution
+        # 1. Reference TS Phase 1 & Phase 2 + Phase 1 -> Phase 2 live row/state compatibility
         for phase in (1, 2):
             with pg.fresh_database() as db_url:
                 rep = _run_ts_server_and_oracle(
@@ -347,7 +372,7 @@ def run_stage0_verification() -> Dict[str, Any]:
                 )
                 results.append(neg)
 
-        # 3. SkyLang Ground-Truth Phase 1 & Phase 2 + native Rust verifier + live DB evolution
+        # 3. SkyLang Ground-Truth Phase 1 & Phase 2 + native Rust verifier + live row/state compatibility
         with tempfile.TemporaryDirectory(prefix="skylang_stage0_build_") as tmp_dir:
             tmp_path = Path(tmp_dir)
             built_servers: Dict[int, Path] = {}
@@ -369,19 +394,18 @@ def run_stage0_verification() -> Dict[str, Any]:
                 cert_chk = verify_proof_certificate(cert_data, require_no_oracle=False, expected_ir=expected_ir)
                 if not cert_chk.ok:
                     raise RuntimeError(f"verify-cert failed on phase{phase}: {cert_chk.reason}")
-                if VERIFY_BIN.is_file():
-                    ir_file = out_dir / "contract_ir.json"
-                    ir_file.write_text(json.dumps(expected_ir), encoding="utf-8")
-                    rs_proc = subprocess.run(
-                        [str(VERIFY_BIN), str(cert_path), "--ir", str(ir_file), "--json"],
-                        stdin=subprocess.DEVNULL,
-                        capture_output=True,
-                        text=True,
-                        check=True,
-                    )
-                    rs_chk = json.loads(rs_proc.stdout)
-                    if not rs_chk.get("ok") or rs_chk.get("checked_count") != cert_chk.checked_count or rs_chk.get("oracle_count") != cert_chk.oracle_count:
-                        raise RuntimeError(f"rust skylang-verify mismatch on phase{phase}: {rs_chk} vs ({cert_chk.checked_count}, {cert_chk.oracle_count})")
+                ir_file = out_dir / "contract_ir.json"
+                ir_file.write_text(json.dumps(expected_ir), encoding="utf-8")
+                rs_proc = subprocess.run(
+                    [str(VERIFY_BIN), str(cert_path), "--ir", str(ir_file), "--json"],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                rs_chk = json.loads(rs_proc.stdout)
+                if not rs_chk.get("ok") or rs_chk.get("checked_count") != cert_chk.checked_count or rs_chk.get("oracle_count") != cert_chk.oracle_count:
+                    raise RuntimeError(f"rust skylang-verify mismatch on phase{phase}: {rs_chk} vs ({cert_chk.checked_count}, {cert_chk.oracle_count})")
 
                 with pg.fresh_database() as db_url:
                     rep = _run_ts_server_and_oracle(
@@ -394,7 +418,7 @@ def run_stage0_verification() -> Dict[str, Any]:
                     rep["oracle_obligations"] = cert_chk.oracle_count
                     results.append(rep)
 
-            # SkyLang Phase 1 -> Phase 2 live DB evolution on same database
+            # SkyLang Phase 1 -> Phase 2 live row/state compatibility on same database
             with pg.fresh_database() as db_url:
                 with _running_ts_server(built_servers[1], db_url=db_url, max_phase=1, jwt_secret=secret) as b1:
                     seed = seed_phase1_for_evolution(b1, secret)
@@ -407,7 +431,7 @@ def run_stage0_verification() -> Dict[str, Any]:
 
     positive_ok = all(r["passed"] for r in results if not r["label"].startswith("negative_"))
     evolutions_ok = len(evolutions) == 2 and all(e["passed"] for e in evolutions)
-    starters_ok = len(starter_checks) >= 1 and all(s["passed"] for s in starter_checks)
+    starters_ok = {s["label"] for s in starter_checks if s["passed"]} == set(STARTER_BOOT_LABELS)
     by_label = {r["label"]: r for r in results}
     negative_caught = all(
         (f"negative_bug_{bug}" in by_label)

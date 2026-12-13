@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 from pathlib import Path
 import py_compile
 import subprocess
@@ -20,16 +21,19 @@ from skylang.project import compile_project, load_project
 ROOT = Path(__file__).resolve().parents[1]
 BENCH = ROOT / "benchmarks" / "agent_invariants"
 TSCHECK = ROOT / "tooling" / "tscheck"
-VERIFY_BIN = ROOT / "rust" / "target" / "release" / "skylang-verify.exe"
+VERIFY_BIN = ROOT / "rust" / "target" / "release" / ("skylang-verify" + (".exe" if os.name == "nt" else ""))
 
 sys.path.insert(0, str(BENCH))
 from pg_harness import find_pg_bin  # noqa: E402
-from verify_stage0 import NEGATIVE_MATRIX, run_stage0_verification, run_tsc_strict  # noqa: E402
+from verify_stage0 import (  # noqa: E402
+    NEGATIVE_MATRIX, STARTER_BOOT_LABELS, _run_starter_cargo, copy_rust_starter,
+    run_stage0_verification, run_tsc_strict,
+)
 
 
 EXPECTED_CERT_COUNTS = {
-    "phase1": {"checked": 126, "oracle": 63, "ir_policy": 16, "ir_transitions": 3},
-    "phase2": {"checked": 192, "oracle": 92, "ir_policy": 16, "ir_transitions": 5},
+    "phase1": {"checked": 126, "oracle": 65, "ir_policy": 14, "ir_transitions": 3},
+    "phase2": {"checked": 192, "oracle": 96, "ir_policy": 22, "ir_transitions": 5},
 }
 
 
@@ -43,6 +47,7 @@ def test_stage0_specs_are_language_agnostic():
 
 @pytest.mark.parametrize("phase", ("phase1", "phase2"))
 def test_skylang_ground_truth_verifies_builds_and_cert_binds(tmp_path: Path, phase: str):
+    assert VERIFY_BIN.is_file(), "build the Rust release workspace before Stage 0 verification"
     proj = BENCH / "ground_truth" / "skylang_ref" / phase
     chk, _ = compile_project(proj, run_surfaces=False, use_cache=False)
     assert not chk.halted, chk.diagnostics
@@ -58,6 +63,9 @@ def test_skylang_ground_truth_verifies_builds_and_cert_binds(tmp_path: Path, pha
 
     cert = json.loads((out / "proof_cert.json").read_text(encoding="utf-8"))
     ir = contract_ir(load_project(proj).program)
+    sod = next(policy for policy in ir["policies"] if policy[0] == "hold_transition_role_and_sod")
+    assert sod[3][3] == ["bin", "!=", ["field", ["name", "actor"], "id"],
+                         ["call", "old", [["field", ["name", "row"], "initiator_id"]]]]
     v = verify_proof_certificate(cert, require_no_oracle=False, expected_ir=ir)
     assert v.ok, v.reason
     assert v.checked_count == EXPECTED_CERT_COUNTS[phase]["checked"]
@@ -65,20 +73,19 @@ def test_skylang_ground_truth_verifies_builds_and_cert_binds(tmp_path: Path, pha
 
     ir_pol = sum(1 for o in cert["obligations"] if o["witness"].get("kind") == "ir_policy")
     ir_tr = sum(1 for o in cert["obligations"] if o["witness"].get("kind") == "ir_transitions")
-    assert ir_pol >= EXPECTED_CERT_COUNTS[phase]["ir_policy"]
-    assert ir_tr >= EXPECTED_CERT_COUNTS[phase]["ir_transitions"]
+    assert ir_pol == EXPECTED_CERT_COUNTS[phase]["ir_policy"]
+    assert ir_tr == EXPECTED_CERT_COUNTS[phase]["ir_transitions"]
 
-    if VERIFY_BIN.is_file():
-        ir_f = out / "contract_ir.json"
-        ir_f.write_text(json.dumps(ir), encoding="utf-8")
-        proc = subprocess.run(
-            [str(VERIFY_BIN), str(out / "proof_cert.json"), "--ir", str(ir_f), "--json"],
-            capture_output=True, text=True, check=True,
-        )
-        rs = json.loads(proc.stdout)
-        assert rs["ok"] is True
-        assert rs["checked_count"] == v.checked_count
-        assert rs["oracle_count"] == v.oracle_count
+    ir_f = out / "contract_ir.json"
+    ir_f.write_text(json.dumps(ir), encoding="utf-8")
+    proc = subprocess.run(
+        [str(VERIFY_BIN), str(out / "proof_cert.json"), "--ir", str(ir_f), "--json"],
+        capture_output=True, text=True, check=True,
+    )
+    rs = json.loads(proc.stdout)
+    assert rs["ok"] is True
+    assert rs["checked_count"] == v.checked_count
+    assert rs["oracle_count"] == v.oracle_count
 
 
 def _nth_replace(text: str, old: str, new: str, occurrence: int = 0) -> str:
@@ -130,7 +137,7 @@ def test_skylang_loom_v14_catches_domain_bug_mutations(tmp_path: Path, label: st
     assert chk.halted, f"Loom v1.4 failed to catch mutation {label}!"
 
 
-def test_starters_typecheck_and_compile():
+def test_starters_typecheck_and_compile(tmp_path: Path):
     starters_dir = BENCH / "starters"
     for p in starters_dir.rglob("*"):
         if not p.is_file() or "target" in p.parts or "__pycache__" in p.parts or p.name == "Cargo.lock":
@@ -145,8 +152,8 @@ def test_starters_typecheck_and_compile():
 
     # 2. Python starter syntax & infra unit checks
     py_infra_path = starters_dir / "python" / "app" / "infra.py"
-    py_compile.compile(str(py_infra_path), doraise=True)
-    py_compile.compile(str(starters_dir / "python" / "app" / "main.py"), doraise=True)
+    py_compile.compile(str(py_infra_path), cfile=str(tmp_path / "infra.pyc"), doraise=True)
+    py_compile.compile(str(starters_dir / "python" / "app" / "main.py"), cfile=str(tmp_path / "main.pyc"), doraise=True)
     if importlib.util.find_spec("fastapi") and importlib.util.find_spec("psycopg2"):
         spec = importlib.util.spec_from_file_location("starter_py_infra", py_infra_path)
         assert spec and spec.loader
@@ -161,19 +168,14 @@ def test_starters_typecheck_and_compile():
         assert mod.is_uuid("00000000-0000-0000-0000-000000000001") is False
         assert mod.canonical_json({"b": 1, "a": 2}) == '{"a":2,"b":1}'
 
-    # 3. Rust starter cargo check
-    rs_proc = subprocess.run(
-        ["cargo", "check", "--manifest-path", str(starters_dir / "rust" / "Cargo.toml")],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert rs_proc.returncode == 0, f"Rust starter cargo check failed:\n{rs_proc.stdout}\n{rs_proc.stderr}"
+    crate = copy_rust_starter(tmp_path / "crate")
+    target = Path(os.environ.get("SKYLANG_STAGE0_CARGO_TARGET_DIR", tmp_path / "build")).resolve()
+    _run_starter_cargo(crate, "check", target)
 
 
 @pytest.mark.skipif(
-    find_pg_bin("initdb") is None or not (TSCHECK / "node_modules" / "pg").is_dir(),
+    not os.environ.get("LX_DATABASE_URL")
+    and (find_pg_bin("initdb") is None or not (TSCHECK / "node_modules" / "pg").is_dir()),
     reason="PostgreSQL 16 binaries and tooling/tscheck node_modules required",
 )
 def test_stage0_oracle_passes_both_baselines_live_on_postgres_16():
@@ -190,3 +192,4 @@ def test_stage0_oracle_passes_both_baselines_live_on_postgres_16():
         assert any(f["probe"] == exp_probe for f in rec["failures"]), (bug, rec["failures"])
     assert len(summary["evolutions"]) == 2
     assert all(e["passed"] for e in summary["evolutions"])
+    assert {r["label"] for r in summary["starter_checks"] if r["passed"]} == set(STARTER_BOOT_LABELS)

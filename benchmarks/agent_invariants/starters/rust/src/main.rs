@@ -1,7 +1,7 @@
 mod infra;
 
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -39,7 +39,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .max_connections(16)
         .connect(&database_url)
         .await?;
-    run_migrations(&pool, Path::new("migrations")).await?;
+    let migrations_dir = std::env::var_os("MIGRATIONS_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations"));
+    run_migrations(&pool, &migrations_dir).await?;
 
     let state = AppState { pool, jwt_secret };
     let app = Router::new()

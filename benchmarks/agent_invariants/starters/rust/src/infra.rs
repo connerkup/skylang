@@ -220,6 +220,14 @@ impl FromRequestParts<AppState> for Operator {
 }
 
 pub async fn run_migrations(pool: &PgPool, migrations_dir: &Path) -> Result<Vec<String>, sqlx::Error> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(migrations_dir)? {
+        let path = entry?.path();
+        if path.extension().and_then(|ext| ext.to_str()) == Some("sql") {
+            files.push(path);
+        }
+    }
+    files.sort();
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS _migrations (name TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT now())",
     )
@@ -230,13 +238,6 @@ pub async fn run_migrations(pool: &PgPool, migrations_dir: &Path) -> Result<Vec<
         .into_iter()
         .filter_map(|r| r.try_get::<String, _>("name").ok())
         .collect();
-    let mut files: Vec<_> = std::fs::read_dir(migrations_dir)
-        .into_iter()
-        .flatten()
-        .filter_map(|e| e.ok().map(|x| x.path()))
-        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("sql"))
-        .collect();
-    files.sort();
 
     let mut applied = Vec::new();
     for path in files {
@@ -264,7 +265,7 @@ pub async fn with_idempotent_tx<F, Fut>(
     endpoint: &str,
     request_id: Uuid,
     actor: &Operator,
-    raw_body: &Value,
+    payload: &Value,
     f: F,
 ) -> Result<(StatusCode, Value), HttpError>
 where
@@ -273,7 +274,7 @@ where
 {
     let hash_input = serde_json::json!({
         "actor": { "id": actor.id, "org_id": actor.org_id, "role": actor.role },
-        "body": raw_body,
+        "body": payload,
     });
     let mut hasher = Sha256::new();
     hasher.update(canonical_json(&hash_input).as_bytes());

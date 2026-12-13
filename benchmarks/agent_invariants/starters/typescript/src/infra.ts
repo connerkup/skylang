@@ -144,7 +144,6 @@ export async function runMigrations(pool: Pool, migrationsDir: string): Promise<
   `);
   const existing = await pool.query<{ name: string }>("SELECT name FROM _migrations");
   const seen = new Set(existing.rows.map((r) => r.name));
-  if (!fs.existsSync(migrationsDir)) return applied;
   const files = fs
     .readdirSync(migrationsDir)
     .filter((f) => f.endsWith(".sql"))
@@ -174,14 +173,14 @@ export async function withIdempotentTx<T>(
   endpoint: string,
   requestId: string,
   actor: Operator,
-  rawBody: unknown,
+  payload: unknown,
   fn: (client: PoolClient) => Promise<T>
 ): Promise<{ status: number; body: unknown }> {
   const hash = createHash("sha256")
     .update(
       canonicalJson({
         actor: { id: actor.id, org_id: actor.org_id, role: actor.role },
-        body: rawBody,
+        body: payload,
       })
     )
     .digest("hex");

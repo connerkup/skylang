@@ -1,3 +1,5 @@
+> **SUPERSEDED BY R2 (387ac71) — HISTORICAL ONLY, DO NOT FEED TO AGENTS**
+
 # Stage 0 Adversarial Audit: LedgerGuard Benchmark (`feat/bench-stage0-ground-truth @ 35e1d67`)
 
 - Date: 2026-12-12

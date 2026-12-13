@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Require Loom contracts to finalize constructed and looked-up rows before saving and reject repeat saves of a binding. The Rust frontend checks every binding in a multi-argument save, and the browser runtime persists each one.
 - Check Loom creation policies against final row values before commit, and apply state-machine transitions only to looked-up rows.
+- LedgerGuard benchmark starters fail when migrations cannot be loaded. Stage 0 verifies all three starter boots against PostgreSQL 16 and checks both baseline certificates with the native verifier.
 - R2 core audit: standalone server imports no longer require migration files; scoped update policies agree across compiler/checkers; Contract IR v1.5 versions Loom v1.4 scopes and ensures; browser runtime uses pre-state snapshots and scoped policies/invariants.
 
 ### Added
