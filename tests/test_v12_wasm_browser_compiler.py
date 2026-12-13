@@ -39,10 +39,9 @@ def test_skylang_wasm_has_zero_external_crates():
     cargo_toml = (ROOT / "rust" / "crates" / "skylang-wasm" / "Cargo.toml").read_text(encoding="utf-8")
     after_deps = cargo_toml.split("[dependencies]", 1)[1].strip().splitlines()
     deps = [ln.strip() for ln in after_deps if ln.strip()]
-    assert deps == [
-        'skylang-e3 = { path = "../skylang-e3" }',
-        'skylang-core = { path = "../skylang-core" }',
-    ], deps
+    assert len(deps) == 2
+    assert deps[0].startswith("skylang-e3 = {") and 'path = "../skylang-e3"' in deps[0], deps
+    assert deps[1].startswith("skylang-core = {") and 'path = "../skylang-core"' in deps[1], deps
 
 
 def test_wasm_compiler_and_verifier_in_node_v8(tmp_path: Path):

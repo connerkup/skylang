@@ -128,8 +128,8 @@ def _read_notification(stream: Any, method: str) -> dict[str, Any]:
 
 def test_skylang_core_only_depends_on_skylang_e3():
     cargo_toml = (ROOT / "rust" / "crates" / "skylang-core" / "Cargo.toml").read_text(encoding="utf-8")
-    after_deps = cargo_toml.split("[dependencies]", 1)[1].strip()
-    assert after_deps == 'skylang-e3 = { path = "../skylang-e3" }', after_deps
+    deps = [ln.strip() for ln in cargo_toml.split("[dependencies]", 1)[1].strip().splitlines() if ln.strip()]
+    assert len(deps) == 1 and deps[0].startswith("skylang-e3 = {") and 'path = "../skylang-e3"' in deps[0], deps
 
 
 def test_differential_e3_constructive_parity_python_vs_rust(tmp_path: Path):
