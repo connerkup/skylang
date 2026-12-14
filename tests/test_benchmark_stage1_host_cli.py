@@ -193,6 +193,21 @@ def test_extra_args_cannot_change_isolation(tmp_path, shim):
     assert adapter.extra_args == ("--effort=high",)
 
 
+def test_codex_windows_sandbox_config_flag(tmp_path, monkeypatch):
+    work = tmp_path / "workspace"
+    tmp = tmp_path / "tmp"
+    work.mkdir()
+    tmp.mkdir()
+    monkeypatch.setattr(host_cli.sys, "platform", "win32")
+    win_args, _ = host_cli._driver_args("codex", work, tmp, None, (), "prompt")
+    idx = win_args.index("-c", win_args.index("-c") + 1)
+    assert win_args[idx:idx + 2] == ["-c", 'windows.sandbox="unelevated"']
+    assert win_args[-1] == "-"
+    monkeypatch.setattr(host_cli.sys, "platform", "linux")
+    linux_args, _ = host_cli._driver_args("codex", work, tmp, None, (), "prompt")
+    assert 'windows.sandbox="unelevated"' not in linux_args
+
+
 def test_clean_environment_and_external_arm_cache(tmp_path, monkeypatch):
     pg = tmp_path / "pg16" / "psql"
     monkeypatch.setattr(toolchain, "find_pg_bin", lambda name, **_: pg)

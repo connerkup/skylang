@@ -61,6 +61,8 @@ def _driver_args(driver: str, workspace: Path, temporary: Path, model: str | Non
             "-c", 'web_search="disabled"', "--output-schema", str(schema_file),
             "--output-last-message", str(temporary / "last-message.json"),
         ]
+        if sys.platform == "win32":
+            args.extend(["-c", 'windows.sandbox="unelevated"'])
         model_args = ["-m", model] if model else []
         return [*args, *model_args, *extra_args, "-"], prompt
     if driver == "claude":
