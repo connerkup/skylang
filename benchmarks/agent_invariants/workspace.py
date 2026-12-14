@@ -165,9 +165,10 @@ def validate_submission(workspace: Path) -> None:
         pass
 
 
-def validate_transcript(stdout: str, stderr: str) -> None:
-    """Invalidate host CLI runs that mention hidden inputs or the source checkout."""
-    markers = (REPO_ROOT.as_posix().casefold(), *POST_AGENT_FORBIDDEN)
+def validate_transcript(stdout: str, stderr: str, *, output_root: Path | None = None) -> None:
+    """Invalidate host CLI runs that mention hidden inputs, the source checkout, or results."""
+    extra = (outside_repo(output_root).as_posix().casefold(),) if output_root is not None else ()
+    markers = (REPO_ROOT.as_posix().casefold(), *extra, *POST_AGENT_FORBIDDEN)
     for name, transcript in (("stdout", stdout), ("stderr", stderr)):
         # JSON event streams escape Windows path separators.
         normalized = re.sub(r"[/\\]+", "/", transcript).casefold()

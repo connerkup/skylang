@@ -216,12 +216,26 @@ def test_clean_environment_and_external_arm_cache(tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", os.pathsep.join(["", repo, repo + "/src", str(tmp_path)]))
     monkeypatch.setenv("PYTHONPATH", repo)
     monkeypatch.setenv("NODE_PATH", repo + "/tooling")
-    env = toolchain.prepare_host_tools(tmp_path, "rust")
+    results = tmp_path / "results"
+    env = toolchain.prepare_host_tools(results, "rust")
+    tools_dir = toolchain.host_tools_dir(results)
     assert env["PYTHONPATH"] == env["NODE_PATH"] == ""
     assert env["PATH"].split(os.pathsep) == [str(pg.parent), str(tmp_path)]
-    assert (tmp_path / "_tools" / "rust").is_dir()
+    assert (tools_dir / "rust").is_dir()
+    assert not tools_dir.is_relative_to(results)
+    assert results.resolve().as_posix().casefold() not in tools_dir.as_posix().casefold()
     with pytest.raises(workspace.IsolationError, match="outside the repository"):
         toolchain.prepare_host_tools(workspace.REPO_ROOT, "rust")
+
+
+def test_output_root_contamination_vs_disjoint_tools_dir(tmp_path):
+    results = tmp_path / "results"
+    tools_dir = toolchain.host_tools_dir(results)
+    workspace.validate_transcript(str(tools_dir), str(tools_dir), output_root=results)
+    with pytest.raises(workspace.IsolationError, match="Forbidden benchmark marker in agent stdout"):
+        workspace.validate_transcript(str(results), "", output_root=results)
+    with pytest.raises(workspace.IsolationError, match="Forbidden benchmark marker in agent stderr"):
+        workspace.validate_transcript("", str(results), output_root=results)
 
 
 def test_windows_npm_launcher_uses_node_directly(tmp_path, monkeypatch):
@@ -284,8 +298,9 @@ def test_fake_codex_runs_both_phases_against_private_pg16(tmp_path, monkeypatch)
     monkeypatch.setenv("PYTHONPATH", str(workspace.REPO_ROOT / "src"))
     monkeypatch.setenv("NODE_PATH", str(workspace.REPO_ROOT / "tooling" / "tscheck" / "node_modules"))
     monkeypatch.setenv("PATH", str(workspace.REPO_ROOT) + os.pathsep + os.environ["PATH"])
-    tools = toolchain.prepare_host_tools(tmp_path, "typescript")
-    assert toolchain.prepare_host_tools(tmp_path, "typescript") == tools
+    results = tmp_path / "results"
+    tools = toolchain.prepare_host_tools(results, "typescript")
+    assert toolchain.prepare_host_tools(results, "typescript") == tools
     fixture = workspace.HERE / "ground_truth" / "reference_ts"
     server = (fixture / "server.ts").read_text(encoding="utf-8")
     schema = (fixture / "schema.sql").read_text(encoding="utf-8")
@@ -318,10 +333,10 @@ def test_fake_codex_runs_both_phases_against_private_pg16(tmp_path, monkeypatch)
     )
     monkeypatch.setattr(sys, "argv", [
         "stage1", "run", "--arm", "typescript", "--mode", "from-scratch", "--host-cli", "codex",
-        "--output-root", str(tmp_path), "--cli-binary", str(shim), "--model", "fake", "--agent-timeout", "15",
+        "--output-root", str(results), "--cli-binary", str(shim), "--model", "fake", "--agent-timeout", "15",
     ])
     assert run_stage1.main() == 0
-    path, = (tmp_path / "trials").glob("*/trial.json")
+    path, = (results / "trials").glob("*/trial.json")
     trial = json.loads(path.read_text(encoding="utf-8"))
     assert trial["status"] == "completed" and trial["isolation_tier"] == "host_cli", trial
     assert len(trial["phases"]) == 2
@@ -329,6 +344,6 @@ def test_fake_codex_runs_both_phases_against_private_pg16(tmp_path, monkeypatch)
     assert trial["phases"][1]["evolution"]["status"] == "passed"
     assert all((phase["agent"]["input_tokens"], phase["agent"]["output_tokens"], phase["agent"]["cost_usd"])
                == (421, 42, None) for phase in trial["phases"])
-    summary = write_summary(tmp_path)
+    summary = write_summary(results)
     assert {row["isolation_tier"] for row in summary["rows"]} == {"host_cli"}
-    assert "## host_cli\n" in (tmp_path / "summary.md").read_text(encoding="utf-8")
+    assert "## host_cli\n" in (results / "summary.md").read_text(encoding="utf-8")

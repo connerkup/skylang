@@ -19,7 +19,7 @@ from .oracle.suite import PROBES, run_oracle, seed_phase1_for_evolution, verify_
 from .pg_harness import EphemeralPostgres
 from .results import ESCAPE_CLASSES, quarantine, write_json, write_summary
 from .service import Service
-from .toolchain import build_toolchain, prepare_host_tools
+from .toolchain import build_toolchain, host_tools_dir, prepare_host_tools
 from .workspace import (
     ARMS, MODES, REPO_ROOT, inject_phase2, outside_repo, phase1_workspace, validate_submission, validate_transcript,
 )
@@ -52,7 +52,7 @@ def _evolution_step(check, *args):
 
 
 def _exercise(adapter: AgentAdapter, service: Service, pg: EphemeralPostgres, workspace: Path,
-              trial: dict, artifact: Path) -> None:
+              trial: dict, artifact: Path, *, output_root: Path | None = None) -> None:
     with pg.fresh_database() as evolution_db:
         seed = None
         for phase in (1, 2):
@@ -67,7 +67,7 @@ def _exercise(adapter: AgentAdapter, service: Service, pg: EphemeralPostgres, wo
                 agent = adapter.invoke(request)
                 report["agent"] = {**asdict(agent), "wall_seconds": time.monotonic() - agent_start}
                 if trial["isolation_tier"] == "host_cli":
-                    validate_transcript(agent.stdout, agent.stderr)
+                    validate_transcript(agent.stdout, agent.stderr, output_root=output_root)
                 validate_submission(workspace)
                 if agent.error is not None:
                     raise RuntimeError(agent.error)
@@ -133,7 +133,7 @@ def run_trial(*, output_root: Path, arm: str, mode: str, model: dict, adapter: A
             else:
                 pg = EphemeralPostgres(secure=service.sandbox is not None)
             with pg:
-                _exercise(adapter, service, pg, workspace, trial, artifact)
+                _exercise(adapter, service, pg, workspace, trial, artifact, output_root=output_root)
         trial["status"] = "completed"
         trial["by_escape_class"] = _class_counts([probe for phase in trial["phases"] for probe in phase["probes"]])
     except Exception as error:
@@ -184,7 +184,7 @@ def main() -> int:
         return 0
     if args.action == "prepare-tools":
         prepare_host_tools(args.output_root, args.arm)
-        print(outside_repo(args.output_root / "_tools" / args.arm))
+        print(outside_repo(host_tools_dir(args.output_root) / args.arm))
         return 0
 
     service = None

@@ -158,10 +158,11 @@ done
 
 For Claude on Linux, install its Bash sandbox prerequisites (`bubblewrap` and `socat`). On native
 Windows, Claude uses its permission mode, and Codex runs with `-c windows.sandbox="unelevated"`
-under `--ignore-user-config` (PostgreSQL `initdb` cannot create a nested restricted token inside
-that sandbox). Run the Linux instructions in WSL2 for Claude's Bash sandbox or local PG16
-self-tests under Codex. Use an Antigravity CLI version and account that support sandboxed `auto`
-mode. See the [Codex CLI reference](https://learn.chatgpt.com/docs/cli/reference),
+under `--ignore-user-config` (PostgreSQL `initdb` prints a restricted-token warning before
+initializing and starting PG16 cleanly). `prepare-tools` caches runtimes in a sibling
+`stage1-tools-<results-name>` directory outside `--output-root` so agents cannot see `trials/` or
+`quarantine/`. Run the Linux instructions in WSL2 for Claude's Bash sandbox. Use an Antigravity CLI
+version and account that support sandboxed `auto` mode. See the [Codex CLI reference](https://learn.chatgpt.com/docs/cli/reference),
 [Claude sandbox setup](https://code.claude.com/docs/en/sandboxing), and
 [Antigravity CLI reference](https://antigravity.google/docs/cli/reference/).
 

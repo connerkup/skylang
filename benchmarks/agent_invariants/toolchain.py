@@ -164,11 +164,22 @@ def _node_manifest(arm: str) -> dict:
             "dependencies": dependencies, "devDependencies": starter["devDependencies"]}
 
 
+def host_tools_dir(output_root: Path) -> Path:
+    """Keep provisioned host toolchains outside the results root."""
+    root = outside_repo(output_root)
+    if not root.name or root == root.parent:
+        raise ValueError(f"Output root must be a named directory: {root}")
+    tools = outside_repo(root.parent / f"stage1-tools-{root.name}")
+    if tools.is_relative_to(root) or root.is_relative_to(tools):
+        raise ValueError(f"Toolchain cache overlaps output root: {tools}")
+    return tools
+
+
 def prepare_host_tools(output_root: Path, arm: str) -> dict[str, str]:
     """Provision and reuse the selected arm's standalone tools outside the checkout."""
     if arm not in ARMS:
         raise ValueError(f"Unknown arm: {arm}")
-    root = outside_repo(outside_repo(output_root) / "_tools" / arm)
+    root = outside_repo(host_tools_dir(output_root) / arm)
     root.mkdir(parents=True, exist_ok=True)
     path = os.pathsep.join(_external_paths(os.environ.get("PATH", os.defpath)))
     psql = find_pg_bin("psql", search_path=path)
