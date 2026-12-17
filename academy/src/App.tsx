@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { CodeEditor } from "./components/CodeEditor";
+import { DemoWorkspace } from "./components/DemoWorkspace";
 import { ForgeClayInspector } from "./components/ForgeClayInspector";
 import { InspectorPane } from "./components/InspectorPane";
 import { LessonPane } from "./components/LessonPane";
@@ -31,7 +32,25 @@ const EMPTY_LOOM_ANALYSIS: WasmAnalysisResult = {
 };
 
 export function App() {
-  const [mode, setMode] = useState<"learn" | "sandbox">("learn");
+  const [completedIds, setCompletedIds] = useState<Set<string>>(() => {
+    try {
+      const raw = localStorage.getItem(LS_PROGRESS_KEY);
+      return raw ? new Set(JSON.parse(raw) as string[]) : new Set();
+    } catch {
+      return new Set();
+    }
+  });
+
+  const [mode, setMode] = useState<"demo" | "learn" | "sandbox">(() => {
+    if (typeof window !== "undefined") {
+      const params = new URLSearchParams(window.location.search);
+      const q = params.get("mode");
+      if (q === "learn" || q === "sandbox" || q === "demo") return q;
+      if (window.location.pathname.startsWith("/demo")) return "demo";
+    }
+    return completedIds.size === 0 ? "demo" : "learn";
+  });
+  const [demoElapsedMs, setDemoElapsedMs] = useState<number | null>(null);
   const [sandboxLang, setSandboxLang] = useState<SandboxLang>("loom");
   const [lessonIdx, setLessonIdx] = useState(0);
   const [sandboxId, setSandboxId] = useState(SANDBOX_TEMPLATES[0].id);
@@ -46,15 +65,6 @@ export function App() {
   const [liveRunTested, setLiveRunTested] = useState(false);
   const [focusLine, setFocusLine] = useState<number | null>(null);
   const [copied, setCopied] = useState(false);
-
-  const [completedIds, setCompletedIds] = useState<Set<string>>(() => {
-    try {
-      const raw = localStorage.getItem(LS_PROGRESS_KEY);
-      return raw ? new Set(JSON.parse(raw) as string[]) : new Set();
-    } catch {
-      return new Set();
-    }
-  });
 
   const [theme, setTheme] = useState<"dark" | "light">(() => {
     try {
@@ -104,11 +114,12 @@ export function App() {
 
   // Debounced live verification on edit
   useEffect(() => {
+    if (mode === "demo") return;
     const timer = setTimeout(() => {
       void runVerify(source, activeLang);
     }, 90);
     return () => clearTimeout(timer);
-  }, [source, activeLang, runVerify]);
+  }, [mode, source, activeLang, runVerify]);
 
   // Mark lesson complete automatically when all checks pass
   useEffect(() => {
@@ -169,7 +180,7 @@ export function App() {
     return SANDBOX_TEMPLATES;
   }
 
-  function handleModeChange(next: "learn" | "sandbox") {
+  function handleModeChange(next: "demo" | "learn" | "sandbox") {
     setMode(next);
     setFocusLine(null);
     setHoverInfo(null);
@@ -177,7 +188,7 @@ export function App() {
       setSource(currentLesson.starterCode);
       setTamperTested(false);
       setLiveRunTested(false);
-    } else {
+    } else if (next === "sandbox") {
       const list = templatesFor(sandboxLang);
       const tpl = list.find((t) => t.id === sandboxId) ?? list[0];
       setSandboxId(tpl.id);
@@ -220,11 +231,13 @@ export function App() {
   }
 
   const activeElapsedMs =
-    activeLang === "forge"
-      ? (forgeAnalysis?.elapsed_ms ?? null)
-      : activeLang === "clay"
-        ? (clayAnalysis?.elapsed_ms ?? null)
-        : (analysis?.elapsed_ms ?? null);
+    mode === "demo"
+      ? demoElapsedMs
+      : activeLang === "forge"
+        ? (forgeAnalysis?.elapsed_ms ?? null)
+        : activeLang === "clay"
+          ? (clayAnalysis?.elapsed_ms ?? null)
+          : (analysis?.elapsed_ms ?? null);
 
   return (
     <div className="app-shell">
@@ -241,6 +254,14 @@ export function App() {
         wasmReady={wasmReady}
       />
 
+      {mode === "demo" ? (
+        <DemoWorkspace
+          onOpenGuidedPath={() => handleModeChange("learn")}
+          onOpenSandbox={() => handleModeChange("sandbox")}
+          onElapsedMsChange={setDemoElapsedMs}
+          onWasmReadyChange={setWasmReady}
+        />
+      ) : (
       <main className={`workspace ${mode === "sandbox" ? "workspace-sandbox" : ""}`}>
         {mode === "learn" && (
           <LessonPane
@@ -355,6 +376,7 @@ export function App() {
           />
         )}
       </main>
+      )}
 
       <SyllabusDrawer
         open={syllabusOpen}
