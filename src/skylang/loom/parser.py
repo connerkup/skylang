@@ -1555,6 +1555,32 @@ def _excerpt(source: str, span: SourceSpan, radius: int = 40) -> str:
     return source[left:right].replace("\n", "\\n")
 
 
+def _syntax_hint(source: str, span: SourceSpan) -> str:
+    import re
+
+    lines = source.splitlines()
+    if not (1 <= span.line <= len(lines)):
+        return ""
+    line = lines[span.line - 1].strip()
+    if re.search(r"\.(is_none|is_some|unwrap|len)\s*\(", line):
+        return (
+            "; hint: use Loom property access (.isNone, .isSome, .unwrap, .length), "
+            "unwrapOr(opt, default), or str.len(s)"
+        )
+    if re.search(r"[\)\]]\.[A-Za-z_]", line):
+        return "; hint: bind intermediate expressions with 'let tmp = ...' before accessing '.field'"
+    m = re.match(r"^([a-z_][A-Za-z0-9_]*)\s*([+\-]?=)\s*(.+)$", line)
+    if m:
+        rhs = m.group(3).strip()
+        is_ctor_or_lookup = bool(
+            re.match(r"^[A-Z][A-Za-z0-9_]*\s*\(", rhs)
+            or re.match(r"^[A-Za-z_][A-Za-z0-9_]*\.(get|where)\s*\(", rhs)
+        )
+        if not is_ctor_or_lookup:
+            return "; hint: declare new locals with 'let x = ...' and reassign locals with 'set x = ...'"
+    return ""
+
+
 def _raise_parse_error(exc: Exception, source: str) -> None:
     if isinstance(exc, VisitError):
         exc = exc.orig_exc
@@ -1563,8 +1589,10 @@ def _raise_parse_error(exc: Exception, source: str) -> None:
     if isinstance(exc, (UnexpectedToken, UnexpectedCharacters, UnexpectedEOF)):
         span = _span_from_error(exc, source)
         expected = sorted(str(item) for item in getattr(exc, "expected", []) or [])
+        base_msg = str(exc).split("\n", 1)[0]
+        hint = _syntax_hint(source, span)
         raise ParseError(
-            str(exc).split("\n", 1)[0],
+            f"{base_msg}{hint}",
             span=span,
             expected=expected,
             excerpt=_excerpt(source, span),

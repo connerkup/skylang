@@ -502,7 +502,10 @@ def _expression_type(
                         f"forge call {expr.function} param {param.name}: expected {param.type_name}, got {arg_t}"
                     )
             return sig.return_type
-        raise TransitionLoweringError(f"unsupported expression call {expr.function}")
+        hint = ""
+        if expr.function.endswith((".is_none", ".is_some", ".unwrap", ".unwrap_or", ".len", ".length")):
+            hint = "; hint: use Loom property access (.isNone, .isSome, .unwrap, .length), unwrapOr(opt, default), or str.len(s)"
+        raise TransitionLoweringError(f"unsupported expression call {expr.function}{hint}")
     if isinstance(expr, MatchExpr):
         if not expr.arms:
             raise TransitionLoweringError("empty match expression")
@@ -835,7 +838,8 @@ def _lower_system_execs(system: System, *, is_query: bool) -> List[Transition]:
                 elif isinstance(operation, WhereStatement):
                     if in_branch or in_loop:
                         raise TransitionLoweringError(
-                            f"{contract.name}: store where query is not allowed inside control flow blocks"
+                            f"{contract.name}: store where query is not allowed inside control flow blocks; "
+                            "hint: move Db.where(...) to the top level of the contract or query body"
                         )
                     store = stores.get(operation.store)
                     entity = entities.get(operation.entity)
@@ -950,7 +954,9 @@ def _lower_system_execs(system: System, *, is_query: bool) -> List[Transition]:
                 elif isinstance(operation, SetStatement):
                     if operation.target not in locals_set:
                         raise TransitionLoweringError(
-                            f"{contract.name}: set requires a declared local binding, got {operation.target!r}"
+                            f"{contract.name}: set requires a declared local binding, got {operation.target!r}; "
+                            "hint: declare locals with 'let x = ...' before 'set x = ...', "
+                            "or mutate entity fields directly as 'row.field = ...'"
                         )
                     target_type = scope[operation.target]
                     value_type = _expression_type(
@@ -1160,7 +1166,8 @@ def _lower_system_execs(system: System, *, is_query: bool) -> List[Transition]:
                 elif isinstance(operation, ConstructStatement):
                     if in_branch or in_loop:
                         raise TransitionLoweringError(
-                            f"{contract.name}: entity construction is not allowed inside control flow blocks"
+                            f"{contract.name}: entity construction is not allowed inside control flow blocks; "
+                            "hint: construct entities at the top level of the contract body"
                         )
                     entity = entities.get(operation.entity)
                     if entity is None:
@@ -1211,7 +1218,8 @@ def _lower_system_execs(system: System, *, is_query: bool) -> List[Transition]:
                 elif isinstance(operation, SaveStatement):
                     if in_branch or in_loop:
                         raise TransitionLoweringError(
-                            f"{contract.name}: store save is not allowed inside control flow blocks"
+                            f"{contract.name}: store save is not allowed inside control flow blocks; "
+                            "hint: move Db.save(...) to the top level of the contract body after the if/else or loop"
                         )
                     store = stores.get(operation.store)
                     if store is None:
@@ -1237,7 +1245,8 @@ def _lower_system_execs(system: System, *, is_query: bool) -> List[Transition]:
                 elif isinstance(operation, EmitStatement):
                     if in_branch or in_loop:
                         raise TransitionLoweringError(
-                            f"{contract.name}: stream emit is not allowed inside control flow blocks"
+                            f"{contract.name}: stream emit is not allowed inside control flow blocks; "
+                            "hint: move stream emit to the top level of the contract body"
                         )
                     stream = streams.get(operation.stream)
                     binding = _name(operation.value, "emit")
