@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -502,3 +503,84 @@ system GhostEmit:
         d["code"] == "LXS001" and "cannot mutate binding v after save" in d["message"]
         for d in result.diagnostics
     )
+
+
+def test_entity_enum_domain_axiom_proves_three_state_transition():
+    source = """
+system EnumTransition:
+  entity Account:
+    id: UUID
+    status: Enum(Active, Restricted, Frozen)
+    transitions status:
+      Active -> Restricted | Frozen
+      Restricted -> Active | Frozen
+    invariant init on create: status == Active
+  store Db: Relational<Account>
+  contract FreezeAccount(req_id: UUID, aid: UUID):
+    guarantee: Atomic, ExactlyOnce
+    idempotency: req_id
+    acc = Db.get(Account, aid) else "NF"
+    require acc.status != Frozen else "ALREADY_FROZEN"
+    acc.status = Frozen
+    Db.save(acc)
+"""
+    result = compile_source(source, run_surfaces=False, use_cache=False)
+    assert not result.halted, result.diagnostics
+    assert all(ob.status == "unsat" for ob in result.verify.obligations)
+
+
+def test_cli_check_prints_failed_obligation_and_counterexample(tmp_path):
+    bad = tmp_path / "bad_check.lx"
+    bad.write_text(
+        """
+system CliFail:
+  entity Wallet:
+    id: UUID
+    balance: Int
+    invariant non_neg: balance >= 0
+  store Db: Relational<Wallet>
+  contract Drain(req_id: UUID, wid: UUID, amt: Int):
+    guarantee: Atomic, ExactlyOnce
+    idempotency: req_id
+    require amt >= 1 else "BAD_AMT"
+    w = Db.get(Wallet, wid) else "NF"
+    w.balance = w.balance - amt
+    Db.save(w)
+""",
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        [sys.executable, "-m", "skylang.cli", "check", str(bad)],
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 2
+    assert "FAILED Drain [Wallet.non_neg]" in proc.stdout
+    assert "counterexample={" in proc.stdout
+
+
+def test_update_policy_with_arithmetic_on_row_and_old_row():
+    source = """
+system PolicyArith:
+  principal Operator:
+    id: UUID
+    role: Enum(Staff, Admin)
+  entity Account:
+    id: UUID
+    balance: Int
+    invariant bounds: balance >= 0 && balance <= 100000000
+  store Db: Relational<Account>
+  policy large_debit on update Account: row.balance + 5000 > old(row.balance) || actor.role == Admin
+  contract Debit(req_id: UUID, actor: Operator, aid: UUID, amt: Int):
+    guarantee: Atomic, ExactlyOnce
+    idempotency: req_id
+    require amt >= 1 && amt <= 100000000 else "BAD"
+    require amt < 5000 || actor.role == Admin else "ADMIN_ONLY"
+    a = Db.get(Account, aid) else "NF"
+    require a.balance >= amt else "INSUFFICIENT"
+    a.balance = a.balance - amt
+    Db.save(a)
+"""
+    res = compile_source(source, run_surfaces=False, use_cache=False)
+    assert not res.halted, res.diagnostics
+    assert all(ob.status == "unsat" for ob in res.verify.obligations)

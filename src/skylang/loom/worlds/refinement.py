@@ -232,6 +232,7 @@ def _verify_refinement_impl(
                     principals=impl_princs,
                     entities=impl_ents,
                     refinements=impl_refs,
+                    type_args=f.type_args,
                 )
                 impl_syms[f.name] = sym
                 impl_prems.extend(prems)
