@@ -116,7 +116,12 @@ DOMAIN_MUTATIONS = [
     ("18_drop_unused_credit_settlepartial", "acct.balance += unused", "// forgot unused credit", 0),
     ("19_drop_fee_refund_voidhold", "acct.balance += (h.amount + h.fee)", "acct.balance += h.amount", 0),
     ("20_drop_reason_len_supportvoid", 'require str.len(reason) >= 1 && str.len(reason) <= 500 else "BAD_REASON"', "// dropped reason check", 0),
-    ("21_drop_settled_guard_refund", 'require h.status == Settled else "NOT_SETTLED"', "// dropped settled guard", 0),
+    (
+        "21_drop_settled_guard_refund",
+        'require h.status == Settled else "NOT_SETTLED"\n    require h.refunded_amount + refund_amount <= h.settled_amount else "OVER_REFUND"',
+        'require h.refunded_amount + refund_amount <= h.amount else "OVER_REFUND"',
+        0,
+    ),
     ("22_refund_fee_in_refundtransfer", "acct.balance += refund_amount", "acct.balance += (refund_amount + h.fee)", 0),
     ("23_drop_reserved_dec_approve", "acct.daily_reserved -= h.amount", "// forgot daily_reserved decrement", 0),
     ("24_drop_tenant_getaccount", "row.id == account_id && row.org_id == actor.org_id", "row.id == account_id", 0),
