@@ -283,7 +283,7 @@ def test_persistent_proof_cache_reused_across_cli_subprocesses(tmp_path: Path, m
     after_files = {p.relative_to(proj).as_posix() for p in proj.rglob("*") if p.is_file()}
     assert after_files == before_files
 
-    # Build in a third subprocess reuses the cache and emits a valid native-checked cert
+    # Build in a third subprocess reuses the cache and emits a valid cert
     out_dir = tmp_path / "dist_out"
     rb = subprocess.run(
         [sys.executable, "-m", "skylang.cli", "build", str(proj), "--out", str(out_dir)],
@@ -291,10 +291,19 @@ def test_persistent_proof_cache_reused_across_cli_subprocesses(tmp_path: Path, m
     )
     assert rb.returncode == 0, rb.stdout + rb.stderr
     rv = subprocess.run(
-        [sys.executable, "-m", "skylang.cli", "verify-cert", str(out_dir / "proof_cert.json"), "--native", "--source", str(proj)],
+        [sys.executable, "-m", "skylang.cli", "verify-cert", str(out_dir / "proof_cert.json"), "--source", str(proj)],
         capture_output=True, text=True, env=env, check=False,
     )
     assert rv.returncode == 0, rv.stdout + rv.stderr
+
+    from skylang.cli import _find_native_binary
+
+    if _find_native_binary("skylang-verify") is not None:
+        rv_native = subprocess.run(
+            [sys.executable, "-m", "skylang.cli", "verify-cert", str(out_dir / "proof_cert.json"), "--native", "--source", str(proj)],
+            capture_output=True, text=True, env=env, check=False,
+        )
+        assert rv_native.returncode == 0, rv_native.stdout + rv_native.stderr
 
     # clear_proof_cache clears both memory and disk cache files
     assert list(cache_dir.glob("skylang_proof_cache_*.json"))
