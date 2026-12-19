@@ -225,6 +225,7 @@ export function requirePrincipalMiddleware(
   const specs: PrincipalFieldSpec[] = requiredFields.map((item) =>
     typeof item === "string" ? { name: item, type: "String" } : item
   );
+  const hasExplicitSub = specs.some((s) => s.name === "sub");
   return (req, res, next) => {
     const authHdr = req.headers.authorization;
     if (typeof authHdr !== "string" || !authHdr.startsWith("Bearer ")) {
@@ -242,7 +243,11 @@ export function requirePrincipalMiddleware(
     }
     const sanitized: Record<string, unknown> = {};
     for (const spec of specs) {
-      const val = claims[spec.name];
+      const rawVal = claims[spec.name];
+      const val =
+        (rawVal === undefined || rawVal === null) && spec.name === "id" && !hasExplicitSub
+          ? claims.sub
+          : rawVal;
       if (!validatePrincipalField(val, spec)) {
         return res.status(401).json({ error: "UNAUTHORIZED" });
       }

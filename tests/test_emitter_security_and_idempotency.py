@@ -262,9 +262,45 @@ async function main() {
     });
     if (crossReplay.status !== 409) throw new Error("cross-actor request_id reuse did not return 409: " + crossReplay.status);
 
+    // RFC 7519 JWT sub fallback: when Principal declares id and token omits id (no explicit sub field), fall back to sub
+    const tokSubOnly = signJwtHs256({ sub: userA, org_id: orgA, role: "Admin" }, secret);
+    const reqIdSub = "66666666-6666-4666-8666-666666666666";
+    const vaultSub = "77777777-7777-4777-8777-777777777777";
+    const subCreateRes = await fetch(`${baseUrl}/createvault`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${tokSubOnly}` },
+      body: JSON.stringify({ request_id: reqIdSub, vault_id: vaultSub, balance: 250 }),
+    });
+    if (subCreateRes.status !== 200) throw new Error("sub fallback create failed: " + subCreateRes.status);
+    const subGetRes = await fetch(`${baseUrl}/getvault?vault_id=${vaultSub}`, {
+      headers: { authorization: `Bearer ${tokSubOnly}` },
+    });
+    const subGetRows = await subGetRes.json();
+    if (subGetRes.status !== 200 || !Array.isArray(subGetRows) || subGetRows.length !== 1) {
+      throw new Error("sub fallback get failed: " + JSON.stringify(subGetRows));
+    }
+    const subReplaySameActor = await fetch(`${baseUrl}/createvault`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${tokA1}` },
+      body: JSON.stringify({ request_id: reqIdSub, vault_id: vaultSub, balance: 250 }),
+    });
+    if (subReplaySameActor.status !== 200) {
+      throw new Error("sub fallback did not bind actor.id === userA: " + subReplaySameActor.status);
+    }
+    const subReplayOtherActor = await fetch(`${baseUrl}/createvault`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${tokB}` },
+      body: JSON.stringify({ request_id: reqIdSub, vault_id: vaultSub, balance: 250 }),
+    });
+    if (subReplayOtherActor.status !== 409) {
+      throw new Error("sub fallback allowed cross-actor replay: " + subReplayOtherActor.status);
+    }
+
     // P1-3: Malformed claims, bad enum role, non-numeric exp, alg=none -> all 401
     const badTokens = [
       signRawJwt({ alg: "HS256", typ: "JWT" }, { id: "not-a-uuid", org_id: orgA, role: "Admin" }, secret),
+      signRawJwt({ alg: "HS256", typ: "JWT" }, { sub: "not-a-uuid", org_id: orgA, role: "Admin" }, secret),
+      signRawJwt({ alg: "HS256", typ: "JWT" }, { id: "not-a-uuid", sub: userA, org_id: orgA, role: "Admin" }, secret),
       signRawJwt({ alg: "HS256", typ: "JWT" }, { id: userA, org_id: orgA, role: "SuperGod" }, secret),
       signRawJwt({ alg: "HS256", typ: "JWT" }, { id: userA, role: "Admin" }, secret),
       signRawJwt({ alg: "HS256", typ: "JWT" }, { ...adminA, exp: "1" }, secret),
