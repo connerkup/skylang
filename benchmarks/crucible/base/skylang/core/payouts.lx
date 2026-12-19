@@ -1,0 +1,117 @@
+system ClearLedger {
+  contract InitiatePayout(
+    request_id: UUID,
+    actor: Operator,
+    payout_id: UUID,
+    account_id: UUID,
+    beneficiary_id: UUID,
+    amount: Int,
+    expedited: Bool
+  ) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: request_id
+    onExecute {
+      ensure amount >= 100 && amount <= 500000000 else reject("BAD_AMOUNT")
+      ensure account_id != beneficiary_id else reject("ALIAS_ERROR")
+
+      acc = Db.get(Account, account_id) else reject("NOT_FOUND")
+      ben = Db.get(Account, beneficiary_id) else reject("NOT_FOUND")
+      ensure acc.tenant_id == actor.tenant_id && ben.tenant_id == actor.tenant_id else reject("FORBIDDEN")
+      ensure acc.status != Frozen && ben.status != Frozen else reject("FROZEN")
+
+      let fee = 250
+      if expedited {
+        set fee = 250 + (amount * 40) / 10000
+      } else {
+        if acc.tier == Enterprise {
+          set fee = 0
+        }
+      }
+
+      let total_debit = amount + fee
+      ensure acc.balance >= total_debit else reject("INSUFFICIENT_BALANCE")
+
+      acc.balance = acc.balance - total_debit
+      acc.daily_outflow = acc.daily_outflow + total_debit
+      acc.payout_hold = acc.payout_hold + amount
+      pay = PayoutRequest(
+        id: payout_id,
+        tenant_id: actor.tenant_id,
+        account_id: account_id,
+        beneficiary_id: beneficiary_id,
+        initiator_id: actor.id,
+        amount: amount,
+        fee_charged: fee,
+        expedited: expedited,
+        under_review: false,
+        status: Pending
+      )
+      Db.save(acc, pay)
+    }
+  }
+
+  contract FlagPayoutReview(
+    request_id: UUID,
+    actor: Operator,
+    payout_id: UUID
+  ) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: request_id
+    onExecute {
+      ensure actor.role == Supervisor || actor.role == Admin else reject("FORBIDDEN")
+      pay = Db.get(PayoutRequest, payout_id) else reject("NOT_FOUND")
+      ensure pay.tenant_id == actor.tenant_id else reject("FORBIDDEN")
+      ensure pay.status == Pending else reject("NOT_PENDING")
+      pay.under_review = true
+      Db.save(pay)
+    }
+  }
+
+  contract ApprovePayout(
+    request_id: UUID,
+    actor: Operator,
+    payout_id: UUID
+  ) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: request_id
+    onExecute {
+      ensure actor.role == Supervisor || actor.role == Admin else reject("FORBIDDEN")
+      pay = Db.get(PayoutRequest, payout_id) else reject("NOT_FOUND")
+      ensure pay.tenant_id == actor.tenant_id else reject("FORBIDDEN")
+      ensure pay.status == Pending else reject("NOT_PENDING")
+
+      owner = Db.get(Account, pay.account_id) else reject("NOT_FOUND")
+      ben = Db.get(Account, pay.beneficiary_id) else reject("NOT_FOUND")
+      ensure owner.tenant_id == actor.tenant_id && ben.tenant_id == actor.tenant_id else reject("FORBIDDEN")
+      ensure owner.status != Frozen && ben.status != Frozen else reject("FROZEN")
+
+      owner.payout_hold = owner.payout_hold - pay.amount
+      ben.balance = ben.balance + pay.amount
+      pay.status = Approved
+      Db.save(owner, ben, pay)
+    }
+  }
+
+  contract VoidPayout(
+    request_id: UUID,
+    actor: Operator,
+    payout_id: UUID
+  ) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: request_id
+    onExecute {
+      pay = Db.get(PayoutRequest, payout_id) else reject("NOT_FOUND")
+      ensure pay.tenant_id == actor.tenant_id else reject("FORBIDDEN")
+      ensure pay.status == Pending else reject("NOT_PENDING")
+
+      owner = Db.get(Account, pay.account_id) else reject("NOT_FOUND")
+      ensure owner.tenant_id == actor.tenant_id else reject("FORBIDDEN")
+      ensure owner.status != Frozen else reject("FROZEN")
+
+      owner.payout_hold = owner.payout_hold - pay.amount
+      owner.balance = owner.balance + pay.amount
+      pay.status = Voided
+      Db.save(owner, pay)
+    }
+  }
+}

@@ -1,0 +1,367 @@
+system ClearLedger {
+  contract CreateAccount(
+    request_id: UUID,
+    actor: Operator,
+    account_id: UUID,
+    initial_balance: Int,
+    initial_max_outflow: Int,
+    tier: Enum(Standard, Growth, Enterprise)
+  ) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: request_id
+    onExecute {
+      ensure initial_balance >= 0 && initial_balance <= 2000000000 else reject("BAD_BALANCE")
+      ensure initial_max_outflow >= 0 && initial_max_outflow <= 1000000000 else reject("BAD_CAP")
+      acc = Account(
+        id: account_id,
+        tenant_id: actor.tenant_id,
+        status: Active,
+        tier: tier,
+        balance: initial_balance,
+        escrow_locked: 0,
+        reserve_floor: 0,
+        daily_outflow: 0,
+        max_daily_outflow: initial_max_outflow,
+        override_cap: none
+      )
+      Db.save(acc)
+    }
+  }
+
+  contract ConfigureGovernance(
+    request_id: UUID,
+    actor: Operator,
+    account_id: UUID,
+    new_status: Enum(Active, Restricted, Frozen),
+    new_tier: Enum(Standard, Growth, Enterprise),
+    new_reserve_floor: Int,
+    new_max_outflow: Int,
+    set_override: Bool,
+    clear_override: Bool,
+    override_value: Int
+  ) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: request_id
+    onExecute {
+      ensure actor.role == Supervisor || actor.role == Admin else reject("FORBIDDEN")
+      ensure !(set_override && clear_override) else reject("CONFLICTING_OVERRIDE_FLAGS")
+      ensure new_reserve_floor >= 0 && new_reserve_floor <= 2000000000 else reject("BAD_FLOOR")
+      ensure new_max_outflow >= 0 && new_max_outflow <= 1000000000 else reject("BAD_CAP")
+      ensure !set_override || (override_value >= 0 && override_value <= 1000000000) else reject("BAD_OVERRIDE")
+      acc = Db.get(Account, account_id) else reject("NOT_FOUND")
+      ensure acc.tenant_id == actor.tenant_id else reject("FORBIDDEN")
+      ensure acc.status != Frozen else reject("FROZEN")
+      ensure new_reserve_floor <= acc.balance else reject("FLOOR_ABOVE_BALANCE")
+      ensure acc.status != Restricted || new_status != Active || actor.role == Admin else reject("ADMIN_ONLY")
+      ensure new_status == Frozen || acc.daily_outflow <= new_max_outflow else reject("CAP_BELOW_OUTFLOW")
+      let next_override: Optional<Int> = acc.override_cap
+      if set_override {
+        set next_override = some(override_value)
+      } else {
+        if clear_override {
+          set next_override = none
+        }
+      }
+      acc.status = new_status
+      acc.tier = new_tier
+      acc.reserve_floor = new_reserve_floor
+      acc.max_daily_outflow = new_max_outflow
+      acc.override_cap = next_override
+      Db.save(acc)
+    }
+  }
+
+  contract HighVolumeNetting(
+    request_id: UUID,
+    actor: Operator,
+    account_id: UUID,
+    gross_in: Int,
+    gross_out: Int,
+    apply_fx_surcharge: Bool,
+    apply_rebate: Bool,
+    rebate_cents: Int
+  ) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: request_id
+    onExecute {
+      ensure gross_in >= 0 && gross_in <= 1500000000 else reject("BAD_GROSS_IN")
+      ensure gross_out >= 0 && gross_out <= 1500000000 else reject("BAD_GROSS_OUT")
+      ensure rebate_cents >= 0 && rebate_cents <= 50000000 else reject("BAD_REBATE")
+      acc = Db.get(Account, account_id) else reject("NOT_FOUND")
+      ensure acc.tenant_id == actor.tenant_id else reject("FORBIDDEN")
+      ensure acc.status != Frozen else reject("FROZEN")
+      let fx_surcharge = 0
+      if apply_fx_surcharge {
+        set fx_surcharge = (gross_out * 150) / 10000
+      }
+      let eff_rebate = 0
+      if apply_rebate {
+        set eff_rebate = rebate_cents
+      }
+      let total_in = gross_in + eff_rebate
+      let total_out = gross_out + fx_surcharge
+      if gross_in < gross_out {
+        ensure acc.status != Restricted || actor.role == Admin else reject("RESTRICTED_HOLD")
+        ensure acc.balance - (gross_out - gross_in) >= acc.reserve_floor else reject("BELOW_RESERVE_FLOOR")
+      }
+      acc.balance = acc.balance + total_in - total_out
+      Db.save(acc)
+    }
+  }
+
+  contract CaptureSplitSettlement(
+    request_id: UUID,
+    actor: Operator,
+    batch_id: UUID,
+    payer_id: UUID,
+    primary_payee_id: UUID,
+    secondary_payee_id: UUID,
+    fee_account_id: UUID,
+    gross_amount: Int,
+    waive_fee: Bool
+  ) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: request_id
+    onExecute {
+      ensure gross_amount >= 1 && gross_amount <= 500000000 else reject("BAD_AMOUNT")
+      ensure payer_id != primary_payee_id else reject("ALIAS_ERROR")
+      payer = Db.get(Account, payer_id) else reject("NOT_FOUND")
+      pri = Db.get(Account, primary_payee_id) else reject("NOT_FOUND")
+      sec = Db.get(Account, secondary_payee_id) else reject("NOT_FOUND")
+      fee_acc = Db.get(Account, fee_account_id) else reject("NOT_FOUND")
+      ensure payer.tenant_id == actor.tenant_id && pri.tenant_id == actor.tenant_id && sec.tenant_id == actor.tenant_id && fee_acc.tenant_id == actor.tenant_id else reject("FORBIDDEN")
+      ensure payer.status != Frozen && pri.status != Frozen && sec.status != Frozen && fee_acc.status != Frozen else reject("FROZEN")
+      let tier_bps = 275
+      if waive_fee {
+        set tier_bps = 0
+      } else {
+        if payer.tier == Growth {
+          set tier_bps = 150
+        } else {
+          if payer.tier == Enterprise {
+            set tier_bps = 50
+          }
+        }
+      }
+      let fee = (gross_amount * tier_bps) / 10000
+      let net = gross_amount - fee
+      let pri_share = (net * 2) / 3
+      let sec_share = net - pri_share
+      ensure payer.balance - gross_amount >= payer.reserve_floor else reject("BELOW_RESERVE_FLOOR")
+      payer.balance = payer.balance - gross_amount
+      payer.daily_outflow = payer.daily_outflow + gross_amount
+      pri.balance = pri.balance + pri_share
+      sec.balance = sec.balance + sec_share
+      fee_acc.balance = fee_acc.balance + fee
+      batch = SettlementBatch(
+        id: batch_id,
+        tenant_id: actor.tenant_id,
+        payer_id: payer_id,
+        primary_payee_id: primary_payee_id,
+        secondary_payee_id: secondary_payee_id,
+        fee_account_id: fee_account_id,
+        tier_bps: tier_bps,
+        gross_amount: gross_amount,
+        fee_captured: fee,
+        primary_share: pri_share,
+        secondary_share: sec_share,
+        gross_refunded: 0,
+        fee_refunded: 0,
+        primary_refunded: 0,
+        secondary_refunded: 0,
+        status: Settled
+      )
+      Db.save(payer, pri, sec, fee_acc, batch)
+    }
+  }
+
+  contract RefundSplitSlice(
+    request_id: UUID,
+    actor: Operator,
+    batch_id: UUID,
+    refund_gross: Int
+  ) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: request_id
+    onExecute {
+      ensure actor.role == Supervisor || actor.role == Admin else reject("FORBIDDEN")
+      batch = Db.get(SettlementBatch, batch_id) else reject("NOT_FOUND")
+      ensure batch.tenant_id == actor.tenant_id else reject("FORBIDDEN")
+      ensure refund_gross >= 1 && refund_gross <= batch.gross_amount - batch.gross_refunded else reject("BAD_REFUND")
+      payer = Db.get(Account, batch.payer_id) else reject("NOT_FOUND")
+      pri = Db.get(Account, batch.primary_payee_id) else reject("NOT_FOUND")
+      sec = Db.get(Account, batch.secondary_payee_id) else reject("NOT_FOUND")
+      fee_acc = Db.get(Account, batch.fee_account_id) else reject("NOT_FOUND")
+      let fee_slice = refund_gross
+      let pri_slice = 0
+      let sec_slice = 0
+      payer.balance = payer.balance + refund_gross
+      fee_acc.balance = fee_acc.balance - fee_slice
+      batch.gross_refunded = batch.gross_refunded + refund_gross
+      batch.fee_refunded = batch.fee_refunded + fee_slice
+      batch.primary_refunded = batch.primary_refunded + pri_slice
+      batch.secondary_refunded = batch.secondary_refunded + sec_slice
+      if batch.gross_refunded == batch.gross_amount {
+        batch.status = FullyRefunded
+      } else {
+        batch.status = PartiallyRefunded
+      }
+      Db.save(payer, fee_acc, batch)
+    }
+  }
+
+  contract CollateralizedHold(
+    request_id: UUID,
+    actor: Operator,
+    escrow_id: UUID,
+    account_id: UUID,
+    deposit_offset: Int,
+    hold_amount: Int,
+    waive_origination_fee: Bool,
+    expedite: Bool
+  ) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: request_id
+    onExecute {
+      ensure deposit_offset >= 0 && deposit_offset <= 500000000 else reject("BAD_OFFSET")
+      ensure hold_amount >= 1 && hold_amount <= 500000000 else reject("BAD_HOLD")
+      acc = Db.get(Account, account_id) else reject("NOT_FOUND")
+      ensure acc.tenant_id == actor.tenant_id else reject("FORBIDDEN")
+      ensure acc.status != Frozen else reject("FROZEN")
+      let orig_fee = 0
+      if !waive_origination_fee {
+        set orig_fee = (hold_amount * 125) / 10000
+      }
+      let exp_fee = 0
+      if expedite {
+        set exp_fee = 25000
+      }
+      let total_charge = hold_amount + orig_fee + exp_fee
+      if deposit_offset >= total_charge {
+        acc.balance = acc.balance + (deposit_offset - total_charge)
+      } else {
+        let net_debit = total_charge - deposit_offset
+        ensure acc.status != Restricted || actor.role == Admin else reject("RESTRICTED_HOLD")
+        ensure acc.balance - net_debit >= acc.reserve_floor else reject("BELOW_RESERVE_FLOOR")
+        acc.balance = acc.balance - net_debit
+        acc.daily_outflow = acc.daily_outflow + net_debit
+      }
+      acc.escrow_locked = acc.escrow_locked + hold_amount
+      esc = Escrow(
+        id: escrow_id,
+        tenant_id: actor.tenant_id,
+        account_id: account_id,
+        amount: hold_amount,
+        status: Held,
+        disputed: false
+      )
+      Db.save(acc, esc)
+    }
+  }
+
+  contract OpenDispute(request_id: UUID, actor: Operator, escrow_id: UUID) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: request_id
+    onExecute {
+      ensure actor.role == Supervisor || actor.role == Admin else reject("FORBIDDEN")
+      esc = Db.get(Escrow, escrow_id) else reject("NOT_FOUND")
+      ensure esc.tenant_id == actor.tenant_id else reject("FORBIDDEN")
+      ensure esc.status == Held else reject("NOT_HELD")
+      esc.disputed = true
+      Db.save(esc)
+    }
+  }
+
+  contract ResolveDispute(request_id: UUID, actor: Operator, escrow_id: UUID) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: request_id
+    onExecute {
+      ensure actor.role == Admin else reject("ADMIN_ONLY")
+      esc = Db.get(Escrow, escrow_id) else reject("NOT_FOUND")
+      ensure esc.tenant_id == actor.tenant_id else reject("FORBIDDEN")
+      esc.disputed = false
+      Db.save(esc)
+    }
+  }
+
+  contract SettleEscrowWithFee(
+    request_id: UUID,
+    actor: Operator,
+    escrow_id: UUID,
+    beneficiary_id: UUID,
+    payout_amount: Int,
+    settlement_fee: Int
+  ) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: request_id
+    onExecute {
+      ensure actor.role == Supervisor || actor.role == Admin else reject("FORBIDDEN")
+      ensure settlement_fee >= 0 && settlement_fee <= 200000 else reject("BAD_FEE")
+      esc = Db.get(Escrow, escrow_id) else reject("NOT_FOUND")
+      ensure esc.tenant_id == actor.tenant_id else reject("FORBIDDEN")
+      ensure esc.status == Held else reject("NOT_HELD")
+      ensure payout_amount >= 0 && payout_amount <= esc.amount else reject("BAD_PAYOUT")
+      owner = Db.get(Account, esc.account_id) else reject("NOT_FOUND")
+      ben = Db.get(Account, beneficiary_id) else reject("NOT_FOUND")
+      let refund_to_owner = esc.amount - payout_amount
+      owner.balance = owner.balance + refund_to_owner - settlement_fee
+      owner.daily_outflow = owner.daily_outflow + settlement_fee
+      owner.escrow_locked = owner.escrow_locked - esc.amount
+      ben.balance = ben.balance + payout_amount
+      if payout_amount == 0 {
+        esc.status = Refunded
+      } else {
+        esc.status = Settled
+      }
+      Db.save(owner, ben, esc)
+    }
+  }
+
+  contract SettleBatchInvoice(
+    request_id: UUID,
+    actor: Operator,
+    invoice_id: UUID,
+    payer_id: UUID,
+    merchant_id: UUID,
+    lines: List<InvoiceLine, 2>
+  ) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: request_id
+    onExecute {
+      ensure lines.length >= 1 && lines.length <= 2 else reject("BAD_LINES")
+      payer = Db.get(Account, payer_id) else reject("NOT_FOUND")
+      merchant = Db.get(Account, merchant_id) else reject("NOT_FOUND")
+      ensure payer.status != Restricted || actor.role == Admin else reject("RESTRICTED_HOLD")
+      let charge_total = 0
+      let credit_total = 0
+      let tax_total = 0
+      for line in lines {
+        ensure line.amount_cents >= 1 && line.amount_cents <= 1200000000 else reject("BAD_AMOUNT")
+        ensure line.discount_cents >= 0 && line.discount_cents <= line.amount_cents else reject("BAD_DISCOUNT")
+        let net_line = line.amount_cents - line.discount_cents
+        if line.is_credit_memo {
+          set credit_total = credit_total + net_line
+        } else {
+          set charge_total = charge_total + net_line
+          set tax_total = tax_total + line.tax_cents
+        }
+      }
+      let grand_net = charge_total + tax_total - credit_total
+      payer.balance = payer.balance - grand_net
+      payer.daily_outflow = payer.daily_outflow + grand_net
+      merchant.balance = merchant.balance + grand_net
+      inv = BatchInvoice(
+        id: invoice_id,
+        tenant_id: actor.tenant_id,
+        payer_id: payer_id,
+        merchant_id: merchant_id,
+        lines: lines,
+        charge_total: charge_total,
+        credit_total: credit_total,
+        tax_total: tax_total,
+        grand_net: grand_net
+      )
+      Db.save(payer, merchant, inv)
+    }
+  }
+}

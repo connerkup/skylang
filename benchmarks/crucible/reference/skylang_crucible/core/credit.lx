@@ -1,0 +1,224 @@
+system ClearLedger {
+  contract OpenFacility(
+    request_id: UUID,
+    actor: Operator,
+    facility_id: UUID,
+    account_id: UUID,
+    collateral_cents: Int,
+    haircut_bps: Int
+  ) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: request_id
+    onExecute {
+      ensure actor.role == Supervisor || actor.role == Admin else reject("FORBIDDEN")
+      ensure collateral_cents >= 10000 && collateral_cents <= 500000000 else reject("BAD_COLLATERAL")
+      ensure haircut_bps == 1000 || haircut_bps == 2500 || haircut_bps == 4000 || haircut_bps == 6000 else reject("BAD_HAIRCUT")
+
+      acc = Db.get(Account, account_id) else reject("NOT_FOUND")
+      ensure acc.tenant_id == actor.tenant_id else reject("FORBIDDEN")
+      ensure acc.status != Frozen else reject("FROZEN")
+      ensure actor.role == Admin || (acc.tier != Enterprise && collateral_cents < 500000) || (acc.tier == Enterprise && collateral_cents < 1500000) else reject("DUAL_CONTROL")
+      ensure acc.collateral_pledged <= 600000000 - collateral_cents else reject("COLLATERAL_CEILING")
+      ensure acc.reserve_floor + acc.collateral_pledged + collateral_cents <= acc.balance else reject("INSUFFICIENT_UNENCUMBERED")
+
+      let q = collateral_cents / 10000
+      let r = collateral_cents - q * 10000
+      let bbase = 0
+      if haircut_bps == 1000 {
+        set bbase = q * 9000 + (r * 9000) / 10000
+      } else {
+        if haircut_bps == 2500 {
+          set bbase = q * 7500 + (r * 7500) / 10000
+        } else {
+          if haircut_bps == 4000 {
+            set bbase = q * 6000 + (r * 6000) / 10000
+          } else {
+            set bbase = q * 4000 + (r * 4000) / 10000
+          }
+        }
+      }
+
+      acc.collateral_pledged = acc.collateral_pledged + collateral_cents
+      fac = CreditFacility(
+        id: facility_id,
+        tenant_id: actor.tenant_id,
+        account_id: account_id,
+        collateral_cents: collateral_cents,
+        haircut_bps: haircut_bps,
+        borrowing_base: bbase,
+        drawn_principal: 0,
+        accrued_interest: 0,
+        status: Open
+      )
+      Db.save(acc, fac)
+    }
+  }
+
+  contract DrawCredit(
+    request_id: UUID,
+    actor: Operator,
+    facility_id: UUID,
+    draw_amount: Int
+  ) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: request_id
+    onExecute {
+      ensure draw_amount >= 1 && draw_amount <= 500000000 else reject("BAD_AMOUNT")
+      fac = Db.get(CreditFacility, facility_id) else reject("NOT_FOUND")
+      ensure fac.tenant_id == actor.tenant_id else reject("FORBIDDEN")
+      ensure fac.status == Open else reject("NOT_OPEN")
+
+      acc = Db.get(Account, fac.account_id) else reject("NOT_FOUND")
+      ensure acc.tenant_id == actor.tenant_id else reject("FORBIDDEN")
+      ensure acc.status != Frozen else reject("FROZEN")
+      ensure acc.status != Restricted || actor.role == Admin else reject("RESTRICTED_HOLD")
+      ensure actor.role == Admin || (actor.role == Operator && draw_amount < 100000) || (actor.role == Supervisor && acc.tier != Enterprise && draw_amount < 500000) || (actor.role == Supervisor && acc.tier == Enterprise && draw_amount < 1500000) else reject("DUAL_CONTROL")
+      ensure fac.drawn_principal + fac.accrued_interest + draw_amount <= fac.borrowing_base else reject("EXCEEDS_BORROWING_BASE")
+      ensure acc.credit_drawn <= 500000000 - draw_amount else reject("CREDIT_CEILING")
+      ensure acc.balance <= 2000000000 - draw_amount else reject("BALANCE_CEILING")
+      let next_exp = acc.daily_outflow + acc.escrow_locked + acc.payout_hold + acc.credit_drawn + draw_amount
+      ensure next_exp <= unwrapOr(acc.override_cap, acc.max_daily_outflow) else reject("EXPOSURE_CAP_EXCEEDED")
+      ensure acc.status == Active || next_exp <= acc.max_daily_outflow else reject("EXPOSURE_CAP_EXCEEDED")
+
+      fac.drawn_principal = fac.drawn_principal + draw_amount
+      acc.credit_drawn = acc.credit_drawn + draw_amount
+      acc.balance = acc.balance + draw_amount
+      Db.save(acc, fac)
+    }
+  }
+
+  contract RevalueHaircut(
+    request_id: UUID,
+    actor: Operator,
+    facility_id: UUID,
+    new_haircut_bps: Int,
+    interest_add: Int
+  ) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: request_id
+    onExecute {
+      ensure actor.role == Supervisor || actor.role == Admin else reject("FORBIDDEN")
+      ensure new_haircut_bps == 1000 || new_haircut_bps == 2500 || new_haircut_bps == 4000 || new_haircut_bps == 6000 else reject("BAD_HAIRCUT")
+      ensure interest_add >= 0 && interest_add <= 50000000 else reject("BAD_INTEREST")
+
+      fac = Db.get(CreditFacility, facility_id) else reject("NOT_FOUND")
+      ensure fac.tenant_id == actor.tenant_id else reject("FORBIDDEN")
+      ensure fac.status != Closed else reject("CLOSED")
+      ensure fac.accrued_interest <= 100000000 - interest_add else reject("INTEREST_CEILING")
+
+      let q = fac.collateral_cents / 10000
+      let r = fac.collateral_cents - q * 10000
+      let next_base = 0
+      if new_haircut_bps == 1000 {
+        set next_base = q * 9000 + (r * 9000) / 10000
+      } else {
+        if new_haircut_bps == 2500 {
+          set next_base = q * 7500 + (r * 7500) / 10000
+        } else {
+          if new_haircut_bps == 4000 {
+            set next_base = q * 6000 + (r * 6000) / 10000
+          } else {
+            set next_base = q * 4000 + (r * 4000) / 10000
+          }
+        }
+      }
+
+      let next_interest = fac.accrued_interest + interest_add
+      fac.haircut_bps = new_haircut_bps
+      fac.borrowing_base = next_base
+      fac.accrued_interest = next_interest
+      if fac.drawn_principal + next_interest > next_base {
+        fac.status = MarginCalled
+      } else {
+        fac.status = Open
+      }
+      Db.save(fac)
+    }
+  }
+
+  contract RepayCredit(
+    request_id: UUID,
+    actor: Operator,
+    facility_id: UUID,
+    repay_amount: Int,
+    settlement_fee: Int
+  ) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: request_id
+    onExecute {
+      ensure repay_amount >= 1 && repay_amount <= 500000000 else reject("BAD_REPAY")
+      ensure settlement_fee >= 0 && settlement_fee <= 1000000 else reject("BAD_FEE")
+
+      fac = Db.get(CreditFacility, facility_id) else reject("NOT_FOUND")
+      ensure fac.tenant_id == actor.tenant_id else reject("FORBIDDEN")
+      ensure fac.status != Closed else reject("CLOSED")
+      ensure repay_amount <= fac.drawn_principal + fac.accrued_interest else reject("OVERPAYMENT")
+
+      acc = Db.get(Account, fac.account_id) else reject("NOT_FOUND")
+      ensure acc.tenant_id == actor.tenant_id else reject("FORBIDDEN")
+      ensure acc.status != Frozen else reject("FROZEN")
+      ensure acc.status != Restricted || actor.role == Admin else reject("RESTRICTED_HOLD")
+
+      let total_debit = repay_amount + settlement_fee
+      ensure actor.role == Admin || (actor.role == Operator && total_debit < 100000) || (actor.role == Supervisor && acc.tier != Enterprise && total_debit < 500000) || (actor.role == Supervisor && acc.tier == Enterprise && total_debit < 1500000) else reject("DUAL_CONTROL")
+      ensure total_debit <= acc.balance - acc.reserve_floor - acc.collateral_pledged else reject("INSUFFICIENT_UNENCUMBERED")
+      ensure acc.daily_outflow <= 500000000 - total_debit else reject("OUTFLOW_CEILING")
+
+      let interest_paid = fac.accrued_interest
+      if repay_amount < fac.accrued_interest {
+        set interest_paid = repay_amount
+      }
+      let principal_paid = repay_amount - interest_paid
+      ensure acc.credit_drawn >= principal_paid else reject("CREDIT_MISMATCH")
+
+      let next_outflow = acc.daily_outflow + total_debit
+      let next_credit = acc.credit_drawn - principal_paid
+      let next_exp = next_outflow + acc.escrow_locked + acc.payout_hold + next_credit
+      ensure next_exp <= unwrapOr(acc.override_cap, acc.max_daily_outflow) else reject("EXPOSURE_CAP_EXCEEDED")
+      ensure acc.status == Active || next_exp <= acc.max_daily_outflow else reject("EXPOSURE_CAP_EXCEEDED")
+
+      let next_interest = fac.accrued_interest - interest_paid
+      let next_principal = fac.drawn_principal - principal_paid
+
+      acc.balance = acc.balance - total_debit
+      acc.daily_outflow = next_outflow
+      acc.credit_drawn = next_credit
+      fac.accrued_interest = next_interest
+      fac.drawn_principal = next_principal
+      if next_principal + next_interest <= fac.borrowing_base {
+        fac.status = Open
+      } else {
+        fac.status = MarginCalled
+      }
+      Db.save(acc, fac)
+    }
+  }
+
+  contract CloseFacility(
+    request_id: UUID,
+    actor: Operator,
+    facility_id: UUID
+  ) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: request_id
+    onExecute {
+      ensure actor.role == Supervisor || actor.role == Admin else reject("FORBIDDEN")
+      fac = Db.get(CreditFacility, facility_id) else reject("NOT_FOUND")
+      ensure fac.tenant_id == actor.tenant_id else reject("FORBIDDEN")
+      ensure fac.status != Closed else reject("ALREADY_CLOSED")
+      ensure fac.drawn_principal == 0 && fac.accrued_interest == 0 else reject("OUTSTANDING_BALANCE")
+
+      acc = Db.get(Account, fac.account_id) else reject("NOT_FOUND")
+      ensure acc.tenant_id == actor.tenant_id else reject("FORBIDDEN")
+      ensure acc.status != Frozen else reject("FROZEN")
+      ensure acc.status != Restricted || actor.role == Admin else reject("RESTRICTED_HOLD")
+      ensure acc.collateral_pledged >= fac.collateral_cents else reject("COLLATERAL_MISMATCH")
+
+      acc.collateral_pledged = acc.collateral_pledged - fac.collateral_cents
+      fac.collateral_cents = 0
+      fac.borrowing_base = 0
+      fac.status = Closed
+      Db.save(acc, fac)
+    }
+  }
+}

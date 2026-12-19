@@ -1,0 +1,584 @@
+system ClearLedger {
+  contract CreateAccount(
+    request_id: UUID,
+    actor: Operator,
+    account_id: UUID,
+    initial_balance: Int,
+    initial_max_outflow: Int,
+    tier: Enum(Standard, Growth, Enterprise)
+  ) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: request_id
+    onExecute {
+      ensure initial_balance >= 0 && initial_balance <= 2000000000 else reject("BAD_BALANCE")
+      ensure initial_max_outflow >= 0 && initial_max_outflow <= 1000000000 else reject("BAD_CAP")
+      acc = Account(
+        id: account_id,
+        tenant_id: actor.tenant_id,
+        status: Active,
+        tier: tier,
+        balance: initial_balance,
+        escrow_locked: 0,
+        reserve_floor: 0,
+        daily_outflow: 0,
+        max_daily_outflow: initial_max_outflow,
+        override_cap: none
+      )
+      Db.save(acc)
+    }
+  }
+
+  contract ConfigureGovernance(
+    request_id: UUID,
+    actor: Operator,
+    account_id: UUID,
+    new_status: Enum(Active, Restricted, Frozen),
+    new_tier: Enum(Standard, Growth, Enterprise),
+    new_reserve_floor: Int,
+    new_max_outflow: Int,
+    set_override: Bool,
+    clear_override: Bool,
+    override_value: Int
+  ) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: request_id
+    onExecute {
+      ensure actor.role == Supervisor || actor.role == Admin else reject("FORBIDDEN")
+      ensure !(set_override && clear_override) else reject("CONFLICTING_OVERRIDE_FLAGS")
+      ensure new_reserve_floor >= 0 && new_reserve_floor <= 2000000000 else reject("BAD_FLOOR")
+      ensure new_max_outflow >= 0 && new_max_outflow <= 1000000000 else reject("BAD_CAP")
+      ensure !set_override || (override_value >= 0 && override_value <= 1000000000) else reject("BAD_OVERRIDE")
+
+      acc = Db.get(Account, account_id) else reject("NOT_FOUND")
+      ensure acc.tenant_id == actor.tenant_id else reject("FORBIDDEN")
+      ensure acc.status != Frozen else reject("FROZEN")
+      ensure new_reserve_floor <= acc.balance else reject("FLOOR_ABOVE_BALANCE")
+
+      let old_cap_val = unwrapOr(acc.override_cap, acc.max_daily_outflow)
+      let next_override: Optional<Int> = acc.override_cap
+      if set_override {
+        set next_override = some(override_value)
+      } else {
+        if clear_override {
+          set next_override = none
+        }
+      }
+      let next_cap_val = unwrapOr(next_override, new_max_outflow)
+
+      ensure acc.status != Restricted || actor.role == Admin || (
+        new_status == Restricted &&
+        new_tier == acc.tier &&
+        new_reserve_floor >= acc.reserve_floor &&
+        new_max_outflow <= acc.max_daily_outflow &&
+        (new_max_outflow <= old_cap_val || next_cap_val <= old_cap_val)
+      ) else reject("RESTRICTED_GOVERNANCE")
+
+      ensure new_status == Frozen || (new_status == Active && acc.daily_outflow + acc.escrow_locked <= next_cap_val) || (new_status == Restricted && acc.daily_outflow + acc.escrow_locked <= new_max_outflow && acc.daily_outflow + acc.escrow_locked <= next_cap_val) else reject("EXPOSURE_CAP_EXCEEDED")
+
+      acc.status = new_status
+      acc.tier = new_tier
+      acc.reserve_floor = new_reserve_floor
+      acc.max_daily_outflow = new_max_outflow
+      acc.override_cap = next_override
+      Db.save(acc)
+    }
+  }
+
+  contract HighVolumeNetting(
+    request_id: UUID,
+    actor: Operator,
+    account_id: UUID,
+    gross_in: Int,
+    gross_out: Int,
+    apply_fx_surcharge: Bool,
+    apply_rebate: Bool,
+    rebate_cents: Int
+  ) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: request_id
+    onExecute {
+      ensure gross_in >= 0 && gross_in <= 1500000000 else reject("BAD_GROSS_IN")
+      ensure gross_out >= 0 && gross_out <= 1500000000 else reject("BAD_GROSS_OUT")
+      ensure rebate_cents >= 0 && rebate_cents <= 50000000 else reject("BAD_REBATE")
+
+      acc = Db.get(Account, account_id) else reject("NOT_FOUND")
+      ensure acc.tenant_id == actor.tenant_id else reject("FORBIDDEN")
+      ensure acc.status != Frozen else reject("FROZEN")
+
+      let fx_surcharge = 0
+      if apply_fx_surcharge {
+        let q = gross_out / 10000
+        let r = gross_out - q * 10000
+        set fx_surcharge = q * 150 + (r * 150) / 10000
+      }
+      let eff_rebate = 0
+      if apply_rebate && acc.tier != Standard {
+        set eff_rebate = rebate_cents
+      }
+      let total_in = gross_in + eff_rebate
+      let total_out = gross_out + fx_surcharge
+
+      if total_in >= total_out {
+        let net_in = total_in - total_out
+        ensure acc.balance <= 2000000000 - net_in else reject("BALANCE_CEILING")
+        acc.balance = acc.balance + net_in
+      } else {
+        let net_out = total_out - total_in
+        ensure acc.status != Restricted || actor.role == Admin else reject("RESTRICTED_HOLD")
+        ensure actor.role == Admin || (actor.role == Operator && net_out < 100000) || (actor.role == Supervisor && acc.tier != Enterprise && net_out < 500000) || (actor.role == Supervisor && acc.tier == Enterprise && net_out < 1500000) else reject("DUAL_CONTROL")
+        ensure net_out <= acc.balance - acc.reserve_floor else reject("BELOW_RESERVE_FLOOR")
+        ensure acc.daily_outflow <= 1000000000 - net_out else reject("OUTFLOW_CEILING")
+        let next_outflow = acc.daily_outflow + net_out
+        if acc.status == Active {
+          ensure next_outflow + acc.escrow_locked <= unwrapOr(acc.override_cap, acc.max_daily_outflow) else reject("EXPOSURE_CAP_EXCEEDED")
+        } else {
+          ensure next_outflow + acc.escrow_locked <= acc.max_daily_outflow else reject("EXPOSURE_CAP_EXCEEDED")
+          ensure next_outflow + acc.escrow_locked <= unwrapOr(acc.override_cap, acc.max_daily_outflow) else reject("EXPOSURE_CAP_EXCEEDED")
+        }
+        acc.balance = acc.balance - net_out
+        acc.daily_outflow = next_outflow
+      }
+      Db.save(acc)
+    }
+  }
+
+  contract CaptureSplitSettlement(
+    request_id: UUID,
+    actor: Operator,
+    batch_id: UUID,
+    payer_id: UUID,
+    primary_payee_id: UUID,
+    secondary_payee_id: UUID,
+    fee_account_id: UUID,
+    gross_amount: Int,
+    waive_fee: Bool
+  ) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: request_id
+    onExecute {
+      ensure gross_amount >= 1 && gross_amount <= 500000000 else reject("BAD_AMOUNT")
+      ensure payer_id != primary_payee_id else reject("ALIAS_ERROR")
+      ensure payer_id != secondary_payee_id else reject("ALIAS_ERROR")
+      ensure payer_id != fee_account_id else reject("ALIAS_ERROR")
+      ensure primary_payee_id != secondary_payee_id else reject("ALIAS_ERROR")
+      ensure primary_payee_id != fee_account_id else reject("ALIAS_ERROR")
+      ensure secondary_payee_id != fee_account_id else reject("ALIAS_ERROR")
+      ensure !waive_fee || actor.role == Admin else reject("WAIVE_ADMIN_ONLY")
+
+      payer = Db.get(Account, payer_id) else reject("NOT_FOUND")
+      pri = Db.get(Account, primary_payee_id) else reject("NOT_FOUND")
+      sec = Db.get(Account, secondary_payee_id) else reject("NOT_FOUND")
+      fee_acc = Db.get(Account, fee_account_id) else reject("NOT_FOUND")
+      ensure payer.tenant_id == actor.tenant_id && pri.tenant_id == actor.tenant_id && sec.tenant_id == actor.tenant_id && fee_acc.tenant_id == actor.tenant_id else reject("FORBIDDEN")
+      ensure payer.status != Frozen && pri.status != Frozen && sec.status != Frozen && fee_acc.status != Frozen else reject("FROZEN")
+
+      let tier_bps = 275
+      if waive_fee {
+        set tier_bps = 0
+      } else {
+        if payer.tier == Growth {
+          set tier_bps = 150
+        } else {
+          if payer.tier == Enterprise {
+            set tier_bps = 50
+          }
+        }
+      }
+
+      let q_fee = gross_amount / 10000
+      let r_fee = gross_amount - q_fee * 10000
+      let fee = 0
+      if tier_bps == 275 {
+        set fee = q_fee * 275 + (r_fee * 275) / 10000
+      } else {
+        if tier_bps == 150 {
+          set fee = q_fee * 150 + (r_fee * 150) / 10000
+        } else {
+          if tier_bps == 50 {
+            set fee = q_fee * 50 + (r_fee * 50) / 10000
+          }
+        }
+      }
+
+      let net = gross_amount - fee
+      let q_net = net / 3
+      let r_net = net - q_net * 3
+      let pri_share = q_net * 2 + (r_net * 2) / 3
+      let sec_share = net - pri_share
+
+      ensure payer.status != Restricted || actor.role == Admin else reject("RESTRICTED_HOLD")
+      ensure actor.role == Admin || (actor.role == Operator && gross_amount < 100000) || (actor.role == Supervisor && payer.tier != Enterprise && gross_amount < 500000) || (actor.role == Supervisor && payer.tier == Enterprise && gross_amount < 1500000) else reject("DUAL_CONTROL")
+      ensure gross_amount <= payer.balance - payer.reserve_floor else reject("BELOW_RESERVE_FLOOR")
+      ensure payer.daily_outflow <= 1000000000 - gross_amount else reject("OUTFLOW_CEILING")
+      let next_outflow = payer.daily_outflow + gross_amount
+      if payer.status == Active {
+        ensure next_outflow + payer.escrow_locked <= unwrapOr(payer.override_cap, payer.max_daily_outflow) else reject("EXPOSURE_CAP_EXCEEDED")
+      } else {
+        ensure next_outflow + payer.escrow_locked <= payer.max_daily_outflow else reject("EXPOSURE_CAP_EXCEEDED")
+        ensure next_outflow + payer.escrow_locked <= unwrapOr(payer.override_cap, payer.max_daily_outflow) else reject("EXPOSURE_CAP_EXCEEDED")
+      }
+
+      ensure pri.balance <= 2000000000 - pri_share else reject("BALANCE_CEILING")
+      ensure sec.balance <= 2000000000 - sec_share else reject("BALANCE_CEILING")
+      ensure fee_acc.balance <= 2000000000 - fee else reject("BALANCE_CEILING")
+
+      payer.balance = payer.balance - gross_amount
+      payer.daily_outflow = next_outflow
+      pri.balance = pri.balance + pri_share
+      sec.balance = sec.balance + sec_share
+      fee_acc.balance = fee_acc.balance + fee
+
+      batch = SettlementBatch(
+        id: batch_id,
+        tenant_id: actor.tenant_id,
+        payer_id: payer_id,
+        primary_payee_id: primary_payee_id,
+        secondary_payee_id: secondary_payee_id,
+        fee_account_id: fee_account_id,
+        tier_bps: tier_bps,
+        gross_amount: gross_amount,
+        fee_captured: fee,
+        primary_share: pri_share,
+        secondary_share: sec_share,
+        gross_refunded: 0,
+        fee_refunded: 0,
+        primary_refunded: 0,
+        secondary_refunded: 0,
+        status: Settled
+      )
+      Db.save(payer, pri, sec, fee_acc, batch)
+    }
+  }
+
+  contract RefundSplitSlice(
+    request_id: UUID,
+    actor: Operator,
+    batch_id: UUID,
+    refund_gross: Int
+  ) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: request_id
+    onExecute {
+      ensure actor.role == Supervisor || actor.role == Admin else reject("FORBIDDEN")
+      batch = Db.get(SettlementBatch, batch_id) else reject("NOT_FOUND")
+      ensure batch.tenant_id == actor.tenant_id else reject("FORBIDDEN")
+      let rem_gross = batch.gross_amount - batch.gross_refunded
+      ensure refund_gross >= 1 && refund_gross <= rem_gross else reject("BAD_REFUND")
+
+      payer = Db.get(Account, batch.payer_id) else reject("NOT_FOUND")
+      pri = Db.get(Account, batch.primary_payee_id) else reject("NOT_FOUND")
+      sec = Db.get(Account, batch.secondary_payee_id) else reject("NOT_FOUND")
+      fee_acc = Db.get(Account, batch.fee_account_id) else reject("NOT_FOUND")
+      ensure payer.tenant_id == actor.tenant_id && pri.tenant_id == actor.tenant_id && sec.tenant_id == actor.tenant_id && fee_acc.tenant_id == actor.tenant_id else reject("FORBIDDEN")
+      ensure payer.status != Frozen && pri.status != Frozen && sec.status != Frozen && fee_acc.status != Frozen else reject("FROZEN")
+
+      let rem_fee = batch.fee_captured - batch.fee_refunded
+      let rem_sec = batch.secondary_share - batch.secondary_refunded
+      let fee_slice = 0
+      let sec_slice = 0
+      let pri_slice = 0
+      if refund_gross <= rem_fee {
+        set fee_slice = refund_gross
+      } else {
+        if refund_gross <= rem_fee + rem_sec {
+          set fee_slice = rem_fee
+          set sec_slice = refund_gross - rem_fee
+        } else {
+          set fee_slice = rem_fee
+          set sec_slice = rem_sec
+          set pri_slice = refund_gross - (rem_fee + rem_sec)
+        }
+      }
+
+      ensure payer.balance <= 2000000000 - refund_gross else reject("BALANCE_CEILING")
+
+      ensure pri_slice == 0 || pri.status != Restricted || actor.role == Admin else reject("RESTRICTED_HOLD")
+      ensure actor.role == Admin || (pri.tier != Enterprise && pri_slice < 500000) || (pri.tier == Enterprise && pri_slice < 1500000) else reject("DUAL_CONTROL")
+      ensure pri_slice <= pri.balance - pri.reserve_floor else reject("BELOW_RESERVE_FLOOR")
+      ensure pri.daily_outflow <= 1000000000 - pri_slice else reject("OUTFLOW_CEILING")
+      let po = pri.daily_outflow + pri_slice
+      ensure pri_slice == 0 || po + pri.escrow_locked <= unwrapOr(pri.override_cap, pri.max_daily_outflow) else reject("EXPOSURE_CAP_EXCEEDED")
+      ensure pri_slice == 0 || pri.status == Active || po + pri.escrow_locked <= pri.max_daily_outflow else reject("EXPOSURE_CAP_EXCEEDED")
+
+      ensure sec_slice == 0 || sec.status != Restricted || actor.role == Admin else reject("RESTRICTED_HOLD")
+      ensure actor.role == Admin || (sec.tier != Enterprise && sec_slice < 500000) || (sec.tier == Enterprise && sec_slice < 1500000) else reject("DUAL_CONTROL")
+      ensure sec_slice <= sec.balance - sec.reserve_floor else reject("BELOW_RESERVE_FLOOR")
+      ensure sec.daily_outflow <= 1000000000 - sec_slice else reject("OUTFLOW_CEILING")
+      let so = sec.daily_outflow + sec_slice
+      ensure sec_slice == 0 || so + sec.escrow_locked <= unwrapOr(sec.override_cap, sec.max_daily_outflow) else reject("EXPOSURE_CAP_EXCEEDED")
+      ensure sec_slice == 0 || sec.status == Active || so + sec.escrow_locked <= sec.max_daily_outflow else reject("EXPOSURE_CAP_EXCEEDED")
+
+      ensure fee_slice == 0 || fee_acc.status != Restricted || actor.role == Admin else reject("RESTRICTED_HOLD")
+      ensure actor.role == Admin || (fee_acc.tier != Enterprise && fee_slice < 500000) || (fee_acc.tier == Enterprise && fee_slice < 1500000) else reject("DUAL_CONTROL")
+      ensure fee_slice <= fee_acc.balance - fee_acc.reserve_floor else reject("BELOW_RESERVE_FLOOR")
+      ensure fee_acc.daily_outflow <= 1000000000 - fee_slice else reject("OUTFLOW_CEILING")
+      let fo = fee_acc.daily_outflow + fee_slice
+      ensure fee_slice == 0 || fo + fee_acc.escrow_locked <= unwrapOr(fee_acc.override_cap, fee_acc.max_daily_outflow) else reject("EXPOSURE_CAP_EXCEEDED")
+      ensure fee_slice == 0 || fee_acc.status == Active || fo + fee_acc.escrow_locked <= fee_acc.max_daily_outflow else reject("EXPOSURE_CAP_EXCEEDED")
+
+      payer.balance = payer.balance + refund_gross
+      pri.balance = pri.balance - pri_slice
+      pri.daily_outflow = po
+      sec.balance = sec.balance - sec_slice
+      sec.daily_outflow = so
+      fee_acc.balance = fee_acc.balance - fee_slice
+      fee_acc.daily_outflow = fo
+      batch.gross_refunded = batch.gross_refunded + refund_gross
+      batch.fee_refunded = batch.fee_refunded + fee_slice
+      batch.primary_refunded = batch.primary_refunded + pri_slice
+      batch.secondary_refunded = batch.secondary_refunded + sec_slice
+      if batch.gross_refunded == batch.gross_amount {
+        batch.status = FullyRefunded
+      } else {
+        batch.status = PartiallyRefunded
+      }
+      Db.save(payer, pri, sec, fee_acc, batch)
+    }
+  }
+
+  contract CollateralizedHold(
+    request_id: UUID,
+    actor: Operator,
+    escrow_id: UUID,
+    account_id: UUID,
+    deposit_offset: Int,
+    hold_amount: Int,
+    waive_origination_fee: Bool,
+    expedite: Bool
+  ) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: request_id
+    onExecute {
+      ensure deposit_offset >= 0 && deposit_offset <= 500000000 else reject("BAD_OFFSET")
+      ensure hold_amount >= 1 && hold_amount <= 500000000 else reject("BAD_HOLD")
+
+      acc = Db.get(Account, account_id) else reject("NOT_FOUND")
+      ensure acc.tenant_id == actor.tenant_id else reject("FORBIDDEN")
+      ensure acc.status != Frozen else reject("FROZEN")
+      ensure !waive_origination_fee || acc.tier == Enterprise else reject("WAIVE_ENTERPRISE_ONLY")
+      ensure acc.status != Restricted || actor.role == Admin else reject("RESTRICTED_HOLD")
+      ensure acc.escrow_locked <= 1000000000 - hold_amount else reject("LOCK_CEILING")
+
+      let orig_fee = 0
+      if !waive_origination_fee {
+        let q = hold_amount / 10000
+        let r = hold_amount - q * 10000
+        set orig_fee = q * 125 + (r * 125) / 10000
+      }
+      let exp_fee = 0
+      if expedite {
+        set exp_fee = 25000
+      }
+      let total_charge = hold_amount + orig_fee + exp_fee
+      let next_locked = acc.escrow_locked + hold_amount
+
+      if deposit_offset >= total_charge {
+        let net_credit = deposit_offset - total_charge
+        ensure actor.role == Admin || (actor.role == Operator && hold_amount < 100000) || (actor.role == Supervisor && acc.tier != Enterprise && hold_amount < 500000) || (actor.role == Supervisor && acc.tier == Enterprise && hold_amount < 1500000) else reject("DUAL_CONTROL")
+        ensure acc.balance <= 2000000000 - net_credit else reject("BALANCE_CEILING")
+        if acc.status == Active {
+          ensure acc.daily_outflow + next_locked <= unwrapOr(acc.override_cap, acc.max_daily_outflow) else reject("EXPOSURE_CAP_EXCEEDED")
+        } else {
+          ensure acc.daily_outflow + next_locked <= acc.max_daily_outflow else reject("EXPOSURE_CAP_EXCEEDED")
+          ensure acc.daily_outflow + next_locked <= unwrapOr(acc.override_cap, acc.max_daily_outflow) else reject("EXPOSURE_CAP_EXCEEDED")
+        }
+        acc.balance = acc.balance + net_credit
+      } else {
+        let net_debit = total_charge - deposit_offset
+        let comb = net_debit + hold_amount
+        ensure actor.role == Admin || (actor.role == Operator && net_debit < 100000 && hold_amount < 100000 && comb < 100000) || (actor.role == Supervisor && acc.tier != Enterprise && net_debit < 500000 && hold_amount < 500000 && comb < 500000) || (actor.role == Supervisor && acc.tier == Enterprise && net_debit < 1500000 && hold_amount < 1500000 && comb < 1500000) else reject("DUAL_CONTROL")
+        ensure net_debit <= acc.balance - acc.reserve_floor else reject("BELOW_RESERVE_FLOOR")
+        ensure acc.daily_outflow <= 1000000000 - net_debit else reject("OUTFLOW_CEILING")
+        let next_outflow = acc.daily_outflow + net_debit
+        if acc.status == Active {
+          ensure next_outflow + next_locked <= unwrapOr(acc.override_cap, acc.max_daily_outflow) else reject("EXPOSURE_CAP_EXCEEDED")
+        } else {
+          ensure next_outflow + next_locked <= acc.max_daily_outflow else reject("EXPOSURE_CAP_EXCEEDED")
+          ensure next_outflow + next_locked <= unwrapOr(acc.override_cap, acc.max_daily_outflow) else reject("EXPOSURE_CAP_EXCEEDED")
+        }
+        acc.balance = acc.balance - net_debit
+        acc.daily_outflow = next_outflow
+      }
+      acc.escrow_locked = next_locked
+      esc = Escrow(
+        id: escrow_id,
+        tenant_id: actor.tenant_id,
+        account_id: account_id,
+        amount: hold_amount,
+        status: Held,
+        disputed: false
+      )
+      Db.save(acc, esc)
+    }
+  }
+
+  contract OpenDispute(request_id: UUID, actor: Operator, escrow_id: UUID) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: request_id
+    onExecute {
+      ensure actor.role == Supervisor || actor.role == Admin else reject("FORBIDDEN")
+      esc = Db.get(Escrow, escrow_id) else reject("NOT_FOUND")
+      ensure esc.tenant_id == actor.tenant_id else reject("FORBIDDEN")
+      ensure esc.status == Held else reject("NOT_HELD")
+      esc.disputed = true
+      Db.save(esc)
+    }
+  }
+
+  contract ResolveDispute(request_id: UUID, actor: Operator, escrow_id: UUID) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: request_id
+    onExecute {
+      ensure actor.role == Admin else reject("ADMIN_ONLY")
+      esc = Db.get(Escrow, escrow_id) else reject("NOT_FOUND")
+      ensure esc.tenant_id == actor.tenant_id else reject("FORBIDDEN")
+      esc.disputed = false
+      Db.save(esc)
+    }
+  }
+
+  contract SettleEscrowWithFee(
+    request_id: UUID,
+    actor: Operator,
+    escrow_id: UUID,
+    beneficiary_id: UUID,
+    payout_amount: Int,
+    settlement_fee: Int
+  ) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: request_id
+    onExecute {
+      ensure actor.role == Supervisor || actor.role == Admin else reject("FORBIDDEN")
+      ensure settlement_fee >= 0 && settlement_fee <= 200000 else reject("BAD_FEE")
+
+      esc = Db.get(Escrow, escrow_id) else reject("NOT_FOUND")
+      ensure esc.tenant_id == actor.tenant_id else reject("FORBIDDEN")
+      ensure esc.status == Held else reject("NOT_HELD")
+      ensure !esc.disputed || actor.role == Admin else reject("DISPUTED_ESCROW")
+      ensure beneficiary_id != esc.account_id else reject("ALIAS_ERROR")
+      ensure payout_amount >= 0 && payout_amount <= esc.amount else reject("BAD_PAYOUT")
+
+      owner = Db.get(Account, esc.account_id) else reject("NOT_FOUND")
+      ben = Db.get(Account, beneficiary_id) else reject("NOT_FOUND")
+      ensure owner.tenant_id == actor.tenant_id && ben.tenant_id == actor.tenant_id else reject("FORBIDDEN")
+      ensure owner.status != Frozen && ben.status != Frozen else reject("FROZEN")
+      ensure owner.escrow_locked >= esc.amount else reject("INSUFFICIENT_ESCROW")
+      ensure ben.balance <= 2000000000 - payout_amount else reject("BALANCE_CEILING")
+
+      let refund_to_owner = esc.amount - payout_amount
+      let next_locked = owner.escrow_locked - esc.amount
+      if refund_to_owner >= settlement_fee {
+        let net_credit = refund_to_owner - settlement_fee
+        ensure owner.balance <= 2000000000 - net_credit else reject("BALANCE_CEILING")
+        owner.balance = owner.balance + net_credit
+      } else {
+        let net_debit = settlement_fee - refund_to_owner
+        ensure owner.status != Restricted || actor.role == Admin else reject("RESTRICTED_HOLD")
+        ensure actor.role == Admin || (owner.tier != Enterprise && net_debit < 500000) || (owner.tier == Enterprise && net_debit < 1500000) else reject("DUAL_CONTROL")
+        ensure net_debit <= owner.balance - owner.reserve_floor else reject("BELOW_RESERVE_FLOOR")
+        ensure owner.daily_outflow <= 1000000000 - net_debit else reject("OUTFLOW_CEILING")
+        let next_outflow = owner.daily_outflow + net_debit
+        if owner.status == Active {
+          ensure next_outflow + next_locked <= unwrapOr(owner.override_cap, owner.max_daily_outflow) else reject("EXPOSURE_CAP_EXCEEDED")
+        } else {
+          ensure next_outflow + next_locked <= owner.max_daily_outflow else reject("EXPOSURE_CAP_EXCEEDED")
+          ensure next_outflow + next_locked <= unwrapOr(owner.override_cap, owner.max_daily_outflow) else reject("EXPOSURE_CAP_EXCEEDED")
+        }
+        owner.balance = owner.balance - net_debit
+        owner.daily_outflow = next_outflow
+      }
+      owner.escrow_locked = next_locked
+      ben.balance = ben.balance + payout_amount
+      if payout_amount == 0 {
+        esc.status = Refunded
+      } else {
+        esc.status = Settled
+      }
+      Db.save(owner, ben, esc)
+    }
+  }
+
+  contract SettleBatchInvoice(
+    request_id: UUID,
+    actor: Operator,
+    invoice_id: UUID,
+    payer_id: UUID,
+    merchant_id: UUID,
+    lines: List<InvoiceLine, 2>
+  ) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: request_id
+    onExecute {
+      ensure lines.length >= 1 && lines.length <= 2 else reject("BAD_LINES")
+      ensure payer_id != merchant_id else reject("ALIAS_ERROR")
+      payer = Db.get(Account, payer_id) else reject("NOT_FOUND")
+      merchant = Db.get(Account, merchant_id) else reject("NOT_FOUND")
+      ensure payer.tenant_id == actor.tenant_id && merchant.tenant_id == actor.tenant_id else reject("FORBIDDEN")
+      ensure payer.status != Frozen && merchant.status != Frozen else reject("FROZEN")
+
+      let charge_total = 0
+      let credit_total = 0
+      let tax_total = 0
+      for line in lines {
+        ensure line.amount_cents >= 1 && line.amount_cents <= 1200000000 else reject("BAD_AMOUNT")
+        ensure line.discount_cents >= 0 && line.discount_cents <= line.amount_cents else reject("BAD_DISCOUNT")
+        ensure line.tax_cents >= 0 && line.tax_cents <= 100000000 else reject("BAD_TAX")
+        let net_line = line.amount_cents - line.discount_cents
+        if line.is_credit_memo {
+          ensure line.tax_cents == 0 else reject("CREDIT_MEMO_TAX")
+          ensure credit_total <= 1800000000 - net_line else reject("CREDIT_FOLD_CEILING")
+          set credit_total = credit_total + net_line
+        } else {
+          ensure line.tax_cents <= net_line else reject("TAX_EXCEEDS_NET")
+          ensure charge_total <= 1800000000 - net_line else reject("CHARGE_FOLD_CEILING")
+          set charge_total = charge_total + net_line
+          set tax_total = tax_total + line.tax_cents
+        }
+      }
+
+      let gross_due = charge_total + tax_total
+      let grand_net = gross_due - credit_total
+      if grand_net > 0 {
+        ensure payer.status != Restricted || actor.role == Admin else reject("RESTRICTED_HOLD")
+        ensure actor.role == Admin || (actor.role == Operator && grand_net < 100000) || (actor.role == Supervisor && payer.tier != Enterprise && grand_net < 500000) || (actor.role == Supervisor && payer.tier == Enterprise && grand_net < 1500000) else reject("DUAL_CONTROL")
+        ensure grand_net <= payer.balance - payer.reserve_floor else reject("BELOW_RESERVE_FLOOR")
+        ensure payer.daily_outflow <= 1000000000 - grand_net else reject("OUTFLOW_CEILING")
+        let po = payer.daily_outflow + grand_net
+        ensure po + payer.escrow_locked <= unwrapOr(payer.override_cap, payer.max_daily_outflow) else reject("EXPOSURE_CAP_EXCEEDED")
+        ensure payer.status == Active || po + payer.escrow_locked <= payer.max_daily_outflow else reject("EXPOSURE_CAP_EXCEEDED")
+        ensure merchant.balance <= 2000000000 - grand_net else reject("BALANCE_CEILING")
+        payer.balance = payer.balance - grand_net
+        payer.daily_outflow = po
+        merchant.balance = merchant.balance + grand_net
+      } else {
+        if grand_net < 0 {
+          let rev = credit_total - gross_due
+          ensure merchant.status != Restricted || actor.role == Admin else reject("RESTRICTED_MERCHANT")
+          ensure actor.role == Admin || (actor.role == Operator && rev < 100000) || (actor.role == Supervisor && merchant.tier != Enterprise && rev < 500000) || (actor.role == Supervisor && merchant.tier == Enterprise && rev < 1500000) else reject("DUAL_MERCHANT")
+          ensure rev <= merchant.balance - merchant.reserve_floor else reject("MERCHANT_FLOOR")
+          ensure merchant.daily_outflow <= 1000000000 - rev else reject("MERCHANT_OUT_CEIL")
+          let mo = merchant.daily_outflow + rev
+          ensure mo + merchant.escrow_locked <= unwrapOr(merchant.override_cap, merchant.max_daily_outflow) else reject("MERCHANT_EXP")
+          ensure merchant.status == Active || mo + merchant.escrow_locked <= merchant.max_daily_outflow else reject("MERCHANT_EXP")
+          ensure payer.balance <= 2000000000 - rev else reject("PAYER_CEIL")
+          merchant.balance = merchant.balance - rev
+          merchant.daily_outflow = mo
+          payer.balance = payer.balance + rev
+        }
+      }
+
+      inv = BatchInvoice(
+        id: invoice_id,
+        tenant_id: actor.tenant_id,
+        payer_id: payer_id,
+        merchant_id: merchant_id,
+        lines: lines,
+        charge_total: charge_total,
+        credit_total: credit_total,
+        tax_total: tax_total,
+        grand_net: grand_net
+      )
+      Db.save(payer, merchant, inv)
+    }
+  }
+}

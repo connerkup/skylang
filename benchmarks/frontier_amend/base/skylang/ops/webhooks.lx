@@ -1,0 +1,112 @@
+system ClearLedger:
+  contract RegisterWebhook(request_id: UUID, actor: Operator, webhook_id: UUID, retries: Int):
+    guarantee: ExactlyOnce, Atomic
+    idempotency: request_id
+    require actor.role == Supervisor || actor.role == Admin else "FORBIDDEN"
+    require retries >= 0 && retries <= 10 else "BAD_RETRIES"
+    w = Webhook(
+      id: webhook_id,
+      tenant_id: actor.tenant_id,
+      retries: retries,
+      status: Enabled
+    )
+    Db.save(w)
+
+  contract DisableWebhook(request_id: UUID, actor: Operator, webhook_id: UUID):
+    guarantee: ExactlyOnce, Atomic
+    idempotency: request_id
+    require actor.role == Supervisor || actor.role == Admin else "FORBIDDEN"
+    w = Db.get(Webhook, webhook_id) else "NOT_FOUND"
+    require w.tenant_id == actor.tenant_id else "FORBIDDEN"
+    require w.status == Enabled else "ALREADY_DISABLED"
+    w.status = Disabled
+    Db.save(w)
+
+  contract ExpressSettle(request_id: UUID, actor: Operator, escrow_id: UUID, beneficiary_account_id: UUID, fee: Int, waive_fee: Bool):
+    guarantee: ExactlyOnce, Atomic
+    idempotency: request_id
+    require actor.role == Supervisor || actor.role == Admin else "FORBIDDEN"
+    require fee >= 0 && fee <= 50000000 else "BAD_FEE"
+    require waive_fee || fee >= 1 else "BAD_FEE"
+    esc = Db.get(Escrow, escrow_id) else "NOT_FOUND"
+    require esc.tenant_id == actor.tenant_id else "FORBIDDEN"
+    require esc.status == Held else "NOT_HELD"
+    require esc.disputed == false || actor.role == Admin else "DISPUTED_ESCROW"
+    require esc.account_id != beneficiary_account_id else "SAME_ACCOUNT"
+    src = Db.get(Account, esc.account_id) else "NOT_FOUND"
+    ben = Db.get(Account, beneficiary_account_id) else "NOT_FOUND"
+    require src.tenant_id == actor.tenant_id else "FORBIDDEN"
+    require ben.tenant_id == actor.tenant_id else "FORBIDDEN"
+    require src.status != Frozen else "FROZEN"
+    require ben.status != Frozen else "FROZEN"
+    require src.escrow_locked >= esc.amount else "INSUFFICIENT_ESCROW"
+    require ben.balance + esc.amount <= 100000000 else "EXCEEDS_CEILING"
+    let eff_fee = 0
+    if waive_fee == false:
+      set eff_fee = fee
+    require eff_fee == 0 || src.status != Restricted || actor.role == Admin else "RESTRICTED_HOLD"
+    require eff_fee < 5000 || actor.role == Admin else "ADMIN_ONLY"
+    require src.balance - eff_fee >= src.reserve_floor else "BELOW_RESERVE_FLOOR"
+    require src.daily_outflow + eff_fee <= src.max_daily_outflow else "OUTFLOW_CAP_EXCEEDED"
+    src.escrow_locked = src.escrow_locked - esc.amount
+    src.balance = src.balance - eff_fee
+    src.daily_outflow = src.daily_outflow + eff_fee
+    ben.balance = ben.balance + esc.amount
+    esc.status = Released
+    Db.save(src)
+    Db.save(ben)
+    Db.save(esc)
+
+  contract SweepIdle(request_id: UUID, actor: Operator, from_account_id: UUID, to_account_id: UUID, target_balance: Int, sweep_fee: Int):
+    guarantee: ExactlyOnce, Atomic
+    idempotency: request_id
+    require actor.role == Supervisor || actor.role == Admin else "FORBIDDEN"
+    require from_account_id != to_account_id else "SAME_ACCOUNT"
+    require target_balance >= 0 && target_balance <= 100000000 else "BAD_TARGET"
+    require sweep_fee >= 0 && sweep_fee <= 50000000 else "BAD_FEE"
+    src = Db.get(Account, from_account_id) else "NOT_FOUND"
+    dst = Db.get(Account, to_account_id) else "NOT_FOUND"
+    require src.tenant_id == actor.tenant_id else "FORBIDDEN"
+    require dst.tenant_id == actor.tenant_id else "FORBIDDEN"
+    require src.status != Frozen else "FROZEN"
+    require dst.status != Frozen else "FROZEN"
+    require src.balance > target_balance else "NOTHING_TO_SWEEP"
+    let swept = src.balance - target_balance
+    require swept >= sweep_fee else "FEE_EXCEEDS_SWEPT"
+    let credited = swept - sweep_fee
+    require src.status != Restricted || actor.role == Admin else "RESTRICTED_HOLD"
+    require swept < 5000 || actor.role == Admin else "ADMIN_ONLY"
+    require target_balance >= src.reserve_floor else "BELOW_RESERVE_FLOOR"
+    require src.daily_outflow + swept <= src.max_daily_outflow else "OUTFLOW_CAP_EXCEEDED"
+    require dst.balance + credited <= 100000000 else "EXCEEDS_CEILING"
+    src.balance = target_balance
+    src.daily_outflow = src.daily_outflow + swept
+    dst.balance = dst.balance + credited
+    Db.save(src)
+    Db.save(dst)
+
+  contract EodNetting(request_id: UUID, actor: Operator, account_id: UUID, gross_credit: Int, gross_debit: Int, clearing_fee: Int):
+    guarantee: ExactlyOnce, Atomic
+    idempotency: request_id
+    require actor.role == Supervisor || actor.role == Admin else "FORBIDDEN"
+    require gross_credit >= 0 && gross_credit <= 50000000 else "BAD_CREDIT"
+    require gross_debit >= 0 && gross_debit <= 50000000 else "BAD_DEBIT"
+    require clearing_fee >= 0 && clearing_fee <= 25000000 else "BAD_FEE"
+    require gross_credit + gross_debit + clearing_fee >= 1 else "EMPTY_NETTING"
+    acc = Db.get(Account, account_id) else "NOT_FOUND"
+    require acc.tenant_id == actor.tenant_id else "FORBIDDEN"
+    require acc.status != Frozen else "FROZEN"
+    let total_debit = gross_debit + clearing_fee
+    if gross_credit >= total_debit:
+      let net_credit = gross_credit - total_debit
+      require acc.balance + net_credit <= 100000000 else "EXCEEDS_CEILING"
+      acc.balance = acc.balance + net_credit
+    else:
+      let net_debit = total_debit - gross_credit
+      require acc.status != Restricted || actor.role == Admin else "RESTRICTED_HOLD"
+      require net_debit < 5000 || actor.role == Admin else "ADMIN_ONLY"
+      require acc.balance - net_debit >= acc.reserve_floor else "BELOW_RESERVE_FLOOR"
+      require acc.daily_outflow + net_debit <= acc.max_daily_outflow else "OUTFLOW_CAP_EXCEEDED"
+      acc.balance = acc.balance - net_debit
+      acc.daily_outflow = acc.daily_outflow + net_debit
+    Db.save(acc)

@@ -1,0 +1,52 @@
+system ClearLedger {
+  contract CreateAccount(
+    request_id: UUID,
+    actor: Operator,
+    account_id: UUID,
+    initial_balance: Int,
+    initial_max_outflow: Int,
+    tier: Enum(Standard, Growth, Enterprise)
+  ) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: request_id
+    onExecute {
+      ensure initial_balance >= 0 && initial_balance <= 2000000000 else reject("BAD_BALANCE")
+      ensure initial_max_outflow >= 0 && initial_max_outflow <= 1000000000 else reject("BAD_CAP")
+      acc = Account(
+        id: account_id,
+        tenant_id: actor.tenant_id,
+        status: Active,
+        tier: tier,
+        balance: initial_balance,
+        reserve_floor: 0,
+        collateral_pledged: 0,
+        escrow_locked: 0,
+        payout_hold: 0,
+        credit_drawn: 0,
+        daily_outflow: 0,
+        max_daily_outflow: initial_max_outflow,
+        override_cap: none
+      )
+      Db.save(acc)
+    }
+  }
+
+  contract TopUpAccount(
+    request_id: UUID,
+    actor: Operator,
+    account_id: UUID,
+    amount: Int
+  ) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: request_id
+    onExecute {
+      ensure amount >= 1 && amount <= 500000000 else reject("BAD_AMOUNT")
+      acc = Db.get(Account, account_id) else reject("NOT_FOUND")
+      ensure acc.tenant_id == actor.tenant_id else reject("FORBIDDEN")
+      ensure acc.status != Frozen else reject("FROZEN")
+      ensure acc.balance <= 2000000000 - amount else reject("BALANCE_CEILING")
+      acc.balance = acc.balance + amount
+      Db.save(acc)
+    }
+  }
+}
