@@ -744,7 +744,9 @@ def _emit_router_body(
         lock_summary = ", ".join(f"{t}({b})" for t, b, _k in selected.lock_order)
         operation_lines.append(f"    // Canonical lock order: [{lock_summary}]")
 
-    # Emit independent top-level lookups in canonical deadlock-free order when multiple exist
+    # Emit independent top-level lookups in canonical deadlock-free order when multiple exist.
+    # For same-table lookups, acquire locks in deduplicated sorted runtime key order so
+    # bidirectional calls (e.g. Transfer(A, B) racing Transfer(B, A)) cannot deadlock.
     emitted_early_lookups: set[str] = set()
     if not is_query and len(selected.lock_order) > 1:
         top_lookup_by_binding = {
@@ -752,28 +754,69 @@ def _emit_router_body(
             for op in selected.operations
             if isinstance(op, LookupStatement)
         }
+        grouped_lookups: list[tuple[str, list[LookupStatement]]] = []
+        group_index: dict[str, int] = {}
         for _tbl, bname, _ksrc in selected.lock_order:
             op = top_lookup_by_binding.get(bname)
             if op is None:
                 continue
-            emitted_early_lookups.add(bname)
-            operation_lines.extend(
-                [
-                    f'    const {op.binding} = await trx("{_table(op.entity)}").where({{ id: {_ts_expr(op.key, entity_bindings, enum_names)} }}).forUpdate().first();',
-                    f'    if (!{op.binding}) throw new HttpError(404, "{op.reject_code}");',
-                ]
-            )
-            for fn_name, cmap in (
-                ("readMoney", money_columns),
-                ("readQuantity", quantity_columns),
-                ("readTimestamp", timestamp_columns),
-                ("readJson", json_columns),
-            ):
-                cols = cmap.get(op.entity, [])
-                if cols:
+            tbl_name = _table(op.entity)
+            if tbl_name not in group_index:
+                group_index[tbl_name] = len(grouped_lookups)
+                grouped_lookups.append((tbl_name, []))
+            grouped_lookups[group_index[tbl_name]][1].append(op)
+
+        for tbl_name, ops_group in grouped_lookups:
+            if len(ops_group) == 1:
+                op = ops_group[0]
+                emitted_early_lookups.add(op.binding)
+                operation_lines.extend(
+                    [
+                        f'    const {op.binding} = await trx("{tbl_name}").where({{ id: {_ts_expr(op.key, entity_bindings, enum_names)} }}).forUpdate().first();',
+                        f'    if (!{op.binding}) throw new HttpError(404, "{op.reject_code}");',
+                    ]
+                )
+            else:
+                key_vars: list[str] = []
+                for op in ops_group:
+                    emitted_early_lookups.add(op.binding)
+                    kvar = f"_lkKey_{op.binding}"
+                    key_vars.append(kvar)
                     operation_lines.append(
-                        f"    {fn_name}({op.binding}, {_ts_columns(cols)});"
+                        f"    const {kvar} = {_ts_expr(op.key, entity_bindings, enum_names)};"
                     )
+                map_var = f"_lockedRows_{tbl_name}"
+                norm_keys = ", ".join(f"String({kv}).toLowerCase()" for kv in key_vars)
+                operation_lines.extend(
+                    [
+                        f"    const {map_var} = new Map<string, any>();",
+                        f"    for (const _lk of [...new Set([{norm_keys}])].sort()) {{",
+                        f'      const _row = await trx("{tbl_name}").where({{ id: _lk }}).forUpdate().first();',
+                        f"      if (_row) {map_var}.set(String(_row.id).toLowerCase(), _row);",
+                        "    }",
+                    ]
+                )
+                for op, kvar in zip(ops_group, key_vars):
+                    raw_var = f"_raw_{op.binding}"
+                    operation_lines.extend(
+                        [
+                            f"    const {raw_var} = {map_var}.get(String({kvar}).toLowerCase());",
+                            f'    if (!{raw_var}) throw new HttpError(404, "{op.reject_code}");',
+                            f"    const {op.binding} = {{ ...{raw_var} }};",
+                        ]
+                    )
+            for op in ops_group:
+                for fn_name, cmap in (
+                    ("readMoney", money_columns),
+                    ("readQuantity", quantity_columns),
+                    ("readTimestamp", timestamp_columns),
+                    ("readJson", json_columns),
+                ):
+                    cols = cmap.get(op.entity, [])
+                    if cols:
+                        operation_lines.append(
+                            f"    {fn_name}({op.binding}, {_ts_columns(cols)});"
+                        )
 
     def emit_ops(ops: list[Statement], indent: int = 4) -> None:
         nonlocal result_binding
