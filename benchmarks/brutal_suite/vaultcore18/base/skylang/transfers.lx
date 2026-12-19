@@ -1,0 +1,37 @@
+system VaultCore:
+  contract DirectTransfer(request_id: UUID, actor: Operator, from_account_id: UUID, to_account_id: UUID, amount: Int):
+    guarantee: ExactlyOnce, Atomic
+    idempotency: request_id
+    require from_account_id != to_account_id else "SAME_ACCOUNT"
+    require amount >= 1 && amount <= 100000000 else "BAD_AMOUNT"
+    src = Db.get(Account, from_account_id) else "NOT_FOUND"
+    dst = Db.get(Account, to_account_id) else "NOT_FOUND"
+    require src.tenant_id == actor.tenant_id else "FORBIDDEN"
+    require dst.tenant_id == actor.tenant_id else "FORBIDDEN"
+    require src.status != Frozen else "FROZEN"
+    require dst.status != Frozen else "FROZEN"
+    require src.balance >= amount else "INSUFFICIENT_BALANCE"
+    require dst.balance + amount <= 100000000 else "EXCEEDS_CEILING"
+    src.balance = src.balance - amount
+    dst.balance = dst.balance + amount
+    Db.save(src)
+    Db.save(dst)
+
+  contract ScheduledTransfer(request_id: UUID, actor: Operator, from_account_id: UUID, to_account_id: UUID, amount: Int):
+    guarantee: ExactlyOnce, Atomic
+    idempotency: request_id
+    require actor.role == Supervisor || actor.role == Admin else "FORBIDDEN"
+    require from_account_id != to_account_id else "SAME_ACCOUNT"
+    require amount >= 1 && amount <= 100000000 else "BAD_AMOUNT"
+    src = Db.get(Account, from_account_id) else "NOT_FOUND"
+    dst = Db.get(Account, to_account_id) else "NOT_FOUND"
+    require src.tenant_id == actor.tenant_id else "FORBIDDEN"
+    require dst.tenant_id == actor.tenant_id else "FORBIDDEN"
+    require src.status != Frozen else "FROZEN"
+    require dst.status != Frozen else "FROZEN"
+    require src.balance >= amount else "INSUFFICIENT_BALANCE"
+    require dst.balance + amount <= 100000000 else "EXCEEDS_CEILING"
+    src.balance = src.balance - amount
+    dst.balance = dst.balance + amount
+    Db.save(src)
+    Db.save(dst)

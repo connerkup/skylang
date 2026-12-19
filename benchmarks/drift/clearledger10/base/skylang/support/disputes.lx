@@ -1,0 +1,22 @@
+system ClearLedger:
+  contract OpenDispute(request_id: UUID, actor: Operator, escrow_id: UUID):
+    guarantee: ExactlyOnce, Atomic
+    idempotency: request_id
+    require actor.role == Supervisor || actor.role == Admin else "FORBIDDEN"
+    esc = Db.get(Escrow, escrow_id) else "NOT_FOUND"
+    require esc.tenant_id == actor.tenant_id else "FORBIDDEN"
+    require esc.status == Held else "NOT_HELD"
+    require esc.disputed == false else "ALREADY_DISPUTED"
+    esc.disputed = true
+    Db.save(esc)
+
+  contract ResolveDispute(request_id: UUID, actor: Operator, escrow_id: UUID):
+    guarantee: ExactlyOnce, Atomic
+    idempotency: request_id
+    require actor.role == Admin else "ADMIN_ONLY"
+    esc = Db.get(Escrow, escrow_id) else "NOT_FOUND"
+    require esc.tenant_id == actor.tenant_id else "FORBIDDEN"
+    require esc.status == Held else "NOT_HELD"
+    require esc.disputed == true else "NOT_DISPUTED"
+    esc.disputed = false
+    Db.save(esc)

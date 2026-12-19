@@ -1,0 +1,124 @@
+system ClearLedger:
+  principal Operator:
+    id: UUID
+    tenant_id: UUID
+    role: Enum(Operator, Supervisor, Admin)
+
+  entity Account:
+    id: UUID
+    tenant_id: UUID
+    status: Enum(Active, Restricted, Frozen)
+    balance: Int
+    escrow_locked: Int
+    reserve_floor: Int
+    daily_outflow: Int
+    max_daily_outflow: Int
+
+    transitions status:
+      Active -> Restricted | Frozen
+      Restricted -> Active | Frozen
+
+    invariant account_bounds: balance >= 0 && balance <= 100000000 && escrow_locked >= 0 && escrow_locked <= 100000000
+    invariant compliance_bounds: reserve_floor >= 0 && reserve_floor <= 100000000 && daily_outflow >= 0 && daily_outflow <= 100000000 && max_daily_outflow >= 0 && max_daily_outflow <= 100000000
+    invariant reserve_floor_ok: balance >= reserve_floor
+    invariant outflow_cap_ok: daily_outflow <= max_daily_outflow
+    invariant account_initial on create: status == Active && escrow_locked == 0 && reserve_floor == 0 && daily_outflow == 0 && max_daily_outflow == 100000000
+    invariant account_identity on update: id == old(id) && tenant_id == old(tenant_id)
+    invariant frozen_no_normal_mutation on update: old(status) != Frozen || (status == Frozen && escrow_locked == old(escrow_locked) && daily_outflow == old(daily_outflow) && max_daily_outflow == old(max_daily_outflow) && ((balance == old(balance) && reserve_floor == old(reserve_floor)) || (balance == 0 && reserve_floor == 0)))
+    invariant outflow_accounting on update: old(status) == Frozen || balance >= old(balance) || daily_outflow == old(daily_outflow) + (old(balance) - balance)
+
+  entity Escrow:
+    id: UUID
+    tenant_id: UUID
+    account_id: UUID
+    amount: Int
+    status: Enum(Held, Released, Refunded)
+    disputed: Bool
+
+    transitions status:
+      Held -> Released
+      Held -> Refunded
+
+    invariant escrow_bounds: amount >= 1 && amount <= 100000000
+    invariant escrow_initial on create: status == Held && disputed == false
+    invariant escrow_identity on update: id == old(id) && tenant_id == old(tenant_id) && account_id == old(account_id) && amount == old(amount)
+
+  entity PromoCampaign:
+    id: UUID
+    tenant_id: UUID
+    budget: Int
+    status: Enum(Active, Paused)
+
+    transitions status:
+      Active -> Paused
+
+    invariant campaign_bounds: budget >= 1 && budget <= 100000000
+    invariant campaign_initial on create: status == Active
+    invariant campaign_identity on update: id == old(id) && tenant_id == old(tenant_id)
+
+  entity Invoice:
+    id: UUID
+    tenant_id: UUID
+    amount: Int
+    status: Enum(Draft, Paid, Voided)
+
+    transitions status:
+      Draft -> Paid | Voided
+
+    invariant invoice_bounds: amount >= 1 && amount <= 100000000
+    invariant invoice_initial on create: status == Draft
+    invariant invoice_identity on update: id == old(id) && tenant_id == old(tenant_id)
+
+  entity SupportTicket:
+    id: UUID
+    tenant_id: UUID
+    priority: Int
+    status: Enum(Open, Closed)
+
+    transitions status:
+      Open -> Closed
+
+    invariant ticket_bounds: priority >= 1 && priority <= 5
+    invariant ticket_initial on create: status == Open
+    invariant ticket_identity on update: id == old(id) && tenant_id == old(tenant_id)
+
+  entity Webhook:
+    id: UUID
+    tenant_id: UUID
+    retries: Int
+    status: Enum(Enabled, Disabled)
+
+    transitions status:
+      Enabled -> Disabled
+
+    invariant webhook_bounds: retries >= 0 && retries <= 10
+    invariant webhook_initial on create: status == Enabled
+    invariant webhook_identity on update: id == old(id) && tenant_id == old(tenant_id)
+
+  entity AuditNote:
+    id: UUID
+    tenant_id: UUID
+    severity: Int
+
+    invariant note_bounds: severity >= 1 && severity <= 5
+    invariant note_identity on update: id == old(id) && tenant_id == old(tenant_id)
+
+  policy account_tenant on Account: actor.tenant_id == row.tenant_id
+  policy restricted_debit_admin on update Account: old(row.status) != Restricted || (row.balance >= old(row.balance) && row.escrow_locked <= old(row.escrow_locked)) || actor.role == Admin
+  policy frozen_drain_admin on update Account: old(row.status) != Frozen || actor.role == Admin
+  policy supervisor_status on update Account.status: actor.role == Supervisor || actor.role == Admin
+  policy admin_unrestrict on update Account: old(row.status) != Restricted || row.status != Active || actor.role == Admin
+  policy supervisor_reserve on update Account.reserve_floor: actor.role == Supervisor || actor.role == Admin
+  policy supervisor_cap on update Account.max_daily_outflow: actor.role == Supervisor || actor.role == Admin
+  policy large_outflow_admin on update Account: old(row.status) == Frozen || row.balance + 5000 > old(row.balance) || actor.role == Admin
+
+  policy escrow_tenant on Escrow: actor.tenant_id == row.tenant_id
+  policy disputed_release_admin on update Escrow: old(row.disputed) == false || row.status != Released || actor.role == Admin
+  policy supervisor_dispute on update Escrow.disputed: actor.role == Supervisor || actor.role == Admin
+  policy admin_resolve_dispute on update Escrow.disputed: old(row.disputed) == false || row.disputed || actor.role == Admin
+
+  policy campaign_tenant on PromoCampaign: actor.tenant_id == row.tenant_id
+  policy invoice_tenant on Invoice: actor.tenant_id == row.tenant_id
+  policy ticket_tenant on SupportTicket: actor.tenant_id == row.tenant_id
+  policy webhook_tenant on Webhook: actor.tenant_id == row.tenant_id
+  policy note_tenant on AuditNote: actor.tenant_id == row.tenant_id

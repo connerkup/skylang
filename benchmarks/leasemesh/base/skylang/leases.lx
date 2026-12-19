@@ -1,0 +1,79 @@
+import "./pools.lx"
+
+system LeaseMesh:
+  entity Lease:
+    id: UUID
+    org_id: UUID
+    pool_id: ref<Pool>
+    holder_id: UUID
+    units: Int
+    status: Enum(Active, Released)
+
+    transitions status:
+      Active -> Released
+
+    invariant lease_bounds: units >= 0 && units <= 100000000
+    invariant active_positive: status != Active || units >= 1
+    invariant released_zero: status != Released || units == 0
+    invariant lease_identity on update: id == old(id) && org_id == old(org_id) && pool_id == old(pool_id) && holder_id == old(holder_id)
+
+  relation lease_pool_org on Lease(pool_id -> Pool): row.org_id == pool_id.org_id
+  relation lease_alloc_conservation on create Lease(pool_id -> Pool): old(pool_id.status) == Open && row.status == Active && (pool_id.reserved - old(pool_id.reserved)) == row.units
+  relation lease_update_conservation on update Lease(pool_id -> Pool): (old(row.status) == Active && row.status == Active && (pool_id.reserved - old(pool_id.reserved)) == (row.units - old(row.units))) || (old(row.status) == Active && row.status == Released && row.units == 0 && (old(pool_id.reserved) - pool_id.reserved) == old(row.units))
+
+  policy lease_tenant on Lease: actor.org_id == row.org_id
+  policy lease_mutate_auth on update Lease: actor.id == old(row.holder_id) || actor.role == Steward || actor.role == Admin
+
+  contract AllocateLease(request_id: UUID, actor: Operator, lease_id: UUID, pool_id: UUID, holder_id: UUID, units: Int):
+    guarantee: ExactlyOnce, Atomic
+    idempotency: request_id
+    require units >= 1 && units <= 100000000 else "BAD_UNITS"
+    p = Db.get(Pool, pool_id) else "POOL_NOT_FOUND"
+    require actor.org_id == p.org_id else "FORBIDDEN"
+    require p.status == Open else "POOL_DRAINING"
+    require p.reserved + units + p.min_buffer <= p.capacity else "CAPACITY_EXCEEDED"
+    p.reserved += units
+    Db.save(p)
+    l = Lease(
+      id: lease_id,
+      org_id: actor.org_id,
+      pool_id: pool_id,
+      holder_id: holder_id,
+      units: units,
+      status: Active
+    )
+    Db.save(l)
+
+  contract ResizeLease(request_id: UUID, actor: Operator, lease_id: UUID, new_units: Int):
+    guarantee: ExactlyOnce, Atomic
+    idempotency: request_id
+    require new_units >= 1 && new_units <= 100000000 else "BAD_UNITS"
+    l = Db.get(Lease, lease_id) else "LEASE_NOT_FOUND"
+    require actor.org_id == l.org_id else "FORBIDDEN"
+    require actor.id == l.holder_id || actor.role == Steward || actor.role == Admin else "FORBIDDEN"
+    require l.status == Active else "LEASE_RELEASED"
+    p = Db.get(Pool, l.pool_id) else "POOL_NOT_FOUND"
+    require p.reserved >= l.units else "POOL_UNDERFLOW"
+    let delta: Int = new_units - l.units
+    if delta > 0:
+      require p.status == Open else "POOL_DRAINING"
+      require p.reserved + delta + p.min_buffer <= p.capacity else "CAPACITY_EXCEEDED"
+    p.reserved += delta
+    Db.save(p)
+    l.units = new_units
+    Db.save(l)
+
+  contract ReleaseLease(request_id: UUID, actor: Operator, lease_id: UUID):
+    guarantee: ExactlyOnce, Atomic
+    idempotency: request_id
+    l = Db.get(Lease, lease_id) else "LEASE_NOT_FOUND"
+    require actor.org_id == l.org_id else "FORBIDDEN"
+    require actor.id == l.holder_id || actor.role == Steward || actor.role == Admin else "FORBIDDEN"
+    require l.status == Active else "ALREADY_RELEASED"
+    p = Db.get(Pool, l.pool_id) else "POOL_NOT_FOUND"
+    require p.reserved >= l.units else "POOL_UNDERFLOW"
+    p.reserved -= l.units
+    Db.save(p)
+    l.units = 0
+    l.status = Released
+    Db.save(l)

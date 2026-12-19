@@ -1,0 +1,28 @@
+CREATE TABLE IF NOT EXISTS accounts (
+    id UUID PRIMARY KEY,
+    tenant_id UUID NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('Active', 'Restricted', 'Frozen')),
+    balance INTEGER NOT NULL CHECK (balance >= 0 AND balance <= 100000000),
+    escrow_locked INTEGER NOT NULL CHECK (escrow_locked >= 0 AND escrow_locked <= 100000000),
+    version INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1)
+);
+
+CREATE TABLE IF NOT EXISTS escrows (
+    id UUID PRIMARY KEY,
+    tenant_id UUID NOT NULL,
+    account_id UUID NOT NULL REFERENCES accounts(id),
+    amount INTEGER NOT NULL CHECK (amount > 0 AND amount <= 100000000),
+    status TEXT NOT NULL CHECK (status IN ('Held', 'Released', 'Refunded')),
+    version INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1)
+);
+
+CREATE TABLE IF NOT EXISTS idempotency_keys (
+    tenant_id UUID NOT NULL,
+    endpoint TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL,
+    payload_hash TEXT NOT NULL,
+    status_code INTEGER NOT NULL,
+    response_json JSONB NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (tenant_id, endpoint, idempotency_key)
+);
