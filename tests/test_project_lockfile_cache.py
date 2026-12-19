@@ -244,3 +244,59 @@ def test_lockfile_worlddiff_lxm001_and_verified_migration_cli(tmp_path: Path):
     lock_v2 = json.loads((proj / LOCKFILE_NAME).read_text(encoding="utf-8"))
     assert lock_v2["revision"] == 2
     assert mig_files[0].name in lock_v2["applied_migrations"]
+
+
+def test_persistent_proof_cache_reused_across_cli_subprocesses(tmp_path: Path, monkeypatch):
+    import os
+    import subprocess
+    import sys
+
+    cache_dir = tmp_path / "cache"
+    monkeypatch.setenv("SKYLANG_CACHE_DIR", str(cache_dir))
+    clear_proof_cache()
+
+    proj = tmp_path / "cli_cache_proj"
+    proj.mkdir()
+    _write_sample_project(proj)
+    before_files = {p.relative_to(proj).as_posix() for p in proj.rglob("*") if p.is_file()}
+
+    env = {**os.environ, "SKYLANG_CACHE_DIR": str(cache_dir), "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")}
+    r1 = subprocess.run(
+        [sys.executable, "-m", "skylang.cli", "check", str(proj), "--json"],
+        capture_output=True, text=True, env=env, check=False,
+    )
+    assert r1.returncode == 0, r1.stdout + r1.stderr
+    d1 = json.loads(r1.stdout)
+    assert d1["verify"]["cache_misses"] >= 2
+    assert d1["verify"]["cache_hits"] == 0
+
+    r2 = subprocess.run(
+        [sys.executable, "-m", "skylang.cli", "check", str(proj), "--json"],
+        capture_output=True, text=True, env=env, check=False,
+    )
+    assert r2.returncode == 0, r2.stdout + r2.stderr
+    d2 = json.loads(r2.stdout)
+    assert d2["verify"]["cache_hits"] >= 2
+    assert d2["verify"]["cache_misses"] == 0
+
+    # Zero files created inside the project workspace
+    after_files = {p.relative_to(proj).as_posix() for p in proj.rglob("*") if p.is_file()}
+    assert after_files == before_files
+
+    # Build in a third subprocess reuses the cache and emits a valid native-checked cert
+    out_dir = tmp_path / "dist_out"
+    rb = subprocess.run(
+        [sys.executable, "-m", "skylang.cli", "build", str(proj), "--out", str(out_dir)],
+        capture_output=True, text=True, env=env, check=False,
+    )
+    assert rb.returncode == 0, rb.stdout + rb.stderr
+    rv = subprocess.run(
+        [sys.executable, "-m", "skylang.cli", "verify-cert", str(out_dir / "proof_cert.json"), "--native", "--source", str(proj)],
+        capture_output=True, text=True, env=env, check=False,
+    )
+    assert rv.returncode == 0, rv.stdout + rv.stderr
+
+    # clear_proof_cache clears both memory and disk cache files
+    assert list(cache_dir.glob("skylang_proof_cache_*.json"))
+    clear_proof_cache()
+    assert not list(cache_dir.glob("skylang_proof_cache_*.json"))
