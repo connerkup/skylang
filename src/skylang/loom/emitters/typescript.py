@@ -776,6 +776,29 @@ def _emit_router_body(
                         f'    if (!{op.binding}) throw new HttpError(404, "{op.reject_code}");',
                     ]
                 )
+            elif len(ops_group) == 2:
+                op0, op1 = ops_group
+                emitted_early_lookups.add(op0.binding)
+                emitted_early_lookups.add(op1.binding)
+                k0 = _ts_expr(op0.key, entity_bindings, enum_names)
+                k1 = _ts_expr(op1.key, entity_bindings, enum_names)
+                operation_lines.extend(
+                    [
+                        f"    let {op0.binding}: any;",
+                        f"    let {op1.binding}: any;",
+                        f"    if (String({k0}).toLowerCase() <= String({k1}).toLowerCase()) {{",
+                        f'      {op0.binding} = await trx("{tbl_name}").where({{ id: {k0} }}).forUpdate().first();',
+                        f"      {op1.binding} = String({k1}).toLowerCase() === String({k0}).toLowerCase()",
+                        f"        ? ({op0.binding} ? {{ ...{op0.binding} }} : {op0.binding})",
+                        f'        : await trx("{tbl_name}").where({{ id: {k1} }}).forUpdate().first();',
+                        "    } else {",
+                        f'      {op1.binding} = await trx("{tbl_name}").where({{ id: {k1} }}).forUpdate().first();',
+                        f'      {op0.binding} = await trx("{tbl_name}").where({{ id: {k0} }}).forUpdate().first();',
+                        "    }",
+                        f'    if (!{op0.binding}) throw new HttpError(404, "{op0.reject_code}");',
+                        f'    if (!{op1.binding}) throw new HttpError(404, "{op1.reject_code}");',
+                    ]
+                )
             else:
                 key_vars: list[str] = []
                 for op in ops_group:

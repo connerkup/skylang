@@ -93,8 +93,36 @@ def test_emitted_ts_sorts_same_table_locks_at_runtime_and_passes_node_memory_run
     assert not res.halted, res.diagnostics
     ts = res.emissions["typescript"]
     assert "// Canonical lock order: [accounts(" in ts
-    assert "_lockedRows_accounts" in ts
-    assert ".sort()" in ts
+    assert "if (String(fromId).toLowerCase() <= String(toId).toLowerCase())" in ts
+    assert 'where({ id: fromId }).forUpdate()' in ts
+    assert 'where({ id: toId }).forUpdate()' in ts
+
+    # 3+ same-table lookups use the deduplicated Map + .sort() loop
+    sweep_lx = TRANSFER_LX.rstrip()[:-1] + """
+  contract SweepThree(requestId: UUID, aId: UUID, bId: UUID, cId: UUID, amount: Int) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: requestId
+    onExecute {
+      ensure amount >= 1 && amount <= 100000 else reject("BAD_AMOUNT")
+      ensure aId != bId && bId != cId && aId != cId else reject("DUP_ACCOUNT")
+      a = Db.get(Account, aId) else reject("A_NF")
+      b = Db.get(Account, bId) else reject("B_NF")
+      c = Db.get(Account, cId) else reject("C_NF")
+      ensure a.balance >= amount && b.balance >= amount else reject("INSUFFICIENT")
+      ensure c.balance <= 10000000 - amount - amount else reject("OVERFLOW")
+      a.balance = a.balance - amount
+      b.balance = b.balance - amount
+      c.balance = c.balance + amount + amount
+      Db.save(a, b, c)
+    }
+  }
+}
+"""
+    sweep_res = compile_source(sweep_lx, run_surfaces=False, use_cache=False)
+    assert not sweep_res.halted, sweep_res.diagnostics
+    sweep_ts = sweep_res.emissions["typescript"]
+    assert "_lockedRows_accounts" in sweep_ts
+    assert ".sort()" in sweep_ts
 
     if shutil.which("npx") is None or not (TSCHECK / "node_modules").is_dir():
         pytest.skip("tooling/tscheck Node dependencies are required")
