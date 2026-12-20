@@ -364,6 +364,9 @@ def inline_defs_in_program(program: Program) -> None:
         for ent in sys_item.entities:
             for inv in ent.invariants:
                 inv.expression = _rewrite_expr(inv.expression)
+            for uq in getattr(ent, "uniques", []):
+                if getattr(uq, "where", None) is not None:
+                    uq.where = _rewrite_expr(uq.where)
         for ref in getattr(sys_item, "refinements", []):
             if ref.predicate is not None:
                 ref.predicate = _rewrite_expr(ref.predicate)

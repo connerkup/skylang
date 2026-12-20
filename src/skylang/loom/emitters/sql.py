@@ -137,6 +137,8 @@ def _checks(entity: Entity, refinements: dict | None = None, adt_names: set[str]
             col = _col(field.name)
             checks.append(f"CHECK (jsonb_typeof({col}) = 'object' AND {col} ? 'tag')")
     for uq in getattr(entity, "uniques", []):
+        if getattr(uq, "where", None) is not None:
+            continue
         uq_cols = ", ".join(_col(f) for f in uq.fields)
         checks.append(f"UNIQUE ({uq_cols})")
     return checks
@@ -319,6 +321,19 @@ def emit_sql(
             idx_cols = ", ".join(_col(f) for f in idx_c.fields)
             idx_suffix = "_".join(_col(f) for f in idx_c.fields)
             chunks.append(f"CREATE INDEX idx_{table}_{idx_suffix} ON {table} ({idx_cols});")
+        entity_enums = {v for f in entity.fields if f.type_name == "Enum" for v in f.type_args}
+        for uq in getattr(entity, "uniques", []):
+            uq_where = getattr(uq, "where", None)
+            if uq_where is None:
+                continue
+            uq_cols = ", ".join(_col(f) for f in uq.fields)
+            uq_suffix = "_".join(_col(f) for f in uq.fields)
+            where_sql = _sql_expr(uq_where, entity_enums)
+            if where_sql.startswith("(") and where_sql.endswith(")"):
+                where_sql = where_sql[1:-1]
+            chunks.append(
+                f"CREATE UNIQUE INDEX IF NOT EXISTS uq_{table}_{uq_suffix}_partial ON {table} ({uq_cols}) WHERE ({where_sql});"
+            )
     if any("ExactlyOnce" in transition.guarantees for transition in selected):
         chunks.append(
             """CREATE TABLE lx_contract_executions (

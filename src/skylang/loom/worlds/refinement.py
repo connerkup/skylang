@@ -243,12 +243,19 @@ def _verify_refinement_impl(
                 impl_syms[f.name] = sym
                 impl_prems.extend(prems)
             for inv in impl_ent.invariants:
+                if getattr(inv, "scope", None) == "pairwise":
+                    continue
                 impl_prems.append(
                     invariant_expr(inv.expression, ent_name, {}, {ent_name: impl_syms}, all_enums, {})
                 )
 
             # Every spec invariant must be entailed
+            spec_pairwise = [
+                sinv for sinv in spec_ent.invariants if getattr(sinv, "scope", None) == "pairwise"
+            ]
             for sinv in spec_ent.invariants:
+                if getattr(sinv, "scope", None) == "pairwise":
+                    continue
                 target = invariant_expr(sinv.expression, ent_name, {}, {ent_name: impl_syms}, all_enums, {})
                 status, witness = _check_not_entailed(impl_prems, target)
                 if status != "unsat":
@@ -259,6 +266,73 @@ def _verify_refinement_impl(
                     )
                 else:
                     report.checks.append({"scope": f"entity.{ent_name}.{sinv.name}", "status": "passed"})
+            if spec_pairwise:
+                pair_rows: list[dict] = []
+                pair_prems: list = []
+                for idx_r in (0, 1):
+                    r_syms: dict = {}
+                    for f in impl_ent.fields:
+                        sym, _fr, prems = symbolic_alloc(
+                            f"ref_pair_{ent_name}_{idx_r}_{f.name}",
+                            f.type_name,
+                            records=impl_recs,
+                            principals=impl_princs,
+                            entities=impl_ents,
+                            refinements=impl_refs,
+                            type_args=f.type_args,
+                        )
+                        r_syms[f.name] = sym
+                        pair_prems.extend(prems)
+                    for inv in impl_ent.invariants:
+                        if getattr(inv, "scope", None) is not None:
+                            continue
+                        pair_prems.append(
+                            invariant_expr(inv.expression, ent_name, {}, {ent_name: r_syms}, all_enums, {})
+                        )
+                    pair_rows.append(r_syms)
+                if "id" in pair_rows[0] and "id" in pair_rows[1]:
+                    pair_prems.append(pair_rows[0]["id"] != pair_rows[1]["id"])
+                for inv in impl_ent.invariants:
+                    if getattr(inv, "scope", None) == "pairwise" and getattr(inv, "pairwise_vars", None):
+                        va, vb = inv.pairwise_vars
+                        pair_prems.append(
+                            z3_expr(
+                                inv.expression,
+                                {va: pair_rows[0], vb: pair_rows[1]},
+                                {va: pair_rows[0], vb: pair_rows[1]},
+                                all_enums,
+                                {},
+                            )
+                        )
+                        pair_prems.append(
+                            z3_expr(
+                                inv.expression,
+                                {va: pair_rows[1], vb: pair_rows[0]},
+                                {va: pair_rows[1], vb: pair_rows[0]},
+                                all_enums,
+                                {},
+                            )
+                        )
+                for sinv in spec_pairwise:
+                    if not getattr(sinv, "pairwise_vars", None):
+                        continue
+                    va, vb = sinv.pairwise_vars
+                    target = z3_expr(
+                        sinv.expression,
+                        {va: pair_rows[0], vb: pair_rows[1]},
+                        {va: pair_rows[0], vb: pair_rows[1]},
+                        all_enums,
+                        {},
+                    )
+                    status, witness = _check_not_entailed(pair_prems, target)
+                    if status != "unsat":
+                        _fail(
+                            f"entity.{ent_name}.{sinv.name}",
+                            f"realization of {ent_name} does not entail spec pairwise invariant {sinv.name}",
+                            counterexample=witness,
+                        )
+                    else:
+                        report.checks.append({"scope": f"entity.{ent_name}.{sinv.name}", "status": "passed"})
 
             # Every spec field refinement predicate must be entailed
             for sf in spec_ent.fields:

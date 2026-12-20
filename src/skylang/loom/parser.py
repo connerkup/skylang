@@ -605,6 +605,12 @@ class LanguageXTransformer(Transformer):
         )
 
     def unique_decl(self, meta, items):
+        if items and not isinstance(items[-1], Token):
+            return UniqueConstraint(
+                fields=[str(i) for i in items[:-1]],
+                where=items[-1],
+                span=_meta_span(meta),
+            )
         return UniqueConstraint(fields=[str(i) for i in items], span=_meta_span(meta))
 
     def index_decl(self, meta, items):
@@ -771,6 +777,21 @@ class LanguageXTransformer(Transformer):
             )
         return Invariant(
             name=str(items[0]), expression=items[-1], scope=None, span=_meta_span(meta)
+        )
+
+    def pairwise_invariant_decl(self, meta, items):
+        name = str(items[0])
+        va = str(items[1])
+        vb = str(items[2])
+        expr = items[3]
+        if va == vb:
+            raise ParseError(f"pairwise invariant {name} variables must be distinct, got {va!r}")
+        return Invariant(
+            name=name,
+            expression=expr,
+            scope="pairwise",
+            pairwise_vars=(va, vb),
+            span=_meta_span(meta),
         )
 
     def store_decl(self, meta, items):

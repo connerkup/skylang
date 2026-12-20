@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 from decimal import Decimal
+import hashlib
 import json
 
 from skylang.clay.backend.wasm_compiler import compile_forge_module
@@ -622,7 +623,7 @@ def _emit_where_filters(pred: Expression, row_var: str, entity_bindings: set[str
                 and isinstance(clause.right.target, NameExpr)
                 and clause.right.target.name == row_var
             )
-            if left_is_row:
+            if left_is_row and not right_is_row:
                 col = _col(clause.left.field)
                 rhs_js = _constructor_value(clause.right, {}, value_names, entity_bindings)
                 if clause.op == "==" and rhs_js == "null":
@@ -634,10 +635,16 @@ def _emit_where_filters(pred: Expression, row_var: str, entity_bindings: set[str
                 sql_op = {"==": "=", "!=": "<>"}.get(clause.op, clause.op)
                 lines.append(f'.where("{col}", "{sql_op}", {rhs_js})')
                 continue
-            if right_is_row and clause.op in {"==", "!="}:
+            if right_is_row and not left_is_row:
                 col = _col(clause.right.field)
                 lhs_js = _constructor_value(clause.left, {}, value_names, entity_bindings)
-                sql_op = "=" if clause.op == "==" else "<>"
+                if clause.op == "==" and lhs_js == "null":
+                    lines.append(f'.whereNull("{col}")')
+                    continue
+                if clause.op == "!=" and lhs_js == "null":
+                    lines.append(f'.whereNotNull("{col}")')
+                    continue
+                sql_op = {"==": "=", "!=": "<>", "<": ">", "<=": ">=", ">": "<", ">=": "<="}[clause.op]
                 lines.append(f'.where("{col}", "{sql_op}", {lhs_js})')
                 continue
         raise ValueError(f"unsupported Db.where predicate clause {type(clause).__name__}")
@@ -1289,6 +1296,36 @@ def _emit_router_body(
 }});
 '''
 
+    advisory_lock_lines = ""
+    if not is_query:
+        entities_by_name = {ent.name: ent for ent in system.entities}
+        touched_ent_names = sorted(
+            {
+                selected.bindings[b]
+                for b in (
+                    {w.binding for w in selected.writes}
+                    | {c.binding for c in selected.creates}
+                )
+                if b in selected.bindings
+            }
+        )
+        lock_stmts = []
+        for ent_name in touched_ent_names:
+            ent_obj = entities_by_name.get(ent_name)
+            if ent_obj is None:
+                continue
+            needs_lock = any(
+                getattr(inv, "scope", None) == "pairwise" for inv in ent_obj.invariants
+            ) or any(
+                getattr(uq, "where", None) is not None for uq in getattr(ent_obj, "uniques", [])
+            )
+            if needs_lock:
+                lock_key = _advisory_lock_key(system.name, ent_name)
+                lock_stmts.append(
+                    f'    if (typeof (trx as any).raw === "function") await (trx as any).raw("SELECT pg_advisory_xact_lock(?)", [{lock_key}]);\n'
+                )
+        advisory_lock_lines = "".join(lock_stmts)
+
     return f'''export interface {input_iface} {{
 {iface_body}
 }}
@@ -1297,11 +1334,16 @@ export async function {execute_fn}(input: {input_iface}): Promise<{{ status: num
 {extracts}
 {checks}
 {hash_line}  return await db.transaction(async (trx: any) => {{
-{claim_block}{operations}
+{advisory_lock_lines}{claim_block}{operations}
   }});
 }}
 
 {route_handler}'''
+
+
+def _advisory_lock_key(system_name: str, entity_name: str) -> int:
+    digest = hashlib.sha256(f"{system_name}.{entity_name}".encode("utf-8")).digest()
+    return int.from_bytes(digest[:4], byteorder="big", signed=True)
 
 
 def _ts_type(type_name: str, refinements: dict | None = None) -> str:

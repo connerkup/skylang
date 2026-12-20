@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from decimal import Decimal
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 
 @dataclass(frozen=True)
@@ -44,12 +44,14 @@ class Invariant:
     name: str
     expression: "Expression"
     scope: Optional[str] = None
+    pairwise_vars: Optional[Tuple[str, str]] = None
     span: Optional[SourceSpan] = _span_field()
 
 
 @dataclass
 class UniqueConstraint:
     fields: List[str] = field(default_factory=list)
+    where: Optional["Expression"] = None
     span: Optional[SourceSpan] = _span_field()
 
 
