@@ -7,6 +7,7 @@ from skylang.loom.ast.nodes import (
     CallExpr,
     Entity,
     FieldExpr,
+    IfExpr,
     LiteralExpr,
     MigrateAssign,
     MigrateForEach,
@@ -80,6 +81,12 @@ def _subst_self_expr(expr, replacement: str):
         )
     if isinstance(expr, FieldExpr):
         return FieldExpr(target=_subst_self_expr(expr.target, replacement), field=expr.field)
+    if isinstance(expr, IfExpr):
+        return IfExpr(
+            condition=_subst_self_expr(expr.condition, replacement),
+            then_expr=_subst_self_expr(expr.then_expr, replacement),
+            else_expr=_subst_self_expr(expr.else_expr, replacement),
+        )
     if isinstance(expr, CallExpr):
         return CallExpr(
             function=expr.function,
@@ -170,7 +177,14 @@ def _sql_expr(expr, enum_values: set[str] | None = None) -> str:
     if isinstance(expr, UnaryExpr):
         if expr.op == "!":
             return f"(NOT {_sql_expr(expr.operand, enum_values)})"
+        if expr.op == "-":
+            return f"(-{_sql_expr(expr.operand, enum_values)})"
         raise ValueError(f"unsupported SQL unary operator {expr.op!r}")
+    if isinstance(expr, IfExpr):
+        c_sql = _sql_expr(expr.condition, enum_values)
+        t_sql = _sql_expr(expr.then_expr, enum_values)
+        e_sql = _sql_expr(expr.else_expr, enum_values)
+        return f"(CASE WHEN {c_sql} THEN {t_sql} ELSE {e_sql} END)"
     if isinstance(expr, FieldExpr):
         if isinstance(expr.target, NameExpr):
             if expr.field == "isNone":
@@ -186,13 +200,33 @@ def _sql_expr(expr, enum_values: set[str] | None = None) -> str:
         if expr.function in {"Duration.seconds", "Duration.minutes", "Duration.hours", "Duration.days"} and len(expr.args) == 1:
             mult = {"Duration.seconds": 1000, "Duration.minutes": 60000, "Duration.hours": 3600000, "Duration.days": 86400000}[expr.function]
             return f"({_sql_expr(expr.args[0], enum_values)} * {mult})"
+        if expr.function == "abs" and len(expr.args) == 1:
+            return f"ABS({_sql_expr(expr.args[0], enum_values)})"
+        if expr.function == "min" and len(expr.args) == 2:
+            return f"LEAST({_sql_expr(expr.args[0], enum_values)}, {_sql_expr(expr.args[1], enum_values)})"
+        if expr.function == "max" and len(expr.args) == 2:
+            return f"GREATEST({_sql_expr(expr.args[0], enum_values)}, {_sql_expr(expr.args[1], enum_values)})"
+        if expr.function == "distinct" and len(expr.args) >= 2:
+            rendered = [_sql_expr(a, enum_values) for a in expr.args]
+            pairs = [
+                f"({rendered[i]} <> {rendered[j]})"
+                for i in range(len(rendered))
+                for j in range(i + 1, len(rendered))
+            ]
+            return f"({' AND '.join(pairs)})"
         hint = ""
         if expr.function.endswith((".is_none", ".is_some", ".unwrap", ".unwrap_or", ".len", ".length")):
             hint = "; hint: use Loom property access (.isNone, .isSome, .unwrap, .length), unwrapOr(opt, default), or str.len(s)"
         raise ValueError(f"unsupported SQL invariant call {expr.function}{hint}")
     if isinstance(expr, BinaryExpr) and expr.op in {
-        "+", "-", "*", "/", ">=", "<=", ">", "<", "==", "!=", "&&", "||"
+        "+", "-", "*", "/", "%", ">=", "<=", ">", "<", "==", "!=", "&&", "||", "==>"
     }:
+        if expr.op == "==>":
+            lhs = _sql_expr(expr.left, enum_values)
+            rhs = _sql_expr(expr.right, enum_values)
+            return f"((NOT ({lhs})) OR ({rhs}))"
+        if expr.op == "%":
+            return f"MOD({_sql_expr(expr.left, enum_values)}, {_sql_expr(expr.right, enum_values)})"
         if expr.op in {"==", "!="}:
             left_none = isinstance(expr.left, LiteralExpr) and expr.left.value is None
             right_none = isinstance(expr.right, LiteralExpr) and expr.right.value is None
@@ -247,6 +281,13 @@ def _fk_clause(field) -> str:
 def emit_sql(
     system: System, transitions: TransitionProgram | None = None
 ) -> str:
+    if getattr(system, "defs", []):
+        import copy
+        from skylang.loom.ast.nodes import Program as _Program
+        from skylang.loom.ir.transition import inline_defs_in_program
+
+        system = copy.deepcopy(system)
+        inline_defs_in_program(_Program(systems=[system]))
     selected = (
         [item for item in transitions.transitions if item.system == system.name]
         if transitions is not None
@@ -395,8 +436,14 @@ def _sql_migrate_expr(expr, binding: str, enum_values: set[str] | None = None) -
             return _sql_migrate_expr(expr.args[0], binding, enum_values)
         raise ValueError(f"unsupported SQL migration call {expr.function}")
     if isinstance(expr, BinaryExpr) and expr.op in {
-        "+", "-", "*", "/", ">=", "<=", ">", "<", "==", "!=", "&&", "||"
+        "+", "-", "*", "/", "%", ">=", "<=", ">", "<", "==", "!=", "&&", "||", "==>"
     }:
+        if expr.op == "==>":
+            lhs = _sql_migrate_expr(expr.left, binding, enum_values)
+            rhs = _sql_migrate_expr(expr.right, binding, enum_values)
+            return f"((NOT ({lhs})) OR ({rhs}))"
+        if expr.op == "%":
+            return f"MOD({_sql_migrate_expr(expr.left, binding, enum_values)}, {_sql_migrate_expr(expr.right, binding, enum_values)})"
         if expr.op in {"==", "!="}:
             left_none = isinstance(expr.left, LiteralExpr) and expr.left.value is None
             right_none = isinstance(expr.right, LiteralExpr) and expr.right.value is None

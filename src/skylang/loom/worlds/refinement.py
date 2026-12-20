@@ -22,7 +22,7 @@ from typing import Any, Dict, List, Optional
 import z3
 
 from skylang.loom.ast.nodes import Program, System
-from skylang.loom.ir.transition import expression_to_source, lower_program
+from skylang.loom.ir.transition import expression_to_source, inline_defs_in_program, lower_program
 from skylang.loom.verify.smt import _Z3_LOCK, verify_program
 from skylang.loom.verify.symbolic import (
     SymbolicUnsupported,
@@ -139,6 +139,12 @@ def _verify_refinement_impl(
     spec_system: Optional[str] = None,
     impl_system: Optional[str] = None,
 ) -> RefinementReport:
+    import copy
+
+    spec_program = copy.deepcopy(spec_program)
+    impl_program = copy.deepcopy(impl_program)
+    inline_defs_in_program(spec_program)
+    inline_defs_in_program(impl_program)
     spec_sys = _select_system(spec_program, spec_system, "spec")
     impl_sys = _select_system(impl_program, impl_system, "impl")
 

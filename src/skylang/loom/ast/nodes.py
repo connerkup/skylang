@@ -222,6 +222,14 @@ class MatchExpr:
 
 
 @dataclass(frozen=True)
+class IfExpr:
+    condition: "Expression"
+    then_expr: "Expression"
+    else_expr: "Expression"
+    span: Optional[SourceSpan] = _span_field()
+
+
+@dataclass(frozen=True)
 class ArrayAccess:
     array: "Expression"
     index: "Expression"
@@ -238,7 +246,7 @@ class QuantifierExpr:
 
 
 Expression = Union[
-    NameExpr, LiteralExpr, UnaryExpr, FieldExpr, BinaryExpr, CallExpr, PatchExpr, MatchExpr, ArrayAccess, QuantifierExpr
+    NameExpr, LiteralExpr, UnaryExpr, FieldExpr, BinaryExpr, CallExpr, PatchExpr, MatchExpr, ArrayAccess, IfExpr, QuantifierExpr
 ]
 
 

@@ -242,7 +242,11 @@ patch_stmt: IDENT "=" patch_expr
 
 // --- Expressions (explicit precedence) --------------------------------------
 
-?expression: or_expr
+?expression: "if" implies_expr "then" expression "else" expression -> if_expr
+           | implies_expr
+
+?implies_expr: or_expr
+             | or_expr IMPLIES_OP implies_expr -> binop
 
 ?or_expr: and_expr
         | or_expr LOGIC_OR and_expr          -> binop
@@ -257,10 +261,14 @@ patch_stmt: IDENT "=" patch_expr
            | sum COMP_OP sum                 -> binop
 
 ?sum: product
-    | sum SUM_OP product                     -> binop
+    | sum PLUS_OP product                    -> binop
+    | sum MINUS_OP product                   -> binop
 
-?product: postfix
-        | product PRODUCT_OP postfix         -> binop
+?product: unary
+        | product PRODUCT_OP unary           -> binop
+
+?unary: MINUS_OP unary                       -> unaryop
+      | postfix
 
 ?postfix: atom
         | postfix "." IDENT                  -> field_access
@@ -294,8 +302,10 @@ LOGIC_OR: "||"
 LOGIC_AND: "&&"
 NOT_OP: "!"
 COMP_OP: ">=" | "<=" | "==" | "!=" | ">" | "<"
-SUM_OP: "+" | "-"
-PRODUCT_OP: "*" | "/"
+IMPLIES_OP: "==>"
+PLUS_OP: "+"
+MINUS_OP: "-"
+PRODUCT_OP: "*" | "/" | "%"
 
 ON_POLICY_ACTION.2: /(?<=[ \t])on[ \t]+(?:create|update|read)(?=[ \t]+[A-Za-z_])/
 ON_SCOPE.2: /(?<=[ \t])on[ \t]+(?:create|update)(?=[ \t]*(?::|[A-Za-z_]))/
