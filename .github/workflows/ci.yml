@@ -144,6 +144,7 @@ jobs:
             tests/test_v10_deep_e3_certificates.py \
             tests/test_v10_deterministic_collapse.py \
             tests/test_v10_lsp_server.py \
+            tests/test_agent_repair_and_mcp.py \
             tests/test_v13_e3_equality_goal.py
 
       - name: Build Python sdist and wheel

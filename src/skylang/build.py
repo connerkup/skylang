@@ -39,9 +39,10 @@ class BuildResult:
     files: List[str] = field(default_factory=list)
     diagnostics: List[Dict[str, Any]] = field(default_factory=list)
     manifest: Dict[str, Any] = field(default_factory=dict)
+    repair: Dict[str, Any] = field(default_factory=dict)
 
     def as_dict(self) -> Dict[str, Any]:
-        return {
+        payload: Dict[str, Any] = {
             "halted": self.halted,
             "out_dir": self.out_dir,
             "system": self.system,
@@ -49,6 +50,9 @@ class BuildResult:
             "diagnostics": list(self.diagnostics),
             "manifest": dict(self.manifest),
         }
+        if self.repair:
+            payload["repair"] = dict(self.repair)
+        return payload
 
 
 def _camel_case(name: str) -> str:
@@ -1172,13 +1176,19 @@ def build_project(
 ) -> BuildResult:
     """Compile a verified SkyLang project and emit a deployable Node/PG16 service + SDK."""
     out = Path(out_dir).resolve()
+    from skylang.repair import build_build_repair, build_check_repair
+
     res, loaded = compile_project(target, run_surfaces=False, use_cache=use_cache)
     if res.halted or loaded is None:
-        return BuildResult(
+        br = BuildResult(
             halted=True,
             out_dir=str(out),
             diagnostics=list(res.diagnostics),
         )
+        br.repair = build_build_repair(
+            br, compile_result=res, loaded=loaded, target=Path(target)
+        )
+        return br
 
     system = loaded.program.systems[0]
     lxd_diags: List[Dict[str, Any]] = []
@@ -1219,12 +1229,14 @@ def build_project(
                 }
             )
     if lxd_diags:
-        return BuildResult(
+        br = BuildResult(
             halted=True,
             out_dir=str(out),
             system=system.name,
             diagnostics=lxd_diags,
         )
+        br.repair = build_check_repair(br, loaded=loaded, target=Path(target))
+        return br
 
     transitions_prog = lower_system(system)
     # Build TransitionProgram wrapper for query + transition lookup
@@ -1377,10 +1389,12 @@ main().catch((err) => {
     }
     _write("build_manifest.json", json.dumps(manifest, indent=2) + "\n")
 
-    return BuildResult(
+    br = BuildResult(
         halted=False,
         out_dir=str(out),
         system=system.name,
         files=sorted(written),
         manifest=manifest,
     )
+    br.repair = build_build_repair(br, loaded=loaded, target=Path(target))
+    return br
