@@ -76,6 +76,7 @@ jobs:
             tests/test_grammar_parser.py \
             tests/test_craftsman_ergonomics.py \
             tests/test_transition_verification.py \
+            tests/test_multirow_aliasing_and_distinct.py \
             tests/test_numeric_tower.py \
             tests/test_semantic_integrity.py \
             tests/test_smt_verifier.py \
