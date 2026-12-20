@@ -241,17 +241,22 @@ export function requirePrincipalMiddleware(
     } catch {
       return res.status(401).json({ error: "UNAUTHORIZED" });
     }
+    const hasOwn = (obj: Record<string, unknown>, key: string): boolean =>
+      Object.prototype.hasOwnProperty.call(obj, key);
     const sanitized: Record<string, unknown> = {};
     for (const spec of specs) {
-      const rawVal = claims[spec.name];
+      const hasClaim = hasOwn(claims, spec.name);
+      const rawVal = hasClaim ? claims[spec.name] : undefined;
       const val =
-        (rawVal === undefined || rawVal === null) && spec.name === "id" && !hasExplicitSub
+        !hasClaim && spec.name === "id" && !hasExplicitSub && hasOwn(claims, "sub")
           ? claims.sub
           : rawVal;
       if (!validatePrincipalField(val, spec)) {
         return res.status(401).json({ error: "UNAUTHORIZED" });
       }
-      sanitized[spec.name] = val;
+      const isUuidType =
+        spec.type === "UUID" || (spec.type.startsWith("Ref<") && spec.type.endsWith(">"));
+      sanitized[spec.name] = isUuidType && typeof val === "string" ? val.toLowerCase() : val;
     }
     (res.locals as Record<string, unknown>)[SKYLANG_PRINCIPAL_LOCAL] = sanitized;
     return next();

@@ -52,6 +52,13 @@ SYSTEM_LX = """system VaultGuard:
     v = Vault(id: vault_id, org_id: actor.org_id, balance: balance)
     Db.save(v)
 
+  contract AuditVault(request_id: UUID, actor: Operator, vault_id: UUID, initiator_id: UUID):
+    guarantee: ExactlyOnce, Atomic
+    idempotency: request_id
+    require actor.id != initiator_id else "SELF_DENIED"
+    v = Db.get(Vault, vault_id) else "NOT_FOUND"
+    require v.org_id == actor.org_id else "FORBIDDEN"
+
   query GetVault(actor: Operator, vault_id: UUID) -> List<Vault, 1>:
     rows = Db.where(Vault, row => row.id == vault_id && row.org_id == actor.org_id, limit: 1)
     return rows
@@ -296,11 +303,43 @@ async function main() {
       throw new Error("sub fallback allowed cross-actor replay: " + subReplayOtherActor.status);
     }
 
-    // P1-3: Malformed claims, bad enum role, non-numeric exp, alg=none -> all 401
+    // Uppercase UUID claims (e.g. Entra / .NET Guid) must canonicalize to lowercase
+    // for tenant matching, idempotency binding, and SoD actor.id != initiator_id checks.
+    const tokUpperSub = signJwtHs256({ sub: userA.toUpperCase(), org_id: orgA.toUpperCase(), role: "Admin" }, secret);
+    const upperGetRes = await fetch(`${baseUrl}/getvault?vault_id=${vaultA.toUpperCase()}`, {
+      headers: { authorization: `Bearer ${tokUpperSub}` },
+    });
+    const upperGetRows = await upperGetRes.json();
+    if (upperGetRes.status !== 200 || !Array.isArray(upperGetRows) || upperGetRows.length !== 1) {
+      throw new Error("uppercase UUID sub/org_id GET failed: " + JSON.stringify(upperGetRows));
+    }
+    const upperReplayRes = await fetch(`${baseUrl}/createvault`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${tokUpperSub}` },
+      body: JSON.stringify({ request_id: reqId1.toUpperCase(), vault_id: vaultA.toUpperCase(), balance: 500 }),
+    });
+    if (upperReplayRes.status !== 200) {
+      throw new Error("uppercase UUID replay failed (expected 200): " + upperReplayRes.status);
+    }
+    const upperSodRes = await fetch(`${baseUrl}/auditvault`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${tokUpperSub}` },
+      body: JSON.stringify({
+        request_id: "88888888-8888-4888-8888-888888888888",
+        vault_id: vaultA,
+        initiator_id: userA,
+      }),
+    });
+    if (upperSodRes.status !== 400) {
+      throw new Error("uppercase UUID bypassed actor.id != initiator_id SoD check: " + upperSodRes.status);
+    }
+
+    // P1-3: Malformed claims, explicit null id, bad enum role, non-numeric exp, alg=none -> all 401
     const badTokens = [
       signRawJwt({ alg: "HS256", typ: "JWT" }, { id: "not-a-uuid", org_id: orgA, role: "Admin" }, secret),
       signRawJwt({ alg: "HS256", typ: "JWT" }, { sub: "not-a-uuid", org_id: orgA, role: "Admin" }, secret),
       signRawJwt({ alg: "HS256", typ: "JWT" }, { id: "not-a-uuid", sub: userA, org_id: orgA, role: "Admin" }, secret),
+      signRawJwt({ alg: "HS256", typ: "JWT" }, { id: null, sub: userA, org_id: orgA, role: "Admin" }, secret),
       signRawJwt({ alg: "HS256", typ: "JWT" }, { id: userA, org_id: orgA, role: "SuperGod" }, secret),
       signRawJwt({ alg: "HS256", typ: "JWT" }, { id: userA, role: "Admin" }, secret),
       signRawJwt({ alg: "HS256", typ: "JWT" }, { ...adminA, exp: "1" }, secret),

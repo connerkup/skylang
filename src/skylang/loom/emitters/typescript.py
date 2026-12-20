@@ -662,8 +662,14 @@ def _emit_router_body(
         opt_inner = _unwrap_optional(param.type_name)
         list_info = _unwrap_list(param.type_name)
         if opt_inner is not None:
+            is_uuid_opt = opt_inner == "UUID" or (opt_inner.startswith("Ref<") and opt_inner.endswith(">"))
             iface_fields.append(f"  {param.name}?: {_ts_type(opt_inner, refinements)} | null;")
-            extract_lines.append(f"  const {param.name} = input.{param.name} ?? null;")
+            if is_uuid_opt:
+                extract_lines.append(
+                    f'  const {param.name} = typeof input.{param.name} === "string" ? input.{param.name}.toLowerCase() : (input.{param.name} ?? null);'
+                )
+            else:
+                extract_lines.append(f"  const {param.name} = input.{param.name} ?? null;")
             for check_line in _scalar_validation(param.name, opt_inner, reject, refinements):
                 validations.append(f"  if ({param.name} !== null) {{\n  {check_line}\n  }}")
         elif list_info is not None:
@@ -690,7 +696,10 @@ def _emit_router_body(
         elif param.type_name in principals:
             pr = principals[param.type_name]
             iface_fields.append(f"  {param.name}: {param.type_name};")
-            extract_lines.append(f"  const {param.name} = input.{param.name};")
+            extract_lines.append(
+                f'  const {param.name} = input.{param.name} && typeof input.{param.name} === "object" '
+                f"? {{ ...input.{param.name} }} : input.{param.name};"
+            )
             validations.append(
                 f'  if (!{param.name} || typeof {param.name} !== "object") throw new HttpError(400, "{reject}");'
             )
@@ -698,14 +707,24 @@ def _emit_router_body(
                 validations.extend(
                     _scalar_validation(f"{param.name}.{fld.name}", fld.type_name, reject, refinements)
                 )
+                if fld.type_name == "UUID" or (fld.type_name.startswith("Ref<") and fld.type_name.endswith(">")):
+                    validations.append(
+                        f"  {param.name}.{fld.name} = {param.name}.{fld.name}.toLowerCase();"
+                    )
                 if fld.type_name == "Enum" and fld.type_args:
                     allowed = ", ".join(repr(v) for v in fld.type_args)
                     validations.append(
                         f'  if (![{allowed}].includes({param.name}.{fld.name})) throw new HttpError(400, "{reject}");'
                     )
         else:
+            is_uuid_param = param.type_name == "UUID" or (param.type_name.startswith("Ref<") and param.type_name.endswith(">"))
             iface_fields.append(f"  {param.name}: {_ts_type(param.type_name, refinements)};")
-            extract_lines.append(f"  const {param.name} = input.{param.name};")
+            if is_uuid_param:
+                extract_lines.append(
+                    f'  const {param.name} = typeof input.{param.name} === "string" ? input.{param.name}.toLowerCase() : input.{param.name};'
+                )
+            else:
+                extract_lines.append(f"  const {param.name} = input.{param.name};")
             validations.extend(_scalar_validation(param.name, param.type_name, reject, refinements))
 
     params = ", ".join(param.name for param in contract.params)
