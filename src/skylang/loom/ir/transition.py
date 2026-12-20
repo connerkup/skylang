@@ -521,6 +521,41 @@ def _expression_type(
             if lt == rt:
                 return lt
             return "Quantity" if "Quantity" in {lt, rt} else lt
+        if expr.function == "distinct":
+            if len(expr.args) < 2:
+                raise TransitionLoweringError("distinct() requires at least 2 arguments")
+            arg_types = [
+                _resolve_base_type(
+                    _expression_type(
+                        a, params, bindings, entities, enum_values, records, forge_sigs, principals, refinements, adts, allow_old=allow_old
+                    ),
+                    refinements,
+                )
+                for a in expr.args
+            ]
+            for i in range(len(arg_types)):
+                for j in range(i + 1, len(arg_types)):
+                    lt = _widen_zero(expr.args[i], arg_types[i], arg_types[j])
+                    rt = _widen_zero(expr.args[j], arg_types[j], arg_types[i])
+                    if {lt, rt} <= NUMERIC_TYPES:
+                        try:
+                            comparison_operands(lt, rt)
+                        except NumericDomainError as exc:
+                            raise TransitionLoweringError(
+                                f"distinct(): {exc}"
+                            ) from exc
+                    elif (
+                        (_unwrap_ref(lt) is not None and rt == "UUID")
+                        or (_unwrap_ref(rt) is not None and lt == "UUID")
+                        or (_unwrap_ref(lt) is not None and _unwrap_ref(rt) is not None and lt == rt)
+                        or (_unwrap_optional(lt) is not None and _unwrap_optional(rt) is not None and (lt == rt or "Optional<None>" in {lt, rt}))
+                    ):
+                        pass
+                    elif lt != rt:
+                        raise TransitionLoweringError(
+                            f"distinct(): cannot compare {lt} and {rt}"
+                        )
+            return "Bool"
         if adts:
             for adt in adts.values():
                 for v in adt.variants:

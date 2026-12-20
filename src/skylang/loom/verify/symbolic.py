@@ -298,6 +298,39 @@ def coerce_optional(value: Any, inner_type: str) -> Z3Optional:
     raise SymbolicUnsupported(f"expected Optional<{inner_type}>, got {type(value).__name__}")
 
 
+def _sym_equal(a: Any, b: Any) -> z3.BoolRef:
+    """Structural Z3 equality across scalars, Optional, List, ADT, and record/entity dicts."""
+    if isinstance(a, Z3Optional) and isinstance(b, Z3Optional):
+        if a.inner_type == "None" and b.inner_type == "None":
+            return z3.BoolVal(True)
+        if a.inner_type == "None":
+            return z3.Not(b.is_some)
+        if b.inner_type == "None":
+            return z3.Not(a.is_some)
+        return z3.And(
+            a.is_some == b.is_some,
+            z3.Implies(a.is_some, _sym_equal(a.value, b.value)),
+        )
+    if isinstance(a, Z3List) and isinstance(b, Z3List):
+        n = min(len(a.elements), len(b.elements))
+        clauses: List[z3.BoolRef] = [a.length == b.length]
+        for idx in range(n):
+            clauses.append(z3.Implies(idx < a.length, _sym_equal(a.elements[idx], b.elements[idx])))
+        return z3.And(*clauses)
+    if isinstance(a, Z3ADT) and isinstance(b, Z3ADT):
+        clauses = [a.tag == b.tag]
+        for vn in a.variants:
+            if vn in b.variants:
+                v_eqs = [_sym_equal(a.variants[vn][fn], b.variants[vn][fn]) for fn in a.variants[vn] if fn in b.variants[vn]]
+                if v_eqs:
+                    clauses.append(z3.Implies(a.tag == z3.StringVal(vn), z3.And(*v_eqs)))
+        return z3.And(*clauses)
+    if isinstance(a, dict) and isinstance(b, dict):
+        keys = [k for k in a if k in b]
+        return z3.And(*[_sym_equal(a[k], b[k]) for k in keys]) if keys else z3.BoolVal(True)
+    return a == b
+
+
 def ite_sym(cond: z3.BoolRef, a: Any, b: Any) -> Any:
     if isinstance(a, Z3ADT) and isinstance(b, Z3ADT):
         return Z3ADT(
@@ -494,6 +527,19 @@ def z3_expr(
             a = z3_expr(expr.args[0], names, fields, enum_values, fresh, type_of, side, forge_sigs, assumptions, deterministic_forge, records, adts, pre_names=pre_names, pre_fields=pre_fields)
             b = z3_expr(expr.args[1], names, fields, enum_values, fresh, type_of, side, forge_sigs, assumptions, deterministic_forge, records, adts, pre_names=pre_names, pre_fields=pre_fields)
             return z3.If(a <= b, a, b) if expr.function == "min" else z3.If(a >= b, a, b)
+        if expr.function == "distinct":
+            if len(expr.args) < 2:
+                raise SymbolicUnsupported("distinct() requires at least 2 arguments")
+            arg_vals = [
+                z3_expr(a, names, fields, enum_values, fresh, type_of, side, forge_sigs, assumptions, deterministic_forge, records, adts, pre_names=pre_names, pre_fields=pre_fields)
+                for a in expr.args
+            ]
+            neqs = [
+                z3.Not(_sym_equal(arg_vals[i], arg_vals[j]))
+                for i in range(len(arg_vals))
+                for j in range(i + 1, len(arg_vals))
+            ]
+            return neqs[0] if len(neqs) == 1 else z3.And(*neqs)
         if adts:
             for adt in adts.values():
                 for v in adt.variants:
@@ -975,9 +1021,14 @@ def encode_contract_world(
     fresh: Dict[str, z3.ExprRef] = {}
     changed: Set[str] = set()
     constructed: Set[str] = set()
+    world_write_guards: Dict[str, List[z3.BoolRef]] = {}
+    world_read_lookups: List[Tuple[str, str]] = []
 
     encoding.param_symbols = dict(names)
     for access in transition.reads:
+        if access.field == "__where__":
+            continue
+        world_read_lookups.append((access.binding, access.entity))
         entity = entities[access.entity]
         fields[access.binding] = {}
         for declared in entity.fields:
@@ -1008,6 +1059,28 @@ def encode_contract_world(
                     fresh,
                 )
             )
+
+    # PK -> Row functional congruence across pre-state lookups of the same entity.
+    for i in range(len(world_read_lookups)):
+        b1, e1 = world_read_lookups[i]
+        if "id" not in world_pre_fields.get(b1, {}):
+            continue
+        for j in range(i + 1, len(world_read_lookups)):
+            b2, e2 = world_read_lookups[j]
+            if e1 != e2 or "id" not in world_pre_fields.get(b2, {}):
+                continue
+            eq_fields = [
+                _sym_equal(world_pre_fields[b1][fname], world_pre_fields[b2][fname])
+                for fname in world_pre_fields[b1]
+                if fname != "id" and fname in world_pre_fields[b2]
+            ]
+            if eq_fields:
+                encoding.premises.append(
+                    z3.Implies(
+                        world_pre_fields[b1]["id"] == world_pre_fields[b2]["id"],
+                        z3.And(*eq_fields),
+                    )
+                )
 
     def exec_world_block(
         ops: List[Statement],
@@ -1171,6 +1244,9 @@ def encode_contract_world(
                 cur_fields[binding] = dict(cur_fields[binding])
                 cur_fields[binding][operation.target.field] = updated
                 changed.add(binding)
+                world_write_guards.setdefault(binding, []).append(
+                    guard if guard is not None else z3.BoolVal(True)
+                )
             elif isinstance(operation, IfStatement):
                 cond_z3 = z3_expr(
                     operation.condition,
@@ -1354,6 +1430,23 @@ def encode_contract_world(
                 )
 
     exec_world_block(transition.operations, names, fields, None)
+
+    for i in range(len(world_read_lookups)):
+        b1, e1 = world_read_lookups[i]
+        if b1 not in changed or "id" not in world_pre_fields.get(b1, {}):
+            continue
+        for j in range(i + 1, len(world_read_lookups)):
+            b2, e2 = world_read_lookups[j]
+            if e1 != e2 or b2 not in changed or "id" not in world_pre_fields.get(b2, {}):
+                continue
+            w1 = z3.Or(*world_write_guards.get(b1, [z3.BoolVal(True)]))
+            w2 = z3.Or(*world_write_guards.get(b2, [z3.BoolVal(True)]))
+            encoding.premises.append(
+                z3.Implies(
+                    z3.And(w1, w2),
+                    world_pre_fields[b1]["id"] != world_pre_fields[b2]["id"],
+                )
+            )
 
     for binding, fmap in fields.items():
         ent_name = transition.bindings.get(binding)

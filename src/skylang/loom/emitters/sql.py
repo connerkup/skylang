@@ -206,6 +206,14 @@ def _sql_expr(expr, enum_values: set[str] | None = None) -> str:
             return f"LEAST({_sql_expr(expr.args[0], enum_values)}, {_sql_expr(expr.args[1], enum_values)})"
         if expr.function == "max" and len(expr.args) == 2:
             return f"GREATEST({_sql_expr(expr.args[0], enum_values)}, {_sql_expr(expr.args[1], enum_values)})"
+        if expr.function == "distinct" and len(expr.args) >= 2:
+            rendered = [_sql_expr(a, enum_values) for a in expr.args]
+            pairs = [
+                f"({rendered[i]} <> {rendered[j]})"
+                for i in range(len(rendered))
+                for j in range(i + 1, len(rendered))
+            ]
+            return f"({' AND '.join(pairs)})"
         hint = ""
         if expr.function.endswith((".is_none", ".is_some", ".unwrap", ".unwrap_or", ".len", ".length")):
             hint = "; hint: use Loom property access (.isNone, .isSome, .unwrap, .length), unwrapOr(opt, default), or str.len(s)"
