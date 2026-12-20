@@ -201,6 +201,34 @@ def test_build_collapse_and_merge_repair_payloads(tmp_path: Path, capsys):
     assert merge_out["repair"]["action_required"] == "resolve_semantic_merge"
     assert merge_out["repair"]["items"][0]["code"] == "LXW008"
 
+    # Multi-contract ProgramMergeResult-shaped container aggregates child items
+    from types import SimpleNamespace
+    from skylang.repair import build_merge_repair
+
+    fake_child_ok = SimpleNamespace(
+        verdict="clean",
+        scope={"system": "Probe", "contract": "Ok"},
+        witnesses=[],
+        failures=[],
+    )
+    fake_child_bad = SimpleNamespace(
+        verdict="exclusive",
+        scope={"system": "Probe", "contract": "Conflict"},
+        witnesses=[SimpleNamespace(as_dict=lambda: {"region": "joint", "notes": "disjoint"})],
+        failures=[],
+    )
+    fake_prog = SimpleNamespace(
+        verdict="exclusive",
+        system="Probe",
+        results={"Probe/Ok": fake_child_ok, "Probe/Conflict": fake_child_bad},
+        failures=[SimpleNamespace(code="LXW003", message="missing contract")],
+    )
+    prog_rep = build_merge_repair(fake_prog)
+    assert prog_rep["schema"] == REPAIR_SCHEMA
+    assert prog_rep["ok"] is False
+    assert prog_rep["action_required"] == "resolve_semantic_merge"
+    assert [it["code"] for it in prog_rep["items"]] == ["LXW008", "LXW003"]
+
 
 def test_mcp_stdio_ndjson_content_length_and_root_confinement(tmp_path: Path):
     ws = tmp_path / "ws"
@@ -246,6 +274,7 @@ def test_mcp_stdio_ndjson_content_length_and_root_confinement(tmp_path: Path):
         )
         init = recv_ndjson()
         assert init["result"]["serverInfo"]["name"] == "skylang-mcp"
+        assert init["result"]["capabilities"] == {"tools": {"listChanged": False}}
         send_ndjson({"jsonrpc": "2.0", "method": "notifications/initialized"})
 
         send_ndjson({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
@@ -289,6 +318,11 @@ def test_mcp_stdio_ndjson_content_length_and_root_confinement(tmp_path: Path):
         )
         nul = recv_ndjson()["result"]
         assert nul["isError"] is True
+
+        # Strict JSON-RPC 2.0: explicit "id": null receives a response (not treated as notification)
+        send_ndjson({"jsonrpc": "2.0", "id": None, "method": "ping", "params": {}})
+        null_resp = recv_ndjson()
+        assert "id" in null_resp and null_resp["id"] is None and null_resp["result"] == {}
     finally:
         proc.stdin.close()
         proc.wait(timeout=10)

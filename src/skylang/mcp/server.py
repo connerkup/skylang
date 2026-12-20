@@ -295,8 +295,8 @@ class McpServer:
         req_id = msg.get("id")
         params = msg.get("params") or {}
 
-        # Notifications have no id and expect no response.
-        if req_id is None:
+        # Notifications have no "id" member and expect no response.
+        if "id" not in msg:
             return None
 
         if method == "initialize":
@@ -307,7 +307,7 @@ class McpServer:
                 "id": req_id,
                 "result": {
                     "protocolVersion": ver,
-                    "capabilities": {"tools": {}},
+                    "capabilities": {"tools": {"listChanged": False}},
                     "serverInfo": {"name": "skylang-mcp", "version": __version__},
                 },
             }

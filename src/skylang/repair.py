@@ -650,12 +650,40 @@ def build_collapse_result_repair(res: Any, *, target: Optional[Path] = None) -> 
 
 
 def build_merge_repair(result: Any) -> Dict[str, Any]:
-    """Build a `skylang.repair.v1` payload for `skylang merge`."""
+    """Build a `skylang.repair.v1` payload for `skylang merge` (single- or multi-contract)."""
     verdict = getattr(getattr(result, "verdict", None), "value", str(getattr(result, "verdict", "")))
+    results_map = getattr(result, "results", None)
+    if isinstance(results_map, dict):
+        items: List[Dict[str, Any]] = []
+        default_sys = str(getattr(result, "system", "") or "")
+        for _scope_key, child in sorted(results_map.items()):
+            child_rep = build_merge_repair(child)
+            items.extend(child_rep["items"])
+        for fail in getattr(result, "failures", []) or []:
+            items.append(
+                _make_item(
+                    code=str(getattr(fail, "code", "LXW000")),
+                    stage="world_merge",
+                    severity="error",
+                    system=default_sys,
+                    symbol=default_sys,
+                    status=verdict,
+                    message=str(getattr(fail, "message", "")),
+                    hint="Align system names, contract names, and observation profiles across base, ours, and theirs before merging.",
+                )
+            )
+        ok = verdict == "clean" and not items
+        return {
+            "schema": REPAIR_SCHEMA,
+            "ok": ok,
+            "action_required": "none" if ok else "resolve_semantic_merge",
+            "items": items,
+        }
+
     scope = dict(getattr(result, "scope", {}) or {})
     system = str(scope.get("system") or "")
     contract = str(scope.get("contract") or "")
-    items: List[Dict[str, Any]] = []
+    items = []
 
     if verdict == "exclusive":
         witnesses = [w.as_dict() for w in getattr(result, "witnesses", []) or []]
