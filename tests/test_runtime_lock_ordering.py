@@ -319,3 +319,190 @@ def test_bidirectional_concurrent_transfers_pg16_zero_deadlocks(tmp_path: Path):
             subprocess.run([str(psql), "-X", "-d", admin_url, "-c", f"DROP DATABASE IF EXISTS {iso_db};"], capture_output=True, check=False)
         if started:
             subprocess.run([str(pg_ctl), "-D", str(data_dir), "-m", "fast", "stop"], capture_output=True, check=False)
+
+
+def test_string_pk_case_sensitivity_prelookup_order_and_aliased_mutation_rejection():
+    if shutil.which("npx") is None or not (TSCHECK / "node_modules").is_dir():
+        pytest.skip("tooling/tscheck Node dependencies are required")
+
+    src = """system LockHardening {
+  entity Sku {
+    id: String
+    stock: Int
+    invariant bounds: stock >= 0 && stock <= 10000
+  }
+  entity Account {
+    id: UUID
+    balance: Int
+    invariant bounds: balance >= 0 && balance <= 10000000
+  }
+  store Db: Relational<Sku, Account>
+
+  contract Move2(requestId: UUID, aId: String, bId: String, qty: Int) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: requestId
+    onExecute {
+      ensure qty >= 1 && qty <= 1000 else reject("BAD_QTY")
+      a = Db.get(Sku, aId) else reject("A_NF")
+      b = Db.get(Sku, bId) else reject("B_NF")
+      ensure a.stock >= qty && b.stock <= 10000 - qty else reject("BAD_STOCK")
+      a.stock = a.stock - qty
+      b.stock = b.stock + qty
+      Db.save(a, b)
+    }
+  }
+
+  contract Move3(requestId: UUID, aId: String, bId: String, cId: String, qty: Int) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: requestId
+    onExecute {
+      ensure qty >= 1 && qty <= 100 else reject("BAD_QTY")
+      a = Db.get(Sku, aId) else reject("A_NF")
+      b = Db.get(Sku, bId) else reject("B_NF")
+      c = Db.get(Sku, cId) else reject("C_NF")
+      ensure a.stock >= qty && b.stock >= qty && c.stock <= 10000 - qty - qty else reject("BAD_STOCK")
+      a.stock = a.stock - qty
+      b.stock = b.stock - qty
+      c.stock = c.stock + qty + qty
+      Db.save(a, b, c)
+    }
+  }
+
+  contract TransferWithGuards(requestId: UUID, fromId: UUID, toId: UUID, amount: Int) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: requestId
+    onExecute {
+      ensure fromId != toId else reject("SELF_TRANSFER")
+      let targetId: UUID = toId
+      src = Db.get(Account, fromId) else reject("SRC_NF")
+      dst = Db.get(Account, targetId) else reject("DST_NF")
+      ensure amount >= 1 && amount <= 1000000 else reject("BAD_AMT")
+      ensure src.balance >= amount && dst.balance <= 10000000 - amount else reject("BAD")
+      src.balance = src.balance - amount
+      dst.balance = dst.balance + amount
+      Db.save(src, dst)
+    }
+  }
+
+  contract TransferUnguarded(requestId: UUID, fromId: UUID, toId: UUID, amount: Int) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: requestId
+    onExecute {
+      ensure amount >= 1 && amount <= 1000 else reject("BAD_AMT")
+      src = Db.get(Account, fromId) else reject("SRC_NF")
+      dst = Db.get(Account, toId) else reject("DST_NF")
+      ensure src.balance >= amount && dst.balance <= 10000000 - amount else reject("BAD")
+      src.balance = src.balance - amount
+      dst.balance = dst.balance + amount
+      Db.save(src, dst)
+    }
+  }
+}
+"""
+    res = compile_source(src, run_surfaces=False, use_cache=False)
+    assert not res.halted, res.diagnostics
+    ts = res.emissions["typescript"]
+    assert ".toLowerCase()" not in ts.split("move3RouterExecute")[0].split("move2RouterExecute")[1]
+    assert 'ALIASED_ROW_MUTATION' in ts
+
+    workdir = TSCHECK / "generated" / "runtime_lock_hardening"
+    if workdir.exists():
+        shutil.rmtree(workdir)
+    workdir.mkdir(parents=True)
+    try:
+        (workdir / "infrastructure.ts").write_text(
+            'export { db, eventQueue, resetMemoryDb, seedTable, dumpTable, sentMessages } from "../../memory_runtime";\n',
+            encoding="utf-8",
+        )
+        (workdir / "typescript.ts").write_text(ts, encoding="utf-8")
+        (workdir / "driver.ts").write_text(
+            """
+import assert from "node:assert/strict";
+import { resetMemoryDb, seedTable, dumpTable } from "./infrastructure";
+import {
+  move2RouterExecute,
+  move3RouterExecute,
+  transferWithGuardsRouterExecute,
+  transferUnguardedRouterExecute,
+} from "./typescript";
+
+const A = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+const MISSING = "99999999-9999-4999-8999-999999999999";
+
+async function main() {
+  resetMemoryDb();
+  seedTable("skus", [
+    { id: "SKU_A", stock: 100 },
+    { id: "sku_a", stock: 10 },
+    { id: "SKU_B", stock: 50 },
+    { id: "SKU_C", stock: 20 },
+  ]);
+  seedTable("accounts", [{ id: A, balance: 500 }]);
+
+  // 1. 2-lookup case-sensitive String PKs must NOT collapse SKU_A and sku_a
+  await move2RouterExecute({
+    requestId: "11111111-1111-4111-8111-111111111111",
+    aId: "SKU_A",
+    bId: "sku_a",
+    qty: 5,
+  });
+  let byId = new Map(dumpTable("skus").map((r: any) => [r.id, r.stock]));
+  assert.equal(byId.get("SKU_A"), 95);
+  assert.equal(byId.get("sku_a"), 15);
+
+  // 2. 3-lookup case-sensitive String PKs must NOT 404 due to lowercasing
+  await move3RouterExecute({
+    requestId: "22222222-2222-4222-8222-222222222222",
+    aId: "SKU_A",
+    bId: "SKU_B",
+    cId: "SKU_C",
+    qty: 10,
+  });
+  byId = new Map(dumpTable("skus").map((r: any) => [r.id, r.stock]));
+  assert.equal(byId.get("SKU_A"), 85);
+  assert.equal(byId.get("SKU_B"), 40);
+  assert.equal(byId.get("SKU_C"), 40);
+
+  // 3. Pre-lookup ensure runs before DB lock / 404, and let targetId does not TDZ
+  await assert.rejects(
+    () => transferWithGuardsRouterExecute({
+      requestId: "33333333-3333-4333-8333-333333333333",
+      fromId: MISSING,
+      toId: MISSING,
+      amount: 10,
+    }),
+    (err: any) => err.status === 400 && err.code === "SELF_TRANSFER",
+  );
+
+  // 4. Unguarded duplicate mutable row binding fails closed with 409 ALIASED_ROW_MUTATION
+  await assert.rejects(
+    () => transferUnguardedRouterExecute({
+      requestId: "44444444-4444-4444-8444-444444444444",
+      fromId: A,
+      toId: A,
+      amount: 100,
+    }),
+    (err: any) => err.status === 409 && err.code === "ALIASED_ROW_MUTATION",
+  );
+  const accs = new Map(dumpTable("accounts").map((r: any) => [r.id, r.balance]));
+  assert.equal(accs.get(A), 500);
+
+  console.log(JSON.stringify({ ok: true }));
+}
+
+main().catch((e) => { console.error(e); process.exit(1); });
+""",
+            encoding="utf-8",
+        )
+        npx_bin = shutil.which("npx") or "npx"
+        proc = subprocess.run(
+            [npx_bin, "ts-node", "--transpile-only", "driver.ts"],
+            cwd=workdir,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert json.loads(proc.stdout.strip().splitlines()[-1]) == {"ok": True}
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)

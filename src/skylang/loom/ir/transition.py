@@ -1290,15 +1290,17 @@ def _lower_system_execs(system: System, *, is_query: bool) -> List[Transition]:
         # Canonical deadlock-free lock ordering over independent top-level lookups
         if not is_query:
             indep_lookups: List[Tuple[str, str, str]] = []
-            seen_row_bindings: set[str] = set()
+            seen_non_param_bindings: set[str] = set()
             for op in contract.body:
                 if isinstance(op, LookupStatement):
                     key_names = _collect_expr_names(op.key)
-                    if not (key_names & seen_row_bindings):
+                    if not (key_names & seen_non_param_bindings):
                         indep_lookups.append(
                             (op.entity.lower() + "s", op.binding, expression_to_source(op.key))
                         )
-                    seen_row_bindings.add(op.binding)
+                    seen_non_param_bindings.add(op.binding)
+                elif isinstance(op, (WhereStatement, ConstructStatement, LetStatement)):
+                    seen_non_param_bindings.add(op.binding)
             indep_lookups.sort(key=lambda item: (item[0], item[2], item[1]))
             transition.lock_order = indep_lookups
         lowered.append(transition)
