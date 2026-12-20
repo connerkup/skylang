@@ -20,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - Standardized `skylang.repair.v1` JSON repair payloads (`"repair"` key across `check --json`, `compile --json`, `build --json`, `collapse --json`, and `merge`) with exact Core/Pythonic source spans, extracted hints, Z3 counterexamples, and parsed `unsat_core` arrays, plus zero-dependency stdlib MCP guardrail server `skylang mcp` (`docs/AGENT_REPAIR_AND_MCP.md`, #10).
+- Multi-contract `WorldDiff` three-way merge (`merge_program_worlds`, `kind="three_way_program"`) and drop-in Git custom merge driver `skylang git-merge` (`%O %A %B [%L] [%P]`, `--install [repo_dir]`, `--hook`) catching both exclusive `WorldDiff` verdicts and silent cross-contract Z3 verification/DoF conflicts (`docs/GIT_MERGE_DRIVER.md`, #11).
+- Dafny 4.11 formal-verification comparison arm (`base/dafny`, `reference/dafny_crucible`, AST-checked route bindings, bypass rejection, and `tests/test_crucible_dafny_stage0.py`) for `ClearLedger-Crucible` (#43).
 - Frontier multi-module evolution, semantic merge, synthetic scale generator, and concurrency benchmark suites (ClearLedger-Amend, ClearLedger-Merge, ScaleGen, ClearLedger-Trapdoor, and ClearLedger-Crucible) (#31).
 - Multi-arm sequential drift and adversarial Stage 0 benchmark suites (ClearLedger-10, VaultCore-18, VaultCore-Guardrails, and LeaseMesh) (#30).
 - Stage 1 subscription CLI pilots for Codex, Claude Code, and Antigravity, with external per-arm toolchains, transcript contamination checks, and separate isolation-tier reports (#26).

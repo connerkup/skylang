@@ -5,6 +5,7 @@ from skylang.loom.worlds.model import (
     DoFMeasure,
     MergeVerdict,
     ObservationProfile,
+    ProgramMergeResult,
     RevisionRelation,
     SignatureDelta,
     WorldCompareResult,
@@ -17,7 +18,7 @@ from skylang.loom.worlds.compare import (
     compare_membrane,
     compare_programs,
 )
-from skylang.loom.worlds.merge import merge_contract_worlds
+from skylang.loom.worlds.merge import merge_contract_worlds, merge_program_worlds
 from skylang.loom.worlds.enumerate import (
     WorldEnumerationReport,
     WorldScopeSummary,
@@ -33,6 +34,7 @@ from skylang.loom.worlds.diff_ir import (
     WorldDiffDocument,
     pairwise_document,
     three_way_document,
+    three_way_program_document,
     validate_worlddiff,
 )
 from skylang.loom.worlds.profiles import (
@@ -48,6 +50,7 @@ __all__ = [
     "DoFMeasure",
     "MergeVerdict",
     "ObservationProfile",
+    "ProgramMergeResult",
     "RefinementFailure",
     "RefinementReport",
     "RevisionRelation",
@@ -66,10 +69,12 @@ __all__ = [
     "enumerate_system_worlds",
     "list_profiles",
     "merge_contract_worlds",
+    "merge_program_worlds",
     "pairwise_document",
     "profile_named",
     "register_profile",
     "three_way_document",
+    "three_way_program_document",
     "validate_worlddiff",
     "verify_refinement",
 ]

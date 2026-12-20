@@ -21,9 +21,11 @@ from skylang.loom.worlds import (
     compare_contract_worlds,
     compare_programs,
     merge_contract_worlds,
+    merge_program_worlds,
     pairwise_document,
     profile_named,
     three_way_document,
+    three_way_program_document,
 )
 from skylang.loom.worlds.collapse import build_collapse_plan, collapse_program
 from skylang.loom.worlds.refinement import verify_refinement
@@ -270,14 +272,28 @@ class McpServer:
             system = base_prog.systems[0].name
         contract = args.get("contract")
         if contract is None:
-            contracts = sorted(
+            base_contracts = sorted(
                 {c.name for s in base_prog.systems if s.name == system for c in s.contracts}
             )
-            if len(contracts) != 1:
-                return self._tool_error(
-                    f"contract is required when base system declares {len(contracts)} contracts"
+            ours_contracts = sorted(
+                {c.name for s in ours_prog.systems if s.name == system for c in s.contracts}
+            )
+            theirs_contracts = sorted(
+                {c.name for s in theirs_prog.systems if s.name == system for c in s.contracts}
+            )
+            if len(base_contracts) == 1 and base_contracts == ours_contracts == theirs_contracts:
+                contract = base_contracts[0]
+            else:
+                prog_res = merge_program_worlds(
+                    base_prog,
+                    ours_prog,
+                    theirs_prog,
+                    system=str(system),
+                    profile=profile,
                 )
-            contract = contracts[0]
+                payload = three_way_program_document(prog_res).to_dict()
+                payload["repair"] = build_merge_repair(prog_res)
+                return self._tool_ok(payload)
         res = merge_contract_worlds(
             base_prog,
             ours_prog,

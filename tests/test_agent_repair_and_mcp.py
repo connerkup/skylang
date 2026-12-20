@@ -229,6 +229,66 @@ def test_build_collapse_and_merge_repair_payloads(tmp_path: Path, capsys):
     assert prog_rep["action_required"] == "resolve_semantic_merge"
     assert [it["code"] for it in prog_rep["items"]] == ["LXW008", "LXW003"]
 
+    # Real multi-contract CLI merge + MCP skylang_merge return three_way_program + repair
+    multi_base = """system Probe {
+  entity Item {
+    id: UUID
+    stock: Int
+    invariant NonNeg: stock >= 0
+  }
+  store Db: Relational<Item>
+  contract Add(id: UUID, qty: Int) {
+    guarantee: Atomic
+    onExecute {
+      item = Db.get(Item, id) else reject("MISSING")
+      ensure qty > 0 && qty <= 1000 && item.stock <= 1000000 - qty else reject("BAD_QTY")
+      item.stock += qty
+      Db.save(item)
+    }
+  }
+  contract Sub(id: UUID, qty: Int) {
+    guarantee: Atomic
+    onExecute {
+      item = Db.get(Item, id) else reject("MISSING")
+      ensure qty > 0 && item.stock >= qty else reject("LOW")
+      item.stock -= qty
+      Db.save(item)
+    }
+  }
+}
+"""
+    mb = tmp_path / "mb.lx"
+    mo = tmp_path / "mo.lx"
+    mt = tmp_path / "mt.lx"
+    mb.write_text(multi_base, encoding="utf-8")
+    mo.write_text(multi_base, encoding="utf-8")
+    mt.write_text(multi_base, encoding="utf-8")
+    assert cli_main(["merge", str(mb), str(mo), str(mt)]) == 0
+    m_out = json.loads(capsys.readouterr().out)
+    assert m_out["kind"] == "three_way_program"
+    assert m_out["repair"]["schema"] == REPAIR_SCHEMA
+    assert m_out["repair"]["ok"] is True
+
+    from skylang.mcp.server import McpServer
+
+    mcp = McpServer(workspace_root=tmp_path)
+    mcp_res = mcp.handle_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": {
+                "name": "skylang_merge",
+                "arguments": {"base_path": "mb.lx", "ours_path": "mo.lx", "theirs_path": "mt.lx"},
+            },
+        }
+    )
+    assert mcp_res is not None
+    mcp_payload = mcp_res["result"]["structuredContent"]
+    assert mcp_payload["kind"] == "three_way_program"
+    assert mcp_payload["repair"]["schema"] == REPAIR_SCHEMA
+    assert mcp_payload["repair"]["ok"] is True
+
 
 def test_mcp_stdio_ndjson_content_length_and_root_confinement(tmp_path: Path):
     ws = tmp_path / "ws"
