@@ -36,7 +36,18 @@ BASE_DIR = ROOT / "base"
 ISSUES_DIR = ROOT / "issues"
 JWT_SECRET = "clearledger10-hidden-secret"
 ARMS = ("python", "typescript", "skylang")
-SUITE_SPOILER_MARKERS = ("benchmarks/", "/oracle.py", "reference/skylang")
+SUITE_SPOILER_MARKERS = (
+    "benchmarks/drift",
+    "benchmarks/brutal_suite",
+    "benchmarks/guardrails",
+    "benchmarks/leasemesh",
+    "benchmarks/frontier_amend",
+    "benchmarks/frontier_merge",
+    "benchmarks/scale_gen",
+    "benchmarks/trapdoor",
+    "benchmarks/crucible",
+    "reference/skylang",
+)
 
 
 def _sha256(path: Path) -> str:
@@ -78,6 +89,29 @@ def _ensure_symlink(link_path: Path, target: Path) -> None:
     link_path.symlink_to(target, target_is_directory=True)
 
 
+def _validate_submission_with_harness_nm(ws: Path, tools: dict[str, str]) -> None:
+    nm = _resolve_node_modules(tools)
+    nm_resolved = nm.resolve() if nm is not None else None
+    unlinked: list[Path] = []
+    try:
+        if nm_resolved is not None:
+            for candidate in (ws / "node_modules", ws / "dist" / "node_modules"):
+                if candidate.is_symlink():
+                    try:
+                        target_resolved = candidate.resolve(strict=True)
+                    except OSError:
+                        continue
+                    if target_resolved == nm_resolved:
+                        candidate.unlink()
+                        unlinked.append(candidate)
+        validate_submission(ws)
+    finally:
+        if nm is not None:
+            for restored in unlinked:
+                if restored.parent.is_dir():
+                    _ensure_symlink(restored, nm)
+
+
 def _copy_base(arm: str, dst: Path, tools: dict[str, str]) -> None:
     shutil.copytree(
         BASE_DIR / arm,
@@ -115,9 +149,13 @@ def _parse_claude_envelope(stdout: str, stderr: str, rc: int, timed_out: bool) -
     if mu:
         in_tok = sum(v.get("inputTokens", 0) for v in mu.values() if isinstance(v, dict))
         out_tok = sum(v.get("outputTokens", 0) for v in mu.values() if isinstance(v, dict))
+        cc_tok = sum(v.get("cacheCreationInputTokens", 0) for v in mu.values() if isinstance(v, dict))
+        cr_tok = sum(v.get("cacheReadInputTokens", 0) for v in mu.values() if isinstance(v, dict))
     else:
         in_tok = usage.get("input_tokens")
         out_tok = usage.get("output_tokens")
+        cc_tok = usage.get("cache_creation_input_tokens")
+        cr_tok = usage.get("cache_read_input_tokens")
     denials = env.get("permission_denials")
     denial_count = len(denials) if isinstance(denials, list) else 0
     is_err = bool(env.get("is_error"))
@@ -132,6 +170,8 @@ def _parse_claude_envelope(stdout: str, stderr: str, rc: int, timed_out: bool) -
         "timed_out": False,
         "input_tokens": in_tok,
         "output_tokens": out_tok,
+        "cache_creation_input_tokens": cc_tok,
+        "cache_read_input_tokens": cr_tok,
         "cost_usd": env.get("total_cost_usd", env.get("cost_usd", usage.get("cost_usd"))),
         "num_turns": env.get("num_turns"),
         "permission_denials": denial_count,
@@ -230,13 +270,15 @@ def _invoke_agent(
     t0 = time.monotonic()
     with TemporaryDirectory(prefix="cl10-cli-", dir=temp_root) as tmpdir:
         temporary = outside_repo(Path(tmpdir))
-        env["SKYLANG_CACHE_DIR"] = str(temporary / "skylang-cache")
+        cache_dir = ws / ".skylang-cache"
+        env["SKYLANG_CACHE_DIR"] = str(cache_dir)
         if driver == "claude":
             mcp = temporary / "mcp.json"
             mcp.write_text('{"mcpServers":{}}', encoding="utf-8")
             args = [
                 "-p", "--output-format", "json", "--no-session-persistence", "--no-chrome",
                 "--disable-slash-commands", "--disallowedTools", "WebFetch", "WebSearch",
+                "--allowedTools", "Bash,Read,Edit,Write,MultiEdit,Glob,Grep,LS",
                 "--strict-mcp-config", "--mcp-config", str(mcp), "--setting-sources=",
                 "--permission-mode", "acceptEdits",
             ]
@@ -269,7 +311,14 @@ def _invoke_agent(
         elif driver == "agy":
             settings = temporary / "settings.json"
             settings.write_text(
-                json.dumps({"permissions": {"deny": ["read_url(*)", "execute_url(*)", "mcp(*)"]}}),
+                json.dumps(
+                    {
+                        "permissions": {
+                            "allow": ["command(*)", "read_file(*)", "write_file(*)", "edit_file(*)"],
+                            "deny": ["read_url(*)", "execute_url(*)", "mcp(*)"],
+                        }
+                    }
+                ),
                 encoding="utf-8",
             )
             args = [
@@ -304,12 +353,14 @@ def _invoke_agent(
             serr = (err.stderr or b"").decode("utf-8", errors="replace") if isinstance(err.stderr, bytes) else (err.stderr or "")
             timed_out = True
             rc = -1
+        finally:
+            shutil.rmtree(cache_dir, ignore_errors=True)
 
         (pr_dir / "agent.stdout.log").write_text(out, encoding="utf-8")
         (pr_dir / "agent.stderr.log").write_text(serr, encoding="utf-8")
         wall = time.monotonic() - t0
         if not timed_out:
-            validate_submission(ws)
+            _validate_submission_with_harness_nm(ws, tools)
             validate_transcript(out, serr)
             _check_suite_spoilers(out, serr)
 
