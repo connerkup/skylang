@@ -17,6 +17,7 @@ from skylang.loom.ast.nodes import (
     EnsureStatement,
     FieldExpr,
     ForStatement,
+    IfExpr,
     IfStatement,
     LetStatement,
     LiteralExpr,
@@ -96,6 +97,8 @@ def _ts_expr(
             return str(to_minor_units(expr.value))
         return str(expr.value)
     if isinstance(expr, UnaryExpr):
+        if expr.op == "-":
+            return f"(-{_ts_expr(expr.operand, bindings, enums, name_map, fabric_names, adts)})"
         return f"(!{_ts_expr(expr.operand, bindings, enums, name_map, fabric_names, adts)})"
     if isinstance(expr, FieldExpr):
         if expr.field == "isSome":
@@ -110,6 +113,10 @@ def _ts_expr(
             return f"{expr.target.name}.{_col(expr.field)}"
         return f"{_ts_expr(expr.target, bindings, enums, name_map, fabric_names, adts)}.{expr.field}"
     if isinstance(expr, BinaryExpr):
+        if expr.op == "==>":
+            lhs = _ts_expr(expr.left, bindings, enums, name_map, fabric_names, adts)
+            rhs = _ts_expr(expr.right, bindings, enums, name_map, fabric_names, adts)
+            return f"((!({lhs})) || ({rhs}))"
         op = {"==": "===", "!=": "!=="}.get(expr.op, expr.op)
         rendered = (
             f"({_ts_expr(expr.left, bindings, enums, name_map, fabric_names, adts)} {op} "
@@ -121,6 +128,11 @@ def _ts_expr(
             # truncation and flooring agree.
             return f"Math.trunc{rendered}"
         return rendered
+    if isinstance(expr, IfExpr):
+        c_js = _ts_expr(expr.condition, bindings, enums, name_map, fabric_names, adts)
+        t_js = _ts_expr(expr.then_expr, bindings, enums, name_map, fabric_names, adts)
+        e_js = _ts_expr(expr.else_expr, bindings, enums, name_map, fabric_names, adts)
+        return f"(({c_js}) ? ({t_js}) : ({e_js}))"
     if isinstance(expr, MatchExpr):
         subj_js = _ts_expr(expr.expr, bindings, enums, name_map, fabric_names, adts)
         cases: list[str] = []
@@ -157,6 +169,16 @@ def _ts_expr(
         if expr.function in {"Duration.seconds", "Duration.minutes", "Duration.hours", "Duration.days"} and len(expr.args) == 1:
             mult = {"Duration.seconds": 1000, "Duration.minutes": 60000, "Duration.hours": 3600000, "Duration.days": 86400000}[expr.function]
             return f"(({_ts_expr(expr.args[0], bindings, enums, name_map, fabric_names, adts)}) * {mult})"
+        if expr.function == "abs" and len(expr.args) == 1:
+            return f"Math.abs({_ts_expr(expr.args[0], bindings, enums, name_map, fabric_names, adts)})"
+        if expr.function == "min" and len(expr.args) == 2:
+            a_js = _ts_expr(expr.args[0], bindings, enums, name_map, fabric_names, adts)
+            b_js = _ts_expr(expr.args[1], bindings, enums, name_map, fabric_names, adts)
+            return f"Math.min({a_js}, {b_js})"
+        if expr.function == "max" and len(expr.args) == 2:
+            a_js = _ts_expr(expr.args[0], bindings, enums, name_map, fabric_names, adts)
+            b_js = _ts_expr(expr.args[1], bindings, enums, name_map, fabric_names, adts)
+            return f"Math.max({a_js}, {b_js})"
         if expr.function == "distinct" and len(expr.args) >= 2:
             rendered = [_ts_expr(a, bindings, enums, name_map, fabric_names, adts) for a in expr.args]
             if len(rendered) == 2:
@@ -1318,6 +1340,8 @@ def _ts_seam_expr(
             return str(to_minor_units(expr.value))
         return str(expr.value)
     if isinstance(expr, UnaryExpr):
+        if expr.op == "-":
+            return f"(-{_ts_seam_expr(expr.operand, member_vars, locals_set, fabric_names, adts)})"
         return f"(!{_ts_seam_expr(expr.operand, member_vars, locals_set, fabric_names, adts)})"
     if isinstance(expr, FieldExpr):
         if isinstance(expr.target, NameExpr) and expr.target.name in locals_set:
@@ -1326,6 +1350,8 @@ def _ts_seam_expr(
     if isinstance(expr, BinaryExpr):
         left_str = _ts_seam_expr(expr.left, member_vars, locals_set, fabric_names, adts)
         right_str = _ts_seam_expr(expr.right, member_vars, locals_set, fabric_names, adts)
+        if expr.op == "==>":
+            return f"((!({left_str})) || ({right_str}))"
         op = {"==": "===", "!=": "!=="}.get(expr.op, expr.op)
         rendered = f"({left_str} {op} {right_str})"
         if expr.op == "/":
