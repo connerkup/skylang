@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from decimal import Decimal
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 import z3
 
@@ -175,6 +175,7 @@ def symbolic_alloc(
     entities: Optional[Dict[str, Any]] = None,
     refinements: Optional[Dict[str, Any]] = None,
     adts: Optional[Dict[str, Any]] = None,
+    type_args: Optional[Sequence[str]] = None,
 ) -> Tuple[Any, List[z3.ExprRef], List[z3.BoolRef]]:
     """Allocate Z3 variable(s), free-variable list, and range premises for a type."""
     map_info = _unwrap_map(type_name)
@@ -192,7 +193,7 @@ def symbolic_alloc(
             fmap: Dict[str, Any] = {}
             for fld in v.fields:
                 fsym, ffree, fprems = symbolic_alloc(
-                    f"{name}_{v.name}${fld.name}", fld.type_name, records, principals, entities, refinements, adts
+                    f"{name}_{v.name}${fld.name}", fld.type_name, records, principals, entities, refinements, adts, type_args=fld.type_args
                 )
                 fmap[fld.name] = fsym
                 free_a.extend(ffree)
@@ -204,7 +205,10 @@ def symbolic_alloc(
         is_some = z3.Bool(f"{name}$is_some")
         val = symbol_for(f"{name}$val", opt_inner, refinements=refinements)
         opt = Z3Optional(is_some=is_some, value=val, inner_type=opt_inner)
-        return opt, [is_some, val], range_premises(opt, type_name, refinements=refinements)
+        prems = range_premises(opt, type_name, refinements=refinements)
+        if opt_inner == "Enum" and type_args:
+            prems.append(z3.Implies(is_some, z3.Or([val == z3.StringVal(v) for v in type_args])))
+        return opt, [is_some, val], prems
     list_info = _unwrap_list(type_name)
     if list_info is not None:
         elem_type, bound = list_info
@@ -217,7 +221,7 @@ def symbolic_alloc(
                 rec_map: Dict[str, Any] = {}
                 for fld in records[elem_type].fields:
                     f_sym, f_free, f_prems = symbolic_alloc(
-                        f"{name}_{idx}${fld.name}", fld.type_name, records, principals, entities, refinements
+                        f"{name}_{idx}${fld.name}", fld.type_name, records, principals, entities, refinements, adts, type_args=fld.type_args
                     )
                     rec_map[fld.name] = f_sym
                     free.extend(f_free)
@@ -227,7 +231,7 @@ def symbolic_alloc(
                 ent_map: Dict[str, Any] = {}
                 for fld in entities[elem_type].fields:
                     f_sym, f_free, f_prems = symbolic_alloc(
-                        f"{name}_{idx}${fld.name}", fld.type_name, records, principals, entities, refinements
+                        f"{name}_{idx}${fld.name}", fld.type_name, records, principals, entities, refinements, adts, type_args=fld.type_args
                     )
                     ent_map[fld.name] = f_sym
                     free.extend(f_free)
@@ -251,10 +255,8 @@ def symbolic_alloc(
         prems = []
         for fld in principals[type_name].fields:
             f_sym, f_free, f_prems = symbolic_alloc(
-                f"{name}${fld.name}", fld.type_name, records, principals, entities, refinements
+                f"{name}${fld.name}", fld.type_name, records, principals, entities, refinements, adts, type_args=fld.type_args
             )
-            if fld.type_name == "Enum" and fld.type_args:
-                prems.append(z3.Or([f_sym == z3.StringVal(v) for v in fld.type_args]))
             p_map[fld.name] = f_sym
             free.extend(f_free)
             prems.extend(f_prems)
@@ -265,14 +267,17 @@ def symbolic_alloc(
         prems = []
         for fld in records[type_name].fields:
             f_sym, f_free, f_prems = symbolic_alloc(
-                f"{name}${fld.name}", fld.type_name, records, principals, entities, refinements
+                f"{name}${fld.name}", fld.type_name, records, principals, entities, refinements, adts, type_args=fld.type_args
             )
             rec_map[fld.name] = f_sym
             free.extend(f_free)
             prems.extend(f_prems)
         return rec_map, free, prems
     sym = symbol_for(name, type_name, refinements=refinements)
-    return sym, [sym], range_premises(sym, type_name, refinements=refinements)
+    prems = range_premises(sym, type_name, refinements=refinements)
+    if type_name == "Enum" and type_args:
+        prems.append(z3.Or([sym == z3.StringVal(v) for v in type_args]))
+    return sym, [sym], prems
 
 
 def coerce_optional(value: Any, inner_type: str) -> Z3Optional:
@@ -888,7 +893,13 @@ def encode_contract_world(
     names: Dict[str, Any] = {}
     for param, type_name in transition.params.items():
         symbol, free_syms, prems = symbolic_alloc(
-            f"param_{param}", type_name, records=records, principals=principals, entities=entities, refinements=refinements
+            f"param_{param}",
+            type_name,
+            records=records,
+            principals=principals,
+            entities=entities,
+            refinements=refinements,
+            type_args=getattr(transition, "param_type_args", {}).get(param),
         )
         names[param] = symbol
         encoding.free_vars.extend(free_syms)
@@ -911,6 +922,7 @@ def encode_contract_world(
                 principals=principals,
                 entities=entities,
                 refinements=refinements,
+                type_args=declared.type_args,
             )
             fields[access.binding][declared.name] = sym
             encoding.free_vars.extend(free_syms)

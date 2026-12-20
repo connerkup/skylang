@@ -41,6 +41,8 @@ from skylang.forge.verify import (
 from skylang.loom.verify.cache import (
     DEFAULT_PROOF_CACHE,
     ProofCache,
+    _MISSING as _WITNESS_MISSING,
+    canonical_hash,
     compute_forge_key,
     compute_system_context_digest,
     compute_transition_key,
@@ -84,6 +86,7 @@ from skylang.loom.ir.transition import (
     _unwrap_list,
     _unwrap_optional,
     _widen_zero,
+    collect_system_enum_values,
     expression_to_source,
     expression_type_resolver,
     lower_program,
@@ -137,7 +140,8 @@ _WITNESS_CACHE: Dict[Tuple[str, str, str, str], Dict[str, Any]] = {}
 
 def _farkas_multipliers(rows: List[Tuple[Dict[str, int], int, Optional[str]]]) -> Optional[List[int]]:
     """Non-negative integer multipliers refuting `rows`, preferring rows no callee contract produced."""
-    for allow_callees in (False, True):
+    passes = (False, True) if any(callee for _c, _r, callee in rows) else (False,)
+    for allow_callees in passes:
         solver = z3.Solver()
         solver.set("timeout", 2000)
         lams = [z3.Int(f"__fl_{i}") for i in range(len(rows))]
@@ -157,22 +161,67 @@ def _farkas_multipliers(rows: List[Tuple[Dict[str, int], int, Optional[str]]]) -
     return None
 
 
-def _ir_farkas_witness(ir: Dict[str, Any], contract: str, entity: str, invariant: str) -> Optional[Tuple[Dict[str, Any], List[str]]]:
+def _ir_farkas_witness(
+    ir: Dict[str, Any],
+    contract: str,
+    entity: str,
+    invariant: str,
+    *,
+    ir_digest: Optional[str] = None,
+    use_cache: bool = True,
+    cache: Optional[ProofCache] = None,
+) -> Optional[Tuple[Dict[str, Any], List[str]]]:
     """Search (with Z3) for an `ir_farkas` witness over the rows the E3 checker derives from the IR."""
+    active_cache = cache or DEFAULT_PROOF_CACHE
+    wkey = None
+    if use_cache:
+        wkey = canonical_hash(
+            {
+                "kind": "ir_farkas",
+                "ir": ir_digest if ir_digest is not None else canonical_hash(ir),
+                "contract": contract,
+                "entity": entity,
+                "invariant": invariant,
+            }
+        )
+        cached = active_cache.get_witness(wkey)
+        if cached is not _WITNESS_MISSING:
+            if cached is None:
+                return None
+            cand_witness, _cand_used = cached
+            check_entry = {
+                "contract": contract,
+                "entity": entity,
+                "invariant": invariant,
+                "witness": cand_witness,
+            }
+            try:
+                ok, _reason, used = check_ir_farkas(ir, check_entry)
+            except (KeyError, IndexError, TypeError, AttributeError, ValueError, StopIteration):
+                ok, used = False, []
+            if ok:
+                return (cand_witness, used)
     try:
         cases = derive_cases(ir, contract, entity, invariant)
     except (KeyError, IndexError, TypeError, AttributeError, ValueError, StopIteration):
+        if wkey is not None:
+            active_cache.put_witness(wkey, None)
         return None
     lams = []
     for rows in cases:
         lam = _farkas_multipliers(rows)
         if lam is None:
+            if wkey is not None:
+                active_cache.put_witness(wkey, None)
             return None
         lams.append(lam)
     witness = {"kind": "ir_farkas", "cases": lams}
     entry = {"contract": contract, "entity": entity, "invariant": invariant, "witness": witness}
     ok, _reason, used = check_ir_farkas(ir, entry)
-    return (witness, used) if ok else None
+    result = (witness, used) if ok else None
+    if wkey is not None:
+        active_cache.put_witness(wkey, result)
+    return result
 
 
 def _check_satisfiable_tracked(
@@ -259,6 +308,7 @@ def _verify_program_impl(
                         principals=princs,
                         entities=ents,
                         refinements=refs,
+                        type_args=f.type_args,
                     )
                     efields[f.name] = sym
                     for pi, p in enumerate(fprems):
@@ -316,6 +366,7 @@ def _verify_program_impl(
                             principals=princs,
                             entities=ents,
                             refinements=refs,
+                            type_args=f.type_args,
                         )
                         bmap[f.name] = sym
                         for pi, p in enumerate(fprems):
@@ -393,6 +444,7 @@ def _verify_program_impl(
                         principals=princs,
                         entities=ents,
                         refinements=refs,
+                        type_args=getattr(p, "type_args", None),
                     )
                     abs_names[p.name] = psym
                     for pi, pr in enumerate(pprems):
@@ -408,6 +460,7 @@ def _verify_program_impl(
                             principals=princs,
                             entities=ents,
                             refinements=refs,
+                            type_args=f.type_args,
                         )
                         efmap[f.name] = fsym
                         for pi, pr in enumerate(fprems):
@@ -580,19 +633,7 @@ def _verify_program_impl(
                         "kind": "rely_guarantee_runtime_checked",
                     }
                 )
-        enum_values = {
-            value
-            for entity in system.entities
-            for declared in entity.fields
-            if declared.type_name == "Enum"
-            for value in declared.type_args
-        } | {
-            value
-            for p in getattr(system, "principals", [])
-            for declared in p.fields
-            if declared.type_name == "Enum"
-            for value in declared.type_args
-        }
+        enum_values = collect_system_enum_values(system)
         names: Dict[str, Any] = {}
         live_types: Dict[str, str] = dict(transition.params)
         premises: List[z3.BoolRef] = []
@@ -778,23 +819,27 @@ def _verify_program_impl(
                                     )
                                 )
                             else:
-                                actor_name, _actor_t = transition.principal_param
+                                actor_name, actor_t = transition.principal_param
                                 p_names = dict(cur_names)
                                 p_names["actor"] = cur_names[actor_name]
                                 p_names["row"] = cur_fields[binding]
+                                p_types = dict(cur_types)
+                                p_types["actor"] = actor_t
+                                p_types["row"] = entity.name
+                                p_fields = {k: v for k, v in cur_fields.items() if k not in ("row", "actor")}
                                 p_pre_names: Optional[Dict[str, Any]] = None
                                 p_pre_fields: Optional[Dict[str, Dict[str, Any]]] = None
                                 if getattr(pol, "action", None) == "update" and binding in pre_fields:
                                     p_pre_names = dict(pre_names_snap)
                                     p_pre_names["actor"] = cur_names[actor_name]
                                     p_pre_names["row"] = pre_fields[binding]
-                                    p_pre_fields = pre_fields
+                                    p_pre_fields = {k: v for k, v in pre_fields.items() if k not in ("row", "actor")}
                                 pol_z3 = collect(
                                     pol.expression,
                                     guard=guard,
                                     active_names=p_names,
-                                    active_types=cur_types,
-                                    active_fields=cur_fields,
+                                    active_types=p_types,
+                                    active_fields=p_fields,
                                     pre_names=p_pre_names,
                                     pre_fields=p_pre_fields,
                                     allow_old=(getattr(pol, "action", None) == "update"),
@@ -1286,6 +1331,7 @@ def _verify_program_impl(
                                 records=records,
                                 principals=principals,
                                 entities=entities,
+                                type_args=fld.type_args,
                             )
                             rw_map[fld.name] = sym
                             rw_prems.extend(pr)
@@ -1333,16 +1379,20 @@ def _verify_program_impl(
                                     )
                                 )
                             else:
-                                actor_name, _actor_t = transition.principal_param
+                                actor_name, actor_t = transition.principal_param
                                 p_names = dict(w_names)
                                 p_names["actor"] = cur_names[actor_name]
                                 p_names["row"] = rw_map
+                                p_types = dict(w_types)
+                                p_types["actor"] = actor_t
+                                p_types["row"] = operation.entity
+                                p_fields = {k: v for k, v in w_fields.items() if k not in ("row", "actor")}
                                 pol_z3 = collect(
                                     pol.expression,
                                     guard=guard,
                                     active_names=p_names,
-                                    active_types=w_types,
-                                    active_fields=w_fields,
+                                    active_types=p_types,
+                                    active_fields=p_fields,
                                 )
                                 pending.append(
                                     (
@@ -1399,6 +1449,7 @@ def _verify_program_impl(
                     entities=entities,
                     refinements=refinements,
                     adts=adts,
+                    type_args=getattr(transition, "param_type_args", {}).get(param_name),
                 )
                 names[param_name] = symbol
                 premises.extend(prems)
@@ -1423,6 +1474,7 @@ def _verify_program_impl(
                         entities=entities,
                         refinements=refinements,
                         adts=adts,
+                        type_args=declared.type_args,
                     )
                     fields[access.binding][declared.name] = symbol
                     premises.extend(prems)
@@ -1505,16 +1557,20 @@ def _verify_program_impl(
                             )
                         )
                     else:
-                        actor_name, _actor_t = transition.principal_param
+                        actor_name, actor_t = transition.principal_param
                         p_names = dict(names)
                         p_names["actor"] = names[actor_name]
                         p_names["row"] = fields[binding_name]
+                        p_types = dict(live_types)
+                        p_types["actor"] = actor_t
+                        p_types["row"] = entity_name
+                        p_fields = {k: v for k, v in fields.items() if k not in ("row", "actor")}
                         pol_z3 = collect(
                             pol.expression,
                             guard=guard,
                             active_names=p_names,
-                            active_types=live_types,
-                            active_fields=fields,
+                            active_types=p_types,
+                            active_fields=p_fields,
                         )
                         pending.append(
                             (
@@ -1551,20 +1607,26 @@ def _verify_program_impl(
                             )
                         )
                     else:
-                        actor_name, _actor_t = transition.principal_param
+                        actor_name, actor_t = transition.principal_param
                         p_names = dict(names)
                         p_names["actor"] = names[actor_name]
                         p_names["row"] = fields[binding_name]
+                        p_types = dict(live_types)
+                        p_types["actor"] = actor_t
+                        p_types["row"] = entity_name
+                        p_fields = {k: v for k, v in fields.items() if k not in ("row", "actor")}
                         p_pre_names = dict(pre_names_snap)
                         p_pre_names["actor"] = names[actor_name]
                         p_pre_names["row"] = pre_fields[binding_name]
+                        p_pre_fields = {k: v for k, v in pre_fields.items() if k not in ("row", "actor")}
                         pol_z3 = collect(
                             pol.expression,
+                            guard=z3.Or(*write_guards[binding_name]),
                             active_names=p_names,
-                            active_types=live_types,
-                            active_fields=fields,
+                            active_types=p_types,
+                            active_fields=p_fields,
                             pre_names=p_pre_names,
-                            pre_fields=pre_fields,
+                            pre_fields=p_pre_fields,
                             allow_old=True,
                         )
                         pending.append(
@@ -2134,7 +2196,9 @@ def _verify_program_impl(
                 fields[binding] = {}
                 for declared in entity_from.fields:
                     symbol, _free, prems = symbolic_alloc(
-                        f"{binding}_{declared.name}_pre", declared.type_name
+                        f"{binding}_{declared.name}_pre",
+                        declared.type_name,
+                        type_args=declared.type_args,
                     )
                     fields[binding][declared.name] = symbol
                     premises.extend(prems)
@@ -2239,6 +2303,7 @@ def _verify_program_impl(
     # Only obligations the checker can derive from the contract IR may carry a non-oracle
     # witness (E3 v2 source binding); the rest are reported as Z3 oracle proofs.
     bindable = derive_obligations(ir)[1] if ir is not None else set()
+    ir_digest = canonical_hash(ir) if ir is not None else None
     overflow_cache: Dict[str, Optional[Tuple[Dict[str, Any], List[str]]]] = {}
 
     def _ir_sec_ok(ob: Obligation, is_policy: bool) -> bool:
@@ -2271,7 +2336,10 @@ def _verify_program_impl(
                 witness = w_cand
             elif ob.entity == "arithmetic" and ob.invariant == "overflow":
                 if ob.contract not in overflow_cache:
-                    overflow_cache[ob.contract] = _ir_farkas_witness(ir, ob.contract, "arithmetic", "overflow")
+                    overflow_cache[ob.contract] = _ir_farkas_witness(
+                        ir, ob.contract, "arithmetic", "overflow",
+                        ir_digest=ir_digest, use_cache=use_cache, cache=cache,
+                    )
                 bound = overflow_cache[ob.contract]
                 if bound is not None:
                     ob.proof_tier = TIER_CERTIFICATE
@@ -2279,7 +2347,11 @@ def _verify_program_impl(
                 else:
                     ob.proof_tier = TIER_Z3_ORACLE
                     witness = {"kind": "z3_oracle"}
-            elif ob.entity != "arithmetic" and (bound := _ir_farkas_witness(ir, *ckey)) is not None:
+            elif ob.entity != "arithmetic" and (
+                bound := _ir_farkas_witness(
+                    ir, *ckey, ir_digest=ir_digest, use_cache=use_cache, cache=cache,
+                )
+            ) is not None:
                 ob.proof_tier = TIER_CERTIFICATE
                 witness, assumes = bound
             else:

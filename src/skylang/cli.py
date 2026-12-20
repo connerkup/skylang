@@ -210,6 +210,13 @@ def _cmd_check(args: argparse.Namespace) -> int:
         )
         for d in res.diagnostics:
             print(f"  {d.get('stage')}:{d.get('code')} {d.get('message')}")
+        for ob in v.obligations:
+            if ob.status != "unsat":
+                ce_str = ", ".join(f"{k}={val}" for k, val in sorted(ob.counterexample.items()))
+                line = f"  FAILED {ob.contract} [{ob.entity}.{ob.invariant}] status={ob.status}"
+                if ce_str:
+                    line += f" counterexample={{{ce_str}}}"
+                print(line)
         if rep is not None and rep.has_lock:
             print(f"lock_rev={rep.lock_revision} migration_safe={rep.migration_safe}")
         if ref_rep is not None:
