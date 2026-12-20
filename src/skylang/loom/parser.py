@@ -1555,7 +1555,65 @@ def _excerpt(source: str, span: SourceSpan, radius: int = 40) -> str:
     return source[left:right].replace("\n", "\\n")
 
 
-def _raise_parse_error(exc: Exception, source: str) -> None:
+def _strip_strings_and_line_comment(raw_line: str) -> str:
+    import re
+
+    no_strings = re.sub(r'"(?:\\.|[^"\\])*"', '""', raw_line)
+    return no_strings.split("//", 1)[0].strip()
+
+
+def _in_seam_block(prefix: str) -> bool:
+    import re
+
+    cleaned = re.sub(r'"(?:\\.|[^"\\])*"', '""', prefix)
+    cleaned = re.sub(r"//[^\n]*", "", cleaned)
+    matches = list(re.finditer(r"\b(seam|contract|query)\b", cleaned))
+    if not matches:
+        return False
+    last = matches[-1]
+    if last.group(1) != "seam":
+        return False
+    tail = cleaned[last.end() :]
+    return tail.count("{") > tail.count("}")
+
+
+def _syntax_hint(source: str, span: SourceSpan, *, start: str = "program") -> str:
+    import re
+
+    lines = source.splitlines()
+    if not (1 <= span.line <= len(lines)):
+        return ""
+    line = _strip_strings_and_line_comment(lines[span.line - 1])
+    if re.search(r"\.(is_none|is_some|unwrap|len)\s*\(", line):
+        return (
+            "; hint: use Loom property access (.isNone, .isSome, .unwrap, .length), "
+            "unwrapOr(opt, default), or str.len(s)"
+        )
+    if re.search(r"[A-Za-z0-9_\)\]]\s*\[[^\]]*\]", line):
+        return "; hint: Loom List values do not support '[]' indexing; iterate with 'for item in xs { ... }'"
+    if re.search(r"[\)\]]\.[A-Za-z_][A-Za-z0-9_]*\s*[+\-]?=", line):
+        return "; hint: field mutation requires a named entity binding ('row.field = ...')"
+    suppress_set_hint = (
+        start == "clay_program"
+        or start.startswith("clay_")
+        or start == "seam_decl"
+        or _in_seam_block(source[: span.start])
+    )
+    if not suppress_set_hint:
+        m = re.match(r"^([a-z_][A-Za-z0-9_]*)\s*([+\-]?=)\s*(.+)$", line)
+        if m:
+            rhs = m.group(3).strip()
+            is_ctor_lookup_or_patch = bool(
+                re.match(r"^[A-Z][A-Za-z0-9_]*\s*\(", rhs)
+                or re.match(r"^[A-Za-z_][A-Za-z0-9_]*\.(get|where)\s*\(", rhs)
+                or re.match(r"^patch\b", rhs)
+            )
+            if not is_ctor_lookup_or_patch:
+                return "; hint: declare new locals with 'let x = ...' and reassign locals with 'set x = ...'"
+    return ""
+
+
+def _raise_parse_error(exc: Exception, source: str, *, start: str = "program") -> None:
     if isinstance(exc, VisitError):
         exc = exc.orig_exc
     if isinstance(exc, ParseError):
@@ -1563,8 +1621,10 @@ def _raise_parse_error(exc: Exception, source: str) -> None:
     if isinstance(exc, (UnexpectedToken, UnexpectedCharacters, UnexpectedEOF)):
         span = _span_from_error(exc, source)
         expected = sorted(str(item) for item in getattr(exc, "expected", []) or [])
+        base_msg = str(exc).split("\n", 1)[0]
+        hint = _syntax_hint(source, span, start=start)
         raise ParseError(
-            str(exc).split("\n", 1)[0],
+            f"{base_msg}{hint}",
             span=span,
             expected=expected,
             excerpt=_excerpt(source, span),
@@ -1580,7 +1640,7 @@ def parse_block(source: str, start: str = "program"):
         tree = _lalr_parser().parse(source, start=start)
         return LanguageXTransformer().transform(tree)
     except Exception as exc:
-        _raise_parse_error(exc, source)
+        _raise_parse_error(exc, source, start=start)
         raise  # pragma: no cover
 
 
