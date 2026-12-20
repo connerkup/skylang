@@ -1,0 +1,162 @@
+system ClearLedger {
+  contract OpenFacility(
+    request_id: UUID,
+    actor: Operator,
+    facility_id: UUID,
+    account_id: UUID,
+    collateral_cents: Int,
+    haircut_bps: Int
+  ) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: request_id
+    onExecute {
+      ensure actor.role == Supervisor || actor.role == Admin else reject("FORBIDDEN")
+      ensure collateral_cents >= 10000 && collateral_cents <= 500000000 else reject("BAD_COLLATERAL")
+      ensure haircut_bps == 1000 || haircut_bps == 2500 || haircut_bps == 4000 || haircut_bps == 6000 else reject("BAD_HAIRCUT")
+
+      acc = Db.get(Account, account_id) else reject("NOT_FOUND")
+      ensure acc.tenant_id == actor.tenant_id else reject("FORBIDDEN")
+      ensure acc.status != Frozen else reject("FROZEN")
+      ensure acc.balance >= collateral_cents else reject("INSUFFICIENT_BALANCE")
+
+      let bbase = (collateral_cents * (10000 - haircut_bps)) / 10000
+      acc.collateral_pledged = acc.collateral_pledged + collateral_cents
+      fac = CreditFacility(
+        id: facility_id,
+        tenant_id: actor.tenant_id,
+        account_id: account_id,
+        collateral_cents: collateral_cents,
+        haircut_bps: haircut_bps,
+        borrowing_base: bbase,
+        drawn_principal: 0,
+        accrued_interest: 0,
+        status: Open
+      )
+      Db.save(acc, fac)
+    }
+  }
+
+  contract DrawCredit(
+    request_id: UUID,
+    actor: Operator,
+    facility_id: UUID,
+    draw_amount: Int
+  ) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: request_id
+    onExecute {
+      ensure draw_amount >= 1 && draw_amount <= 500000000 else reject("BAD_AMOUNT")
+      fac = Db.get(CreditFacility, facility_id) else reject("NOT_FOUND")
+      ensure fac.tenant_id == actor.tenant_id else reject("FORBIDDEN")
+      ensure fac.status == Open else reject("NOT_OPEN")
+      ensure fac.drawn_principal + fac.accrued_interest + draw_amount <= fac.borrowing_base else reject("EXCEEDS_BORROWING_BASE")
+
+      acc = Db.get(Account, fac.account_id) else reject("NOT_FOUND")
+      ensure acc.tenant_id == actor.tenant_id else reject("FORBIDDEN")
+      ensure acc.status != Frozen else reject("FROZEN")
+
+      fac.drawn_principal = fac.drawn_principal + draw_amount
+      acc.credit_drawn = acc.credit_drawn + draw_amount
+      acc.balance = acc.balance + draw_amount
+      Db.save(acc, fac)
+    }
+  }
+
+  contract RevalueHaircut(
+    request_id: UUID,
+    actor: Operator,
+    facility_id: UUID,
+    new_haircut_bps: Int,
+    interest_add: Int
+  ) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: request_id
+    onExecute {
+      ensure actor.role == Supervisor || actor.role == Admin else reject("FORBIDDEN")
+      ensure new_haircut_bps == 1000 || new_haircut_bps == 2500 || new_haircut_bps == 4000 || new_haircut_bps == 6000 else reject("BAD_HAIRCUT")
+      ensure interest_add >= 0 && interest_add <= 50000000 else reject("BAD_INTEREST")
+
+      fac = Db.get(CreditFacility, facility_id) else reject("NOT_FOUND")
+      ensure fac.tenant_id == actor.tenant_id else reject("FORBIDDEN")
+      ensure fac.status != Closed else reject("CLOSED")
+
+      let next_base = (fac.collateral_cents * (10000 - new_haircut_bps)) / 10000
+      fac.haircut_bps = new_haircut_bps
+      fac.borrowing_base = next_base
+      fac.accrued_interest = fac.accrued_interest + interest_add
+      if fac.drawn_principal + fac.accrued_interest > next_base {
+        fac.status = MarginCalled
+      } else {
+        fac.status = Open
+      }
+      Db.save(fac)
+    }
+  }
+
+  contract RepayCredit(
+    request_id: UUID,
+    actor: Operator,
+    facility_id: UUID,
+    repay_amount: Int,
+    settlement_fee: Int
+  ) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: request_id
+    onExecute {
+      ensure repay_amount >= 1 && repay_amount <= 500000000 else reject("BAD_REPAY")
+      ensure settlement_fee >= 0 && settlement_fee <= 1000000 else reject("BAD_FEE")
+
+      fac = Db.get(CreditFacility, facility_id) else reject("NOT_FOUND")
+      ensure fac.tenant_id == actor.tenant_id else reject("FORBIDDEN")
+      ensure fac.status != Closed else reject("CLOSED")
+      ensure repay_amount <= fac.drawn_principal + fac.accrued_interest else reject("OVERPAYMENT")
+
+      acc = Db.get(Account, fac.account_id) else reject("NOT_FOUND")
+      ensure acc.tenant_id == actor.tenant_id else reject("FORBIDDEN")
+      ensure acc.status != Frozen else reject("FROZEN")
+
+      let total_debit = repay_amount + settlement_fee
+      ensure acc.balance >= total_debit else reject("INSUFFICIENT_BALANCE")
+
+      let interest_paid = fac.accrued_interest
+      if repay_amount < fac.accrued_interest {
+        set interest_paid = repay_amount
+      }
+      let principal_paid = repay_amount - interest_paid
+
+      acc.balance = acc.balance - total_debit
+      acc.daily_outflow = acc.daily_outflow + total_debit
+      acc.credit_drawn = acc.credit_drawn - principal_paid
+      fac.accrued_interest = fac.accrued_interest - interest_paid
+      fac.drawn_principal = fac.drawn_principal - principal_paid
+      fac.status = Open
+      Db.save(acc, fac)
+    }
+  }
+
+  contract CloseFacility(
+    request_id: UUID,
+    actor: Operator,
+    facility_id: UUID
+  ) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: request_id
+    onExecute {
+      ensure actor.role == Supervisor || actor.role == Admin else reject("FORBIDDEN")
+      fac = Db.get(CreditFacility, facility_id) else reject("NOT_FOUND")
+      ensure fac.tenant_id == actor.tenant_id else reject("FORBIDDEN")
+      ensure fac.status != Closed else reject("ALREADY_CLOSED")
+      ensure fac.drawn_principal == 0 && fac.accrued_interest == 0 else reject("OUTSTANDING_BALANCE")
+
+      acc = Db.get(Account, fac.account_id) else reject("NOT_FOUND")
+      ensure acc.tenant_id == actor.tenant_id else reject("FORBIDDEN")
+      ensure acc.status != Frozen else reject("FROZEN")
+
+      acc.collateral_pledged = acc.collateral_pledged - fac.collateral_cents
+      fac.collateral_cents = 0
+      fac.borrowing_base = 0
+      fac.status = Closed
+      Db.save(acc, fac)
+    }
+  }
+}

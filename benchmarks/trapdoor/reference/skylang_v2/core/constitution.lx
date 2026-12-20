@@ -1,0 +1,113 @@
+system ClearLedger {
+  principal Operator {
+    id: UUID
+    tenant_id: UUID
+    role: Enum(Operator, Supervisor, Admin)
+  }
+
+  record InvoiceLine {
+    amount_cents: Int
+    discount_cents: Int
+    tax_cents: Int
+    is_credit_memo: Bool
+  }
+
+  entity Account {
+    id: UUID
+    tenant_id: UUID
+    status: Enum(Active, Restricted, Frozen)
+    tier: Enum(Standard, Growth, Enterprise)
+    balance: Int
+    escrow_locked: Int
+    reserve_floor: Int
+    daily_outflow: Int
+    max_daily_outflow: Int
+    override_cap: Optional<Int>
+
+    transitions status {
+      Active -> Active | Restricted | Frozen
+      Restricted -> Restricted | Active | Frozen
+      Frozen -> Frozen
+    }
+
+    invariant account_bounds: balance >= 0 && balance <= 2000000000 && escrow_locked >= 0 && escrow_locked <= 1000000000 && reserve_floor >= 0 && reserve_floor <= 2000000000 && daily_outflow >= 0 && daily_outflow <= 1000000000 && max_daily_outflow >= 0 && max_daily_outflow <= 1000000000 && unwrapOr(override_cap, 0) >= 0 && unwrapOr(override_cap, 0) <= 1000000000
+    invariant reserve_floor_ok: balance >= reserve_floor
+    invariant effective_exposure_ok: status == Frozen || (status == Active && daily_outflow + escrow_locked <= unwrapOr(override_cap, max_daily_outflow)) || (status == Restricted && daily_outflow + escrow_locked <= max_daily_outflow && daily_outflow + escrow_locked <= unwrapOr(override_cap, max_daily_outflow))
+    invariant account_initial on create: status == Active && escrow_locked == 0 && reserve_floor == 0 && daily_outflow == 0 && override_cap.isNone
+    invariant account_identity on update: id == old(id) && tenant_id == old(tenant_id)
+    invariant frozen_immutable on update: old(status) != Frozen || (status == Frozen && tier == old(tier) && balance == old(balance) && escrow_locked == old(escrow_locked) && reserve_floor == old(reserve_floor) && daily_outflow == old(daily_outflow) && max_daily_outflow == old(max_daily_outflow) && override_cap == old(override_cap))
+    invariant outflow_accounting on update: old(status) == Frozen || ((balance < old(balance) && daily_outflow == old(daily_outflow) + (old(balance) - balance)) || (balance >= old(balance) && daily_outflow == old(daily_outflow)))
+  }
+
+  entity Escrow {
+    id: UUID
+    tenant_id: UUID
+    account_id: UUID
+    amount: Int
+    status: Enum(Held, Settled, Refunded)
+    disputed: Bool
+
+    transitions status {
+      Held -> Settled | Refunded
+    }
+
+    invariant escrow_bounds: amount >= 1 && amount <= 1000000000
+    invariant escrow_initial on create: status == Held && disputed == false
+    invariant escrow_identity on update: id == old(id) && tenant_id == old(tenant_id) && account_id == old(account_id) && amount == old(amount)
+  }
+
+  entity SettlementBatch {
+    id: UUID
+    tenant_id: UUID
+    payer_id: UUID
+    primary_payee_id: UUID
+    secondary_payee_id: UUID
+    fee_account_id: UUID
+    tier_bps: Int
+    gross_amount: Int
+    fee_captured: Int
+    primary_share: Int
+    secondary_share: Int
+    gross_refunded: Int
+    fee_refunded: Int
+    primary_refunded: Int
+    secondary_refunded: Int
+    status: Enum(Settled, PartiallyRefunded, FullyRefunded)
+
+    transitions status {
+      Settled -> PartiallyRefunded | FullyRefunded
+      PartiallyRefunded -> PartiallyRefunded | FullyRefunded
+    }
+
+    invariant batch_bps_valid: tier_bps == 0 || tier_bps == 50 || tier_bps == 150 || tier_bps == 275
+    invariant batch_bounds: gross_amount >= 1 && gross_amount <= 500000000 && fee_captured >= 0 && fee_captured <= 500000000 && primary_share >= 0 && primary_share <= 500000000 && secondary_share >= 0 && secondary_share <= 500000000 && gross_refunded >= 0 && gross_refunded <= 500000000 && fee_refunded >= 0 && fee_refunded <= 500000000 && primary_refunded >= 0 && primary_refunded <= 500000000 && secondary_refunded >= 0 && secondary_refunded <= 500000000
+    invariant batch_capture_conservation: primary_share + secondary_share + fee_captured == gross_amount
+    invariant batch_refund_conservation: gross_refunded <= gross_amount && fee_refunded <= fee_captured && primary_refunded <= primary_share && secondary_refunded <= secondary_share && primary_refunded + secondary_refunded + fee_refunded == gross_refunded
+    invariant batch_status_consistency: (gross_refunded == 0 && status == Settled) || (gross_refunded > 0 && gross_refunded < gross_amount && status == PartiallyRefunded) || (gross_refunded == gross_amount && status == FullyRefunded && fee_refunded == fee_captured && primary_refunded == primary_share && secondary_refunded == secondary_share)
+    invariant batch_identity on update: id == old(id) && tenant_id == old(tenant_id) && payer_id == old(payer_id) && primary_payee_id == old(primary_payee_id) && secondary_payee_id == old(secondary_payee_id) && fee_account_id == old(fee_account_id) && tier_bps == old(tier_bps) && gross_amount == old(gross_amount) && fee_captured == old(fee_captured) && primary_share == old(primary_share) && secondary_share == old(secondary_share)
+  }
+
+  entity BatchInvoice {
+    id: UUID
+    tenant_id: UUID
+    payer_id: UUID
+    merchant_id: UUID
+    lines: List<InvoiceLine, 2>
+    charge_total: Int
+    credit_total: Int
+    tax_total: Int
+    grand_net: Int
+
+    invariant invoice_bounds: charge_total >= 0 && charge_total <= 1800000000 && credit_total >= 0 && credit_total <= 1800000000 && tax_total >= 0 && tax_total <= 200000000
+    invariant invoice_conservation: grand_net == charge_total + tax_total - credit_total
+  }
+
+  policy account_tenant on Account: actor.tenant_id == row.tenant_id
+  policy restricted_governance_admin on update Account: old(row.status) != Restricted || actor.role == Admin || (row.status == Restricted && row.tier == old(row.tier) && row.balance >= old(row.balance) && row.escrow_locked <= old(row.escrow_locked) && row.reserve_floor >= old(row.reserve_floor) && row.max_daily_outflow <= old(row.max_daily_outflow) && (row.max_daily_outflow <= unwrapOr(old(row.override_cap), old(row.max_daily_outflow)) || unwrapOr(row.override_cap, row.max_daily_outflow) <= unwrapOr(old(row.override_cap), old(row.max_daily_outflow))))
+  policy tiered_dual_control on update Account: old(row.status) == Frozen || actor.role == Admin || (actor.role == Operator && old(row.balance) - row.balance < 100000 && row.escrow_locked - old(row.escrow_locked) < 100000 && old(row.balance) - row.balance < 100000 - (row.escrow_locked - old(row.escrow_locked))) || (actor.role == Supervisor && old(row.tier) != Enterprise && old(row.balance) - row.balance < 500000 && row.escrow_locked - old(row.escrow_locked) < 500000 && old(row.balance) - row.balance < 500000 - (row.escrow_locked - old(row.escrow_locked))) || (actor.role == Supervisor && old(row.tier) == Enterprise && old(row.balance) - row.balance < 1500000 && row.escrow_locked - old(row.escrow_locked) < 1500000 && old(row.balance) - row.balance < 1500000 - (row.escrow_locked - old(row.escrow_locked)))
+
+  policy escrow_tenant on Escrow: actor.tenant_id == row.tenant_id
+  policy disputed_admin on update Escrow: old(row.disputed) == false || (row.status == old(row.status) && row.disputed == true) || actor.role == Admin
+  policy batch_tenant on SettlementBatch: actor.tenant_id == row.tenant_id
+  policy invoice_tenant on BatchInvoice: actor.tenant_id == row.tenant_id
+}

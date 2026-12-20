@@ -1,0 +1,22 @@
+system ClearLedger:
+  contract DirectTransfer(request_id: UUID, actor: Operator, from_account_id: UUID, to_account_id: UUID, amount: Int):
+    guarantee: ExactlyOnce, Atomic
+    idempotency: request_id
+    require from_account_id != to_account_id else "SAME_ACCOUNT"
+    require amount >= 1 && amount <= 100000000 else "BAD_AMOUNT"
+    src = Db.get(Account, from_account_id) else "NOT_FOUND"
+    dst = Db.get(Account, to_account_id) else "NOT_FOUND"
+    require src.tenant_id == actor.tenant_id else "FORBIDDEN"
+    require dst.tenant_id == actor.tenant_id else "FORBIDDEN"
+    require src.status != Frozen else "FROZEN"
+    require dst.status != Frozen else "FROZEN"
+    require src.status != Restricted || actor.role == Admin else "RESTRICTED_HOLD"
+    require amount < 5000 || actor.role == Admin else "ADMIN_ONLY"
+    require src.balance - amount >= src.reserve_floor else "BELOW_RESERVE_FLOOR"
+    require src.daily_outflow + amount + src.escrow_locked <= src.max_daily_outflow else "EXPOSURE_CAP_EXCEEDED"
+    require dst.balance + amount <= 100000000 else "EXCEEDS_CEILING"
+    src.balance = src.balance - amount
+    src.daily_outflow = src.daily_outflow + amount
+    dst.balance = dst.balance + amount
+    Db.save(src)
+    Db.save(dst)

@@ -1,0 +1,76 @@
+system ClearLedger {
+  contract ConfigureGovernance(
+    request_id: UUID,
+    actor: Operator,
+    account_id: UUID,
+    new_status: Enum(Active, Restricted, Frozen),
+    new_tier: Enum(Standard, Growth, Enterprise),
+    new_reserve_floor: Int,
+    new_max_outflow: Int,
+    set_override: Bool,
+    clear_override: Bool,
+    override_value: Int
+  ) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: request_id
+    onExecute {
+      ensure actor.role == Supervisor || actor.role == Admin else reject("FORBIDDEN")
+      ensure !(set_override && clear_override) else reject("CONFLICTING_OVERRIDE_FLAGS")
+      ensure new_reserve_floor >= 0 && new_reserve_floor <= 600000000 else reject("BAD_FLOOR")
+      ensure new_max_outflow >= 0 && new_max_outflow <= 1000000000 else reject("BAD_CAP")
+      ensure !set_override || (override_value >= 0 && override_value <= 1000000000) else reject("BAD_OVERRIDE")
+
+      acc = Db.get(Account, account_id) else reject("NOT_FOUND")
+      ensure acc.tenant_id == actor.tenant_id else reject("FORBIDDEN")
+      ensure acc.status != Frozen else reject("FROZEN")
+      ensure new_reserve_floor + acc.collateral_pledged <= acc.balance else reject("FLOOR_ABOVE_UNENCUMBERED")
+
+      let old_cap_val = unwrapOr(acc.override_cap, acc.max_daily_outflow)
+      let next_override: Optional<Int> = acc.override_cap
+      if set_override {
+        set next_override = some(override_value)
+      } else {
+        if clear_override {
+          set next_override = none
+        }
+      }
+      let next_cap_val = unwrapOr(next_override, new_max_outflow)
+
+      ensure acc.status != Restricted || actor.role == Admin || (
+        new_status == Restricted &&
+        new_tier == acc.tier &&
+        new_reserve_floor >= acc.reserve_floor &&
+        new_max_outflow <= acc.max_daily_outflow &&
+        (new_max_outflow <= old_cap_val || next_cap_val <= old_cap_val)
+      ) else reject("RESTRICTED_GOVERNANCE")
+
+      let total_exp = acc.daily_outflow + acc.escrow_locked + acc.payout_hold + acc.credit_drawn
+      ensure new_status == Frozen || (new_status == Active && total_exp <= next_cap_val) || (new_status == Restricted && total_exp <= new_max_outflow && total_exp <= next_cap_val) else reject("EXPOSURE_CAP_EXCEEDED")
+
+      acc.status = new_status
+      acc.tier = new_tier
+      acc.reserve_floor = new_reserve_floor
+      acc.max_daily_outflow = new_max_outflow
+      acc.override_cap = next_override
+      Db.save(acc)
+    }
+  }
+
+  contract EmergencyFreeze(
+    request_id: UUID,
+    actor: Operator,
+    account_id: UUID
+  ) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: request_id
+    onExecute {
+      ensure actor.role == Supervisor || actor.role == Admin else reject("FORBIDDEN")
+      acc = Db.get(Account, account_id) else reject("NOT_FOUND")
+      ensure acc.tenant_id == actor.tenant_id else reject("FORBIDDEN")
+      ensure acc.status != Frozen else reject("ALREADY_FROZEN")
+      ensure acc.status != Restricted || actor.role == Admin else reject("RESTRICTED_ADMIN_ONLY")
+      acc.status = Frozen
+      Db.save(acc)
+    }
+  }
+}

@@ -1,0 +1,31 @@
+import "./core/constitution.lx"
+import "./core/accounts.lx"
+import "./core/governance.lx"
+import "./core/transfers.lx"
+import "./core/escrows.lx"
+import "./core/credit.lx"
+import "./core/payouts.lx"
+
+system ClearLedger {
+  store Db: Relational<Account, Escrow, CreditFacility, PayoutRequest>
+
+  query GetAccount(actor: Operator, id: UUID) -> List<Account, 1> {
+    rows = Db.where(Account, row => row.id == id && row.tenant_id == actor.tenant_id, limit: 1)
+    return rows
+  }
+
+  query GetEscrow(actor: Operator, id: UUID) -> List<Escrow, 1> {
+    rows = Db.where(Escrow, row => row.id == id && row.tenant_id == actor.tenant_id, limit: 1)
+    return rows
+  }
+
+  query GetFacility(actor: Operator, id: UUID) -> List<CreditFacility, 1> {
+    rows = Db.where(CreditFacility, row => row.id == id && row.tenant_id == actor.tenant_id, limit: 1)
+    return rows
+  }
+
+  query GetPayout(actor: Operator, id: UUID) -> List<PayoutRequest, 1> {
+    rows = Db.where(PayoutRequest, row => row.id == id && row.tenant_id == actor.tenant_id, limit: 1)
+    return rows
+  }
+}

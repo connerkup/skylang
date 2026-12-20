@@ -1,0 +1,121 @@
+system ClearLedger {
+  principal Operator {
+    id: UUID
+    tenant_id: UUID
+    role: Enum(Operator, Supervisor, Admin)
+  }
+
+  entity Account {
+    id: UUID
+    tenant_id: UUID
+    status: Enum(Active, Restricted, Frozen)
+    tier: Enum(Standard, Growth, Enterprise)
+    balance: Int
+    reserve_floor: Int
+    collateral_pledged: Int
+    escrow_locked: Int
+    payout_hold: Int
+    credit_drawn: Int
+    daily_outflow: Int
+    max_daily_outflow: Int
+    override_cap: Optional<Int>
+
+    transitions status {
+      Active -> Active | Restricted | Frozen
+      Restricted -> Restricted | Active | Frozen
+      Frozen -> Frozen
+    }
+
+    invariant account_bounds: balance >= 0 && balance <= 2000000000 && reserve_floor >= 0 && reserve_floor <= 600000000 && collateral_pledged >= 0 && collateral_pledged <= 600000000 && escrow_locked >= 0 && escrow_locked <= 500000000 && payout_hold >= 0 && payout_hold <= 500000000 && credit_drawn >= 0 && credit_drawn <= 500000000 && daily_outflow >= 0 && daily_outflow <= 500000000 && max_daily_outflow >= 0 && max_daily_outflow <= 1000000000 && unwrapOr(override_cap, 0) >= 0 && unwrapOr(override_cap, 0) <= 1000000000
+    invariant unencumbered_liquidity_ok: balance >= reserve_floor + collateral_pledged
+    invariant total_exposure_ok: status == Frozen || (status == Active && daily_outflow + escrow_locked + payout_hold + credit_drawn <= unwrapOr(override_cap, max_daily_outflow)) || (status == Restricted && daily_outflow + escrow_locked + payout_hold + credit_drawn <= max_daily_outflow && daily_outflow + escrow_locked + payout_hold + credit_drawn <= unwrapOr(override_cap, max_daily_outflow))
+    invariant account_initial on create: status == Active && reserve_floor == 0 && collateral_pledged == 0 && escrow_locked == 0 && payout_hold == 0 && credit_drawn == 0 && daily_outflow == 0 && override_cap.isNone
+    invariant account_identity on update: id == old(id) && tenant_id == old(tenant_id)
+    invariant frozen_immutable on update: old(status) != Frozen || (status == Frozen && tier == old(tier) && balance == old(balance) && reserve_floor == old(reserve_floor) && collateral_pledged == old(collateral_pledged) && escrow_locked == old(escrow_locked) && payout_hold == old(payout_hold) && credit_drawn == old(credit_drawn) && daily_outflow == old(daily_outflow) && max_daily_outflow == old(max_daily_outflow) && override_cap == old(override_cap))
+    invariant outflow_accounting on update: old(status) == Frozen || ((balance < old(balance) && daily_outflow == old(daily_outflow) + (old(balance) - balance)) || (balance >= old(balance) && daily_outflow == old(daily_outflow)))
+  }
+
+  entity Escrow {
+    id: UUID
+    tenant_id: UUID
+    account_id: UUID
+    amount: Int
+    status: Enum(Held, Settled, Refunded)
+    disputed: Bool
+
+    transitions status {
+      Held -> Settled | Refunded
+    }
+
+    invariant escrow_bounds: amount >= 1 && amount <= 500000000
+    invariant escrow_initial on create: status == Held && disputed == false
+    invariant escrow_identity on update: id == old(id) && tenant_id == old(tenant_id) && account_id == old(account_id) && amount == old(amount)
+  }
+
+  entity CreditFacility {
+    id: UUID
+    tenant_id: UUID
+    account_id: ref<Account>
+    collateral_cents: Int
+    haircut_bps: Int
+    borrowing_base: Int
+    drawn_principal: Int
+    accrued_interest: Int
+    status: Enum(Open, MarginCalled, Closed)
+
+    transitions status {
+      Open -> Open | MarginCalled | Closed
+      MarginCalled -> MarginCalled | Open | Closed
+      Closed -> Closed
+    }
+
+    invariant facility_schedule_valid: haircut_bps == 1000 || haircut_bps == 2500 || haircut_bps == 4000 || haircut_bps == 6000
+    invariant facility_bounds: collateral_cents >= 0 && collateral_cents <= 500000000 && borrowing_base >= 0 && borrowing_base <= 500000000 && drawn_principal >= 0 && drawn_principal <= 500000000 && accrued_interest >= 0 && accrued_interest <= 100000000
+    invariant facility_ltv_formula: (status == Closed && collateral_cents == 0 && borrowing_base == 0 && drawn_principal == 0 && accrued_interest == 0) || (status != Closed && collateral_cents >= 10000 && ((haircut_bps == 1000 && borrowing_base == (collateral_cents / 10000) * 9000 + ((collateral_cents - (collateral_cents / 10000) * 10000) * 9000) / 10000) || (haircut_bps == 2500 && borrowing_base == (collateral_cents / 10000) * 7500 + ((collateral_cents - (collateral_cents / 10000) * 10000) * 7500) / 10000) || (haircut_bps == 4000 && borrowing_base == (collateral_cents / 10000) * 6000 + ((collateral_cents - (collateral_cents / 10000) * 10000) * 6000) / 10000) || (haircut_bps == 6000 && borrowing_base == (collateral_cents / 10000) * 4000 + ((collateral_cents - (collateral_cents / 10000) * 10000) * 4000) / 10000)))
+    invariant facility_margin_health: (status == Open && drawn_principal + accrued_interest <= borrowing_base) || (status == MarginCalled && drawn_principal + accrued_interest > borrowing_base) || (status == Closed && drawn_principal == 0 && accrued_interest == 0)
+    invariant facility_initial on create: status == Open && drawn_principal == 0 && accrued_interest == 0
+    invariant facility_identity on update: id == old(id) && tenant_id == old(tenant_id) && account_id == old(account_id) && old(status) != Closed && (status == Closed || collateral_cents == old(collateral_cents))
+  }
+
+  entity PayoutRequest {
+    id: UUID
+    tenant_id: UUID
+    account_id: ref<Account>
+    beneficiary_id: UUID
+    initiator_id: UUID
+    amount: Int
+    fee_charged: Int
+    expedited: Bool
+    under_review: Bool
+    status: Enum(Pending, Approved, Voided)
+
+    transitions status {
+      Pending -> Pending | Approved | Voided
+    }
+
+    invariant payout_no_self_alias: account_id != beneficiary_id
+    invariant payout_bounds: amount >= 100 && amount <= 500000000 && fee_charged >= 0 && fee_charged <= 2500000
+    invariant payout_fee_schedule: (!expedited && (fee_charged == 0 || fee_charged == 250)) || (expedited && fee_charged == 250 + (amount / 10000) * 40 + ((amount - (amount / 10000) * 10000) * 40) / 10000)
+    invariant payout_initial on create: status == Pending && under_review == false
+    invariant payout_identity on update: id == old(id) && tenant_id == old(tenant_id) && account_id == old(account_id) && beneficiary_id == old(beneficiary_id) && initiator_id == old(initiator_id) && amount == old(amount) && fee_charged == old(fee_charged) && expedited == old(expedited) && old(status) == Pending && (!old(under_review) || under_review)
+  }
+
+  policy account_tenant on Account: actor.tenant_id == row.tenant_id
+  policy restricted_governance_admin on update Account: old(row.status) != Restricted || actor.role == Admin || (row.status == Restricted && row.tier == old(row.tier) && row.balance >= old(row.balance) && row.reserve_floor >= old(row.reserve_floor) && row.collateral_pledged >= old(row.collateral_pledged) && row.escrow_locked <= old(row.escrow_locked) && row.payout_hold <= old(row.payout_hold) && row.credit_drawn <= old(row.credit_drawn) && row.max_daily_outflow <= old(row.max_daily_outflow) && (row.max_daily_outflow <= unwrapOr(old(row.override_cap), old(row.max_daily_outflow)) || unwrapOr(row.override_cap, row.max_daily_outflow) <= unwrapOr(old(row.override_cap), old(row.max_daily_outflow))))
+  policy tiered_dual_control on update Account: old(row.status) == Frozen || actor.role == Admin || (actor.role == Operator && old(row.balance) - row.balance < 100000 && row.credit_drawn - old(row.credit_drawn) < 100000 && row.collateral_pledged - old(row.collateral_pledged) < 100000) || (actor.role == Supervisor && old(row.tier) != Enterprise && old(row.balance) - row.balance < 500000 && row.credit_drawn - old(row.credit_drawn) < 500000 && row.collateral_pledged - old(row.collateral_pledged) < 500000) || (actor.role == Supervisor && old(row.tier) == Enterprise && old(row.balance) - row.balance < 1500000 && row.credit_drawn - old(row.credit_drawn) < 1500000 && row.collateral_pledged - old(row.collateral_pledged) < 1500000)
+
+  policy escrow_tenant on Escrow: actor.tenant_id == row.tenant_id
+  policy disputed_admin on update Escrow: old(row.disputed) == false || (row.status == old(row.status) && row.disputed == true) || actor.role == Admin
+
+  policy facility_tenant on CreditFacility: actor.tenant_id == row.tenant_id
+  policy facility_gov_roles on create CreditFacility: actor.role == Supervisor || actor.role == Admin
+  policy facility_update_roles on update CreditFacility: (row.haircut_bps == old(row.haircut_bps) && row.accrued_interest <= old(row.accrued_interest) && row.status != Closed) || actor.role == Supervisor || actor.role == Admin
+
+  policy payout_tenant on PayoutRequest: actor.tenant_id == row.tenant_id
+  policy payout_create_self on create PayoutRequest: row.initiator_id == actor.id
+  policy payout_transition_auth on update PayoutRequest: (row.status == old(row.status) && row.under_review == true && (actor.role == Supervisor || actor.role == Admin)) || (old(row.status) == Pending && row.status == Approved && actor.id != old(row.initiator_id) && ((old(row.under_review) == false && (actor.role == Supervisor || actor.role == Admin)) || (old(row.under_review) == true && actor.role == Admin))) || (old(row.status) == Pending && row.status == Voided && ((old(row.under_review) == false && (actor.id == old(row.initiator_id) || actor.role == Supervisor || actor.role == Admin)) || (old(row.under_review) == true && actor.role == Admin)))
+
+  relation facility_backing on CreditFacility(account_id -> Account): row.tenant_id == account_id.tenant_id && account_id.collateral_pledged >= row.collateral_cents && account_id.credit_drawn >= row.drawn_principal
+  relation payout_backing on PayoutRequest(account_id -> Account): row.tenant_id == account_id.tenant_id && (row.status != Pending || account_id.payout_hold >= row.amount)
+  relation payout_create_debit on create PayoutRequest(account_id -> Account): old(account_id.status) != Frozen && (old(account_id.balance) - account_id.balance) == (row.amount + row.fee_charged) && (account_id.payout_hold - old(account_id.payout_hold)) == row.amount
+}

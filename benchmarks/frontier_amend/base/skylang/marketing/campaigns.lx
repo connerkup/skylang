@@ -1,0 +1,49 @@
+system ClearLedger:
+  contract CreateCampaign(request_id: UUID, actor: Operator, campaign_id: UUID, budget: Int):
+    guarantee: ExactlyOnce, Atomic
+    idempotency: request_id
+    require actor.role == Supervisor || actor.role == Admin else "FORBIDDEN"
+    require budget >= 1 && budget <= 100000000 else "BAD_BUDGET"
+    c = PromoCampaign(
+      id: campaign_id,
+      tenant_id: actor.tenant_id,
+      budget: budget,
+      status: Active
+    )
+    Db.save(c)
+
+  contract PauseCampaign(request_id: UUID, actor: Operator, campaign_id: UUID):
+    guarantee: ExactlyOnce, Atomic
+    idempotency: request_id
+    require actor.role == Supervisor || actor.role == Admin else "FORBIDDEN"
+    c = Db.get(PromoCampaign, campaign_id) else "NOT_FOUND"
+    require c.tenant_id == actor.tenant_id else "FORBIDDEN"
+    require c.status == Active else "ALREADY_PAUSED"
+    c.status = Paused
+    Db.save(c)
+
+  contract FundCampaign(request_id: UUID, actor: Operator, campaign_id: UUID, account_id: UUID, amount: Int, apply_ops_fee: Bool):
+    guarantee: ExactlyOnce, Atomic
+    idempotency: request_id
+    require actor.role == Supervisor || actor.role == Admin else "FORBIDDEN"
+    require amount >= 1 && amount <= 50000000 else "BAD_AMOUNT"
+    c = Db.get(PromoCampaign, campaign_id) else "NOT_FOUND"
+    require c.tenant_id == actor.tenant_id else "FORBIDDEN"
+    require c.status == Active else "NOT_ACTIVE"
+    acc = Db.get(Account, account_id) else "NOT_FOUND"
+    require acc.tenant_id == actor.tenant_id else "FORBIDDEN"
+    require acc.status != Frozen else "FROZEN"
+    let fee = 0
+    if apply_ops_fee:
+      set fee = 250
+    let total = amount + fee
+    require acc.status != Restricted || actor.role == Admin else "RESTRICTED_HOLD"
+    require total < 5000 || actor.role == Admin else "ADMIN_ONLY"
+    require acc.balance - total >= acc.reserve_floor else "BELOW_RESERVE_FLOOR"
+    require acc.daily_outflow + total <= acc.max_daily_outflow else "OUTFLOW_CAP_EXCEEDED"
+    require c.budget + amount <= 100000000 else "EXCEEDS_CEILING"
+    acc.balance = acc.balance - total
+    acc.daily_outflow = acc.daily_outflow + total
+    c.budget = c.budget + amount
+    Db.save(acc)
+    Db.save(c)
