@@ -9,6 +9,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 import z3
 
 from skylang.loom.ast.nodes import (
+    ArrayAccess,
     AssignmentStatement,
     BinaryExpr,
     CallExpr,
@@ -28,6 +29,7 @@ from skylang.loom.ast.nodes import (
     NameExpr,
     OutcomeStatement,
     Program,
+    QuantifierExpr,
     WhileStatement,
     RecordDecl,
     ReturnStatement,
@@ -355,6 +357,8 @@ def ite_sym(cond: z3.BoolRef, a: Any, b: Any) -> Any:
             value=z3.If(cond, a_c.value, b_c.value),
             inner_type=inner,
         )
+    if isinstance(a, dict) and isinstance(b, dict):
+        return {k: ite_sym(cond, a[k], b[k]) for k in a if k in b}
     return z3.If(cond, a, b)
 
 
@@ -656,6 +660,95 @@ def z3_expr(
                     assumptions.append(ens_z3)
             return ret_sym
         raise SymbolicUnsupported(f"unsupported proof call {expr.function}")
+    if isinstance(expr, ArrayAccess):
+        arr = z3_expr(
+            expr.array, names, fields, enum_values, fresh, type_of, side, forge_sigs, assumptions, deterministic_forge, records, adts, pre_names=pre_names, pre_fields=pre_fields
+        )
+        if not isinstance(arr, Z3List):
+            raise SymbolicUnsupported("indexing requires a bounded Z3List")
+        idx_val = z3_expr(
+            expr.index, names, fields, enum_values, fresh, type_of, side, forge_sigs, assumptions, deterministic_forge, records, adts, pre_names=pre_names, pre_fields=pre_fields
+        )
+        if side is not None:
+            side.append(
+                SideCondition(
+                    kind="array_bounds",
+                    formula=z3.And(idx_val >= 0, idx_val < arr.length),
+                    detail=(
+                        f"index {expression_to_source(expr.index)} within "
+                        f"0..<{expression_to_source(expr.array)}.length"
+                    ),
+                )
+            )
+        if not arr.elements:
+            return canonical_default(arr.elem_type)
+        acc = arr.elements[-1]
+        for k in range(len(arr.elements) - 2, -1, -1):
+            acc = ite_sym(idx_val == k, arr.elements[k], acc)
+        return acc
+    if isinstance(expr, QuantifierExpr):
+        arr = z3_expr(
+            expr.collection, names, fields, enum_values, fresh, type_of, side, forge_sigs, assumptions, deterministic_forge, records, adts, pre_names=pre_names, pre_fields=pre_fields
+        )
+        if not isinstance(arr, Z3List):
+            raise SymbolicUnsupported(f"{expr.kind}() requires a bounded Z3List")
+        elem_vals: List[Any] = []
+        for k in range(arr.bound):
+            in_range = k < arr.length
+            elem = arr.elements[k]
+            sub_names = dict(names)
+            sub_names[expr.var_name] = elem
+            sub_fields = dict(fields)
+            if isinstance(elem, dict):
+                sub_fields[expr.var_name] = elem
+            body_side: Optional[List[SideCondition]] = [] if side is not None else None
+            val_k = z3_expr(
+                expr.body,
+                sub_names,
+                sub_fields,
+                enum_values,
+                fresh,
+                None,
+                body_side,
+                forge_sigs,
+                assumptions,
+                deterministic_forge,
+                records,
+                adts,
+                pre_names=pre_names,
+                pre_fields=pre_fields,
+            )
+            if side is not None:
+                for sc in body_side or []:
+                    side.append(SideCondition(sc.kind, z3.Implies(in_range, sc.formula), sc.detail, sc.entity))
+            elem_vals.append((in_range, val_k))
+        if expr.kind == "forall":
+            return z3.And(*[z3.Implies(ir, vk) for ir, vk in elem_vals]) if elem_vals else z3.BoolVal(True)
+        if expr.kind == "exists":
+            return z3.Or(*[z3.And(ir, vk) for ir, vk in elem_vals]) if elem_vals else z3.BoolVal(False)
+        if expr.kind == "count":
+            return z3.Sum([z3.If(z3.And(ir, vk), z3.IntVal(1), z3.IntVal(0)) for ir, vk in elem_vals]) if elem_vals else z3.IntVal(0)
+        if expr.kind == "sum":
+            total = z3.Sum([z3.If(ir, vk, z3.IntVal(0)) for ir, vk in elem_vals]) if elem_vals else z3.IntVal(0)
+            if side is not None and type_of is not None:
+                try:
+                    result_type = type_of(expr)
+                except Exception as exc:  # noqa: BLE001
+                    raise SymbolicUnsupported(
+                        f"cannot type {expression_to_source(expr)} for its overflow obligation: {exc}"
+                    ) from exc
+                bound = bounds(result_type)
+                if bound is not None:
+                    low, high = bound
+                    side.append(
+                        SideCondition(
+                            kind="overflow",
+                            formula=z3.And(total >= low, total <= high),
+                            detail=f"{expression_to_source(expr)} stays inside {result_type}",
+                        )
+                    )
+            return total
+        raise SymbolicUnsupported(f"unsupported quantifier {expr.kind!r}")
     if isinstance(expr, IfExpr):
         cond_val = z3_expr(
             expr.condition, names, fields, enum_values, fresh, type_of, side, forge_sigs, assumptions, deterministic_forge, records, adts, pre_names=pre_names, pre_fields=pre_fields

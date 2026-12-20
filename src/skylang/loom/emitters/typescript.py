@@ -8,6 +8,7 @@ from skylang.clay.backend.wasm_compiler import compile_forge_module
 
 from skylang.loom.ast.nodes import (
     ADTDecl,
+    ArrayAccess,
     AssignmentStatement,
     BinaryExpr,
     CallExpr,
@@ -26,6 +27,7 @@ from skylang.loom.ast.nodes import (
     NameExpr,
     OutcomeStatement,
     PrincipalDecl,
+    QuantifierExpr,
     QueryDecl,
     RecordDecl,
     ReturnStatement,
@@ -75,6 +77,7 @@ def _ts_expr(
     name_map: dict[str, str] | None = None,
     fabric_names: set[str] | None = None,
     adts: dict[str, ADTDecl] | None = None,
+    entity_list_vars: set[str] | None = None,
 ) -> str:
     bindings = entity_bindings or set()
     enums = enum_names or set()
@@ -98,20 +101,27 @@ def _ts_expr(
         return str(expr.value)
     if isinstance(expr, UnaryExpr):
         if expr.op == "-":
-            return f"(-{_ts_expr(expr.operand, bindings, enums, name_map, fabric_names, adts)})"
-        return f"(!{_ts_expr(expr.operand, bindings, enums, name_map, fabric_names, adts)})"
+            return f"(-{_ts_expr(expr.operand, bindings, enums, name_map, fabric_names, adts, entity_list_vars)})"
+        return f"(!{_ts_expr(expr.operand, bindings, enums, name_map, fabric_names, adts, entity_list_vars)})"
     if isinstance(expr, FieldExpr):
         if expr.field == "isSome":
-            inner = _ts_expr(expr.target, bindings, enums, name_map, fabric_names, adts)
+            inner = _ts_expr(expr.target, bindings, enums, name_map, fabric_names, adts, entity_list_vars)
             return f"({inner} !== null && {inner} !== undefined)"
         if expr.field == "isNone":
-            inner = _ts_expr(expr.target, bindings, enums, name_map, fabric_names, adts)
+            inner = _ts_expr(expr.target, bindings, enums, name_map, fabric_names, adts, entity_list_vars)
             return f"({inner} === null || {inner} === undefined)"
         if expr.field == "unwrap":
-            return f"unwrapOptional({_ts_expr(expr.target, bindings, enums, name_map, fabric_names, adts)})"
+            return f"unwrapOptional({_ts_expr(expr.target, bindings, enums, name_map, fabric_names, adts, entity_list_vars)})"
         if isinstance(expr.target, NameExpr) and expr.target.name in bindings:
             return f"{expr.target.name}.{_col(expr.field)}"
-        return f"{_ts_expr(expr.target, bindings, enums, name_map, fabric_names, adts)}.{expr.field}"
+        if (
+            entity_list_vars
+            and isinstance(expr.target, ArrayAccess)
+            and isinstance(expr.target.array, NameExpr)
+            and expr.target.array.name in entity_list_vars
+        ):
+            return f"{_ts_expr(expr.target, bindings, enums, name_map, fabric_names, adts, entity_list_vars)}.{_col(expr.field)}"
+        return f"{_ts_expr(expr.target, bindings, enums, name_map, fabric_names, adts, entity_list_vars)}.{expr.field}"
     if isinstance(expr, BinaryExpr):
         if expr.op == "==>":
             lhs = _ts_expr(expr.left, bindings, enums, name_map, fabric_names, adts)
@@ -119,8 +129,8 @@ def _ts_expr(
             return f"((!({lhs})) || ({rhs}))"
         op = {"==": "===", "!=": "!=="}.get(expr.op, expr.op)
         rendered = (
-            f"({_ts_expr(expr.left, bindings, enums, name_map, fabric_names, adts)} {op} "
-            f"{_ts_expr(expr.right, bindings, enums, name_map, fabric_names, adts)})"
+            f"({_ts_expr(expr.left, bindings, enums, name_map, fabric_names, adts, entity_list_vars)} {op} "
+            f"{_ts_expr(expr.right, bindings, enums, name_map, fabric_names, adts, entity_list_vars)})"
         )
         if expr.op == "/":
             # Postgres integer division truncates toward zero; bare JS division
@@ -129,16 +139,35 @@ def _ts_expr(
             return f"Math.trunc{rendered}"
         return rendered
     if isinstance(expr, IfExpr):
-        c_js = _ts_expr(expr.condition, bindings, enums, name_map, fabric_names, adts)
-        t_js = _ts_expr(expr.then_expr, bindings, enums, name_map, fabric_names, adts)
-        e_js = _ts_expr(expr.else_expr, bindings, enums, name_map, fabric_names, adts)
+        c_js = _ts_expr(expr.condition, bindings, enums, name_map, fabric_names, adts, entity_list_vars)
+        t_js = _ts_expr(expr.then_expr, bindings, enums, name_map, fabric_names, adts, entity_list_vars)
+        e_js = _ts_expr(expr.else_expr, bindings, enums, name_map, fabric_names, adts, entity_list_vars)
         return f"(({c_js}) ? ({t_js}) : ({e_js}))"
+    if isinstance(expr, ArrayAccess):
+        arr_js = _ts_expr(expr.array, bindings, enums, name_map, fabric_names, adts, entity_list_vars)
+        idx_js = _ts_expr(expr.index, bindings, enums, name_map, fabric_names, adts, entity_list_vars)
+        return f"({arr_js}[{idx_js}])"
+    if isinstance(expr, QuantifierExpr):
+        arr_js = _ts_expr(expr.collection, bindings, enums, name_map, fabric_names, adts, entity_list_vars)
+        inner_bindings = set(bindings)
+        if entity_list_vars and isinstance(expr.collection, NameExpr) and expr.collection.name in entity_list_vars:
+            inner_bindings.add(expr.var_name)
+        body_js = _ts_expr(expr.body, inner_bindings, enums, name_map, fabric_names, adts, entity_list_vars)
+        v = expr.var_name
+        if expr.kind == "forall":
+            return f"({arr_js}.every(({v}: any) => ({body_js})))"
+        if expr.kind == "exists":
+            return f"({arr_js}.some(({v}: any) => ({body_js})))"
+        if expr.kind == "count":
+            return f"({arr_js}.reduce((_acc: number, {v}: any) => _acc + (({body_js}) ? 1 : 0), 0))"
+        if expr.kind == "sum":
+            return f"({arr_js}.reduce((_acc: number, {v}: any) => _acc + ({body_js}), 0))"
     if isinstance(expr, MatchExpr):
-        subj_js = _ts_expr(expr.expr, bindings, enums, name_map, fabric_names, adts)
+        subj_js = _ts_expr(expr.expr, bindings, enums, name_map, fabric_names, adts, entity_list_vars)
         cases: list[str] = []
         for arm in expr.arms:
             if isinstance(arm.pattern, WildcardPattern):
-                body_js = _ts_expr(arm.body, bindings, enums, name_map, fabric_names, adts)
+                body_js = _ts_expr(arm.body, bindings, enums, name_map, fabric_names, adts, entity_list_vars)
                 cases.append(f"default: return {body_js};")
             elif isinstance(arm.pattern, ConstructorPattern):
                 vname = arm.pattern.name
@@ -151,7 +180,7 @@ def _ts_expr(
                                 if isinstance(p_arg, VarPattern):
                                     arm_map[p_arg.name] = f"_m.{fld.name}"
                             break
-                body_js = _ts_expr(arm.body, bindings, enums, arm_map, fabric_names, adts)
+                body_js = _ts_expr(arm.body, bindings, enums, arm_map, fabric_names, adts, entity_list_vars)
                 cases.append(f'case "{vname}": return {body_js};')
         return f'((_m: any) => {{ switch (_m.tag) {{ {" ".join(cases)} }} }})({subj_js})'
     if isinstance(expr, CallExpr):
@@ -160,27 +189,27 @@ def _ts_expr(
         if expr.function == "Clock.now":
             return "txNow"
         if expr.function == "str.len" and len(expr.args) == 1:
-            return f"({_ts_expr(expr.args[0], bindings, enums, name_map, fabric_names, adts)}).length"
+            return f"({_ts_expr(expr.args[0], bindings, enums, name_map, fabric_names, adts, entity_list_vars)}).length"
         if expr.function == "str.contains" and len(expr.args) == 2:
             return (
-                f"({_ts_expr(expr.args[0], bindings, enums, name_map, fabric_names, adts)})"
-                f".includes({_ts_expr(expr.args[1], bindings, enums, name_map, fabric_names, adts)})"
+                f"({_ts_expr(expr.args[0], bindings, enums, name_map, fabric_names, adts, entity_list_vars)})"
+                f".includes({_ts_expr(expr.args[1], bindings, enums, name_map, fabric_names, adts, entity_list_vars)})"
             )
         if expr.function in {"Duration.seconds", "Duration.minutes", "Duration.hours", "Duration.days"} and len(expr.args) == 1:
             mult = {"Duration.seconds": 1000, "Duration.minutes": 60000, "Duration.hours": 3600000, "Duration.days": 86400000}[expr.function]
-            return f"(({_ts_expr(expr.args[0], bindings, enums, name_map, fabric_names, adts)}) * {mult})"
+            return f"(({_ts_expr(expr.args[0], bindings, enums, name_map, fabric_names, adts, entity_list_vars)}) * {mult})"
         if expr.function == "abs" and len(expr.args) == 1:
-            return f"Math.abs({_ts_expr(expr.args[0], bindings, enums, name_map, fabric_names, adts)})"
+            return f"Math.abs({_ts_expr(expr.args[0], bindings, enums, name_map, fabric_names, adts, entity_list_vars)})"
         if expr.function == "min" and len(expr.args) == 2:
-            a_js = _ts_expr(expr.args[0], bindings, enums, name_map, fabric_names, adts)
-            b_js = _ts_expr(expr.args[1], bindings, enums, name_map, fabric_names, adts)
+            a_js = _ts_expr(expr.args[0], bindings, enums, name_map, fabric_names, adts, entity_list_vars)
+            b_js = _ts_expr(expr.args[1], bindings, enums, name_map, fabric_names, adts, entity_list_vars)
             return f"Math.min({a_js}, {b_js})"
         if expr.function == "max" and len(expr.args) == 2:
-            a_js = _ts_expr(expr.args[0], bindings, enums, name_map, fabric_names, adts)
-            b_js = _ts_expr(expr.args[1], bindings, enums, name_map, fabric_names, adts)
+            a_js = _ts_expr(expr.args[0], bindings, enums, name_map, fabric_names, adts, entity_list_vars)
+            b_js = _ts_expr(expr.args[1], bindings, enums, name_map, fabric_names, adts, entity_list_vars)
             return f"Math.max({a_js}, {b_js})"
         if expr.function == "distinct" and len(expr.args) >= 2:
-            rendered = [_ts_expr(a, bindings, enums, name_map, fabric_names, adts) for a in expr.args]
+            rendered = [_ts_expr(a, bindings, enums, name_map, fabric_names, adts, entity_list_vars) for a in expr.args]
             if len(rendered) == 2:
                 return f"({rendered[0]} !== {rendered[1]})"
             params_d = ", ".join(f"_d{i}: any" for i in range(len(rendered)))
@@ -191,18 +220,18 @@ def _ts_expr(
             )
             return f"(({params_d}) => ({checks_d}))({', '.join(rendered)})"
         if expr.function == "some" and len(expr.args) == 1:
-            return _ts_expr(expr.args[0], bindings, enums, name_map, fabric_names, adts)
+            return _ts_expr(expr.args[0], bindings, enums, name_map, fabric_names, adts, entity_list_vars)
         if expr.function == "unwrapOr" and len(expr.args) == 2:
             return (
-                f"({_ts_expr(expr.args[0], bindings, enums, name_map, fabric_names, adts)} ?? "
-                f"{_ts_expr(expr.args[1], bindings, enums, name_map, fabric_names, adts)})"
+                f"({_ts_expr(expr.args[0], bindings, enums, name_map, fabric_names, adts, entity_list_vars)} ?? "
+                f"{_ts_expr(expr.args[1], bindings, enums, name_map, fabric_names, adts, entity_list_vars)})"
             )
         if adts:
             for adt in adts.values():
                 vdef = next((v for v in adt.variants if v.name == expr.function), None)
                 if vdef is not None:
                     f_parts = [f'tag: "{vdef.name}"'] + [
-                        f"{fld.name}: {_ts_expr(arg, bindings, enums, name_map, fabric_names, adts)}"
+                        f"{fld.name}: {_ts_expr(arg, bindings, enums, name_map, fabric_names, adts, entity_list_vars)}"
                         for fld, arg in zip(vdef.fields, expr.args)
                     ]
                     return f"({{ {', '.join(f_parts)} }})"
@@ -211,7 +240,7 @@ def _ts_expr(
             prefix = "_fabric_" if (fabric_names and mod_name in fabric_names) else "_forge_"
             fn_ident = prefix + expr.function.replace(".", "_")
             rendered_args = ", ".join(
-                _ts_expr(a, bindings, enums, name_map, fabric_names, adts) for a in expr.args
+                _ts_expr(a, bindings, enums, name_map, fabric_names, adts, entity_list_vars) for a in expr.args
             )
             return f"{fn_ident}({rendered_args})"
     raise ValueError(f"unsupported TypeScript expression {type(expr).__name__}")
@@ -1048,11 +1077,11 @@ def _emit_router_body(
             elif isinstance(operation, ReturnStatement):
                 result_binding = f"_ret_{contract.name}"
                 operation_lines.append(
-                    f"{pad}const {result_binding} = {_ts_expr(operation.value, entity_bindings, enum_names, fabric_names=fabric_names, adts=adts)};"
+                    f"{pad}const {result_binding} = {_ts_expr(operation.value, entity_bindings, enum_names, fabric_names=fabric_names, adts=adts, entity_list_vars=set(entity_list_types))};"
                 )
             elif isinstance(operation, EnsureStatement):
                 operation_lines.append(
-                    f'{pad}if (!({_ts_expr(operation.condition, entity_bindings, enum_names, fabric_names=fabric_names, adts=adts)})) throw new HttpError(400, "{operation.reject_code}");'
+                    f'{pad}if (!({_ts_expr(operation.condition, entity_bindings, enum_names, fabric_names=fabric_names, adts=adts, entity_list_vars=set(entity_list_types))})) throw new HttpError(400, "{operation.reject_code}");'
                 )
             elif isinstance(operation, LetStatement):
                 type_ann = (
@@ -1061,12 +1090,12 @@ def _emit_router_body(
                     else ""
                 )
                 operation_lines.append(
-                    f"{pad}let {operation.binding}{type_ann} = {_ts_expr(operation.value, entity_bindings, enum_names, fabric_names=fabric_names, adts=adts)};"
+                    f"{pad}let {operation.binding}{type_ann} = {_ts_expr(operation.value, entity_bindings, enum_names, fabric_names=fabric_names, adts=adts, entity_list_vars=set(entity_list_types))};"
                 )
                 value_names.add(operation.binding)
             elif isinstance(operation, SetStatement):
                 operation_lines.append(
-                    f"{pad}{operation.target} {operation.op} {_ts_expr(operation.value, entity_bindings, enum_names, fabric_names=fabric_names, adts=adts)};"
+                    f"{pad}{operation.target} {operation.op} {_ts_expr(operation.value, entity_bindings, enum_names, fabric_names=fabric_names, adts=adts, entity_list_vars=set(entity_list_types))};"
                 )
             elif isinstance(operation, AssignmentStatement):
                 binding = operation.target.target
@@ -1080,19 +1109,19 @@ def _emit_router_body(
                     )
                 if operation.op == "-=":
                     operation_lines.append(
-                        f"{pad}{binding.name}.{_col(operation.target.field)} -= {_ts_expr(operation.value, entity_bindings, enum_names, fabric_names=fabric_names, adts=adts)};"
+                        f"{pad}{binding.name}.{_col(operation.target.field)} -= {_ts_expr(operation.value, entity_bindings, enum_names, fabric_names=fabric_names, adts=adts, entity_list_vars=set(entity_list_types))};"
                     )
                 elif operation.op == "+=":
                     operation_lines.append(
-                        f"{pad}{binding.name}.{_col(operation.target.field)} += {_ts_expr(operation.value, entity_bindings, enum_names, fabric_names=fabric_names, adts=adts)};"
+                        f"{pad}{binding.name}.{_col(operation.target.field)} += {_ts_expr(operation.value, entity_bindings, enum_names, fabric_names=fabric_names, adts=adts, entity_list_vars=set(entity_list_types))};"
                     )
                 else:
                     operation_lines.append(
-                        f"{pad}{binding.name}.{_col(operation.target.field)} = {_ts_expr(operation.value, entity_bindings, enum_names, fabric_names=fabric_names, adts=adts)};"
+                        f"{pad}{binding.name}.{_col(operation.target.field)} = {_ts_expr(operation.value, entity_bindings, enum_names, fabric_names=fabric_names, adts=adts, entity_list_vars=set(entity_list_types))};"
                     )
             elif isinstance(operation, IfStatement):
                 operation_lines.append(
-                    f"{pad}if ({_ts_expr(operation.condition, entity_bindings, enum_names, fabric_names=fabric_names, adts=adts)}) {{"
+                    f"{pad}if ({_ts_expr(operation.condition, entity_bindings, enum_names, fabric_names=fabric_names, adts=adts, entity_list_vars=set(entity_list_types))}) {{"
                 )
                 emit_ops(operation.then_body, indent + 2)
                 if operation.else_body:
@@ -1110,7 +1139,7 @@ def _emit_router_body(
                     entity_bindings.add(operation.binding)
                     added_entity_binding = True
                 operation_lines.append(
-                    f"{pad}for (const {operation.binding} of {_ts_expr(operation.iterable, entity_bindings, enum_names, fabric_names=fabric_names, adts=adts)}) {{"
+                    f"{pad}for (const {operation.binding} of {_ts_expr(operation.iterable, entity_bindings, enum_names, fabric_names=fabric_names, adts=adts, entity_list_vars=set(entity_list_types))}) {{"
                 )
                 emit_ops(operation.body, indent + 2)
                 operation_lines.append(f"{pad}}}")
@@ -1123,6 +1152,7 @@ def _emit_router_body(
                     enum_names,
                     fabric_names=fabric_names,
                     adts=adts,
+                    entity_list_vars=set(entity_list_types),
                 )
                 operation_lines.append(f"{pad}while ({cond_ts}) {{")
                 emit_ops(operation.body, indent + 2)

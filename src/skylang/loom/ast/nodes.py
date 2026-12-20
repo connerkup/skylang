@@ -236,8 +236,17 @@ class ArrayAccess:
     span: Optional[SourceSpan] = _span_field()
 
 
+@dataclass(frozen=True)
+class QuantifierExpr:
+    kind: str  # "forall" | "exists" | "sum" | "count"
+    collection: "Expression"
+    var_name: str
+    body: "Expression"
+    span: Optional[SourceSpan] = _span_field()
+
+
 Expression = Union[
-    NameExpr, LiteralExpr, UnaryExpr, FieldExpr, BinaryExpr, CallExpr, PatchExpr, MatchExpr, ArrayAccess, IfExpr
+    NameExpr, LiteralExpr, UnaryExpr, FieldExpr, BinaryExpr, CallExpr, PatchExpr, MatchExpr, ArrayAccess, IfExpr, QuantifierExpr
 ]
 
 
