@@ -99,7 +99,7 @@ variant_def: IDENT ["(" [field_decl ("," field_decl)*] ")"]
 
 entity_decl: "entity" IDENT "{" entity_item* "}"
 entity_item: field_decl | invariant_decl | unique_decl | index_decl | transitions_decl
-unique_decl: "unique" "(" IDENT ("," IDENT)* ")"
+unique_decl: "unique" "(" IDENT ("," IDENT)* ")" ["where" expression]
 index_decl: "index" "(" IDENT ("," IDENT)* ")"
 transitions_decl: "transitions" IDENT "{" transition_rule* "}"
 transition_rule: IDENT "->" IDENT ("|" IDENT)*
@@ -108,6 +108,7 @@ record_decl: "record" IDENT "{" field_decl* "}"
 
 field_decl: IDENT ":" type_ref
 invariant_decl: "invariant" IDENT [ON_SCOPE] ":" expression
+              | "invariant" IDENT "pairwise" "(" IDENT "," IDENT ")" ":" expression -> pairwise_invariant_decl
 
 store_decl: "store" IDENT ":" type_ref
 stream_decl: "stream" IDENT ":" type_ref

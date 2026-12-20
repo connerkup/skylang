@@ -434,7 +434,11 @@ def z3_expr(
                 pre_fields=None,
             )
         if expr.function == "UUID.generate" and not expr.args:
-            return fresh.setdefault("UUID.generate", z3.String("generated_uuid"))
+            idx = int(fresh.get("_uuid_gen_count", 0))  # type: ignore[arg-type]
+            fresh["_uuid_gen_count"] = idx + 1  # type: ignore[assignment]
+            key = "UUID.generate" if idx == 0 else f"UUID.generate#{idx}"
+            name = "generated_uuid" if idx == 0 else f"generated_uuid_{idx}"
+            return fresh.setdefault(key, z3.String(name))
         if expr.function == "Clock.now" and not expr.args:
             return fresh.setdefault("Clock.now", z3.Int("tx_now"))
         if expr.function == "str.len" and len(expr.args) == 1:
@@ -1306,6 +1310,8 @@ def encode_contract_world(
             )
         for invariant in entity.invariants:
             sc = getattr(invariant, "scope", None)
+            if sc == "pairwise":
+                continue
             if sc == "create" and binding not in constructed:
                 continue
             if sc == "update" and (binding not in changed or binding not in world_pre_fields):

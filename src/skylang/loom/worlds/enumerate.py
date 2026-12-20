@@ -165,6 +165,8 @@ def _enumerate_system_worlds_impl(
                 esyms[f.name] = sym
                 prems.extend(fprems)
             for inv in ent.invariants:
+                if getattr(inv, "scope", None) == "pairwise":
+                    continue
                 prems.append(invariant_expr(inv.expression, ent.name, {}, {ent.name: esyms}, all_enums, {}))
             tracked: Dict[str, z3.ExprRef] = {}
             for fn, sv in esyms.items():

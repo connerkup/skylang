@@ -305,6 +305,9 @@ def inline_defs_in_program(program: Program) -> None:
         for ent in sys_item.entities:
             for inv in ent.invariants:
                 inv.expression = _rewrite_expr(inv.expression)
+            for uq in getattr(ent, "uniques", []):
+                if getattr(uq, "where", None) is not None:
+                    uq.where = _rewrite_expr(uq.where)
         for pol in getattr(sys_item, "policies", []):
             pol.expression = _rewrite_expr(pol.expression)
         for rel in getattr(sys_item, "relations", []):
