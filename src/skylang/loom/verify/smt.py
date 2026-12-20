@@ -84,6 +84,7 @@ from skylang.loom.ir.transition import (
     _unwrap_list,
     _unwrap_optional,
     _widen_zero,
+    collect_system_enum_values,
     expression_to_source,
     expression_type_resolver,
     lower_program,
@@ -259,6 +260,7 @@ def _verify_program_impl(
                         principals=princs,
                         entities=ents,
                         refinements=refs,
+                        type_args=f.type_args,
                     )
                     efields[f.name] = sym
                     for pi, p in enumerate(fprems):
@@ -316,6 +318,7 @@ def _verify_program_impl(
                             principals=princs,
                             entities=ents,
                             refinements=refs,
+                            type_args=f.type_args,
                         )
                         bmap[f.name] = sym
                         for pi, p in enumerate(fprems):
@@ -393,6 +396,7 @@ def _verify_program_impl(
                         principals=princs,
                         entities=ents,
                         refinements=refs,
+                        type_args=getattr(p, "type_args", None),
                     )
                     abs_names[p.name] = psym
                     for pi, pr in enumerate(pprems):
@@ -408,6 +412,7 @@ def _verify_program_impl(
                             principals=princs,
                             entities=ents,
                             refinements=refs,
+                            type_args=f.type_args,
                         )
                         efmap[f.name] = fsym
                         for pi, pr in enumerate(fprems):
@@ -580,19 +585,7 @@ def _verify_program_impl(
                         "kind": "rely_guarantee_runtime_checked",
                     }
                 )
-        enum_values = {
-            value
-            for entity in system.entities
-            for declared in entity.fields
-            if declared.type_name == "Enum"
-            for value in declared.type_args
-        } | {
-            value
-            for p in getattr(system, "principals", [])
-            for declared in p.fields
-            if declared.type_name == "Enum"
-            for value in declared.type_args
-        }
+        enum_values = collect_system_enum_values(system)
         names: Dict[str, Any] = {}
         live_types: Dict[str, str] = dict(transition.params)
         premises: List[z3.BoolRef] = []
@@ -778,23 +771,27 @@ def _verify_program_impl(
                                     )
                                 )
                             else:
-                                actor_name, _actor_t = transition.principal_param
+                                actor_name, actor_t = transition.principal_param
                                 p_names = dict(cur_names)
                                 p_names["actor"] = cur_names[actor_name]
                                 p_names["row"] = cur_fields[binding]
+                                p_types = dict(cur_types)
+                                p_types["actor"] = actor_t
+                                p_types["row"] = entity.name
+                                p_fields = {k: v for k, v in cur_fields.items() if k not in ("row", "actor")}
                                 p_pre_names: Optional[Dict[str, Any]] = None
                                 p_pre_fields: Optional[Dict[str, Dict[str, Any]]] = None
                                 if getattr(pol, "action", None) == "update" and binding in pre_fields:
                                     p_pre_names = dict(pre_names_snap)
                                     p_pre_names["actor"] = cur_names[actor_name]
                                     p_pre_names["row"] = pre_fields[binding]
-                                    p_pre_fields = pre_fields
+                                    p_pre_fields = {k: v for k, v in pre_fields.items() if k not in ("row", "actor")}
                                 pol_z3 = collect(
                                     pol.expression,
                                     guard=guard,
                                     active_names=p_names,
-                                    active_types=cur_types,
-                                    active_fields=cur_fields,
+                                    active_types=p_types,
+                                    active_fields=p_fields,
                                     pre_names=p_pre_names,
                                     pre_fields=p_pre_fields,
                                     allow_old=(getattr(pol, "action", None) == "update"),
@@ -1286,6 +1283,7 @@ def _verify_program_impl(
                                 records=records,
                                 principals=principals,
                                 entities=entities,
+                                type_args=fld.type_args,
                             )
                             rw_map[fld.name] = sym
                             rw_prems.extend(pr)
@@ -1333,16 +1331,20 @@ def _verify_program_impl(
                                     )
                                 )
                             else:
-                                actor_name, _actor_t = transition.principal_param
+                                actor_name, actor_t = transition.principal_param
                                 p_names = dict(w_names)
                                 p_names["actor"] = cur_names[actor_name]
                                 p_names["row"] = rw_map
+                                p_types = dict(w_types)
+                                p_types["actor"] = actor_t
+                                p_types["row"] = operation.entity
+                                p_fields = {k: v for k, v in w_fields.items() if k not in ("row", "actor")}
                                 pol_z3 = collect(
                                     pol.expression,
                                     guard=guard,
                                     active_names=p_names,
-                                    active_types=w_types,
-                                    active_fields=w_fields,
+                                    active_types=p_types,
+                                    active_fields=p_fields,
                                 )
                                 pending.append(
                                     (
@@ -1399,6 +1401,7 @@ def _verify_program_impl(
                     entities=entities,
                     refinements=refinements,
                     adts=adts,
+                    type_args=getattr(transition, "param_type_args", {}).get(param_name),
                 )
                 names[param_name] = symbol
                 premises.extend(prems)
@@ -1423,6 +1426,7 @@ def _verify_program_impl(
                         entities=entities,
                         refinements=refinements,
                         adts=adts,
+                        type_args=declared.type_args,
                     )
                     fields[access.binding][declared.name] = symbol
                     premises.extend(prems)
@@ -1505,16 +1509,20 @@ def _verify_program_impl(
                             )
                         )
                     else:
-                        actor_name, _actor_t = transition.principal_param
+                        actor_name, actor_t = transition.principal_param
                         p_names = dict(names)
                         p_names["actor"] = names[actor_name]
                         p_names["row"] = fields[binding_name]
+                        p_types = dict(live_types)
+                        p_types["actor"] = actor_t
+                        p_types["row"] = entity_name
+                        p_fields = {k: v for k, v in fields.items() if k not in ("row", "actor")}
                         pol_z3 = collect(
                             pol.expression,
                             guard=guard,
                             active_names=p_names,
-                            active_types=live_types,
-                            active_fields=fields,
+                            active_types=p_types,
+                            active_fields=p_fields,
                         )
                         pending.append(
                             (
@@ -1551,20 +1559,26 @@ def _verify_program_impl(
                             )
                         )
                     else:
-                        actor_name, _actor_t = transition.principal_param
+                        actor_name, actor_t = transition.principal_param
                         p_names = dict(names)
                         p_names["actor"] = names[actor_name]
                         p_names["row"] = fields[binding_name]
+                        p_types = dict(live_types)
+                        p_types["actor"] = actor_t
+                        p_types["row"] = entity_name
+                        p_fields = {k: v for k, v in fields.items() if k not in ("row", "actor")}
                         p_pre_names = dict(pre_names_snap)
                         p_pre_names["actor"] = names[actor_name]
                         p_pre_names["row"] = pre_fields[binding_name]
+                        p_pre_fields = {k: v for k, v in pre_fields.items() if k not in ("row", "actor")}
                         pol_z3 = collect(
                             pol.expression,
+                            guard=z3.Or(*write_guards[binding_name]),
                             active_names=p_names,
-                            active_types=live_types,
-                            active_fields=fields,
+                            active_types=p_types,
+                            active_fields=p_fields,
                             pre_names=p_pre_names,
-                            pre_fields=pre_fields,
+                            pre_fields=p_pre_fields,
                             allow_old=True,
                         )
                         pending.append(
@@ -2134,7 +2148,9 @@ def _verify_program_impl(
                 fields[binding] = {}
                 for declared in entity_from.fields:
                     symbol, _free, prems = symbolic_alloc(
-                        f"{binding}_{declared.name}_pre", declared.type_name
+                        f"{binding}_{declared.name}_pre",
+                        declared.type_name,
+                        type_args=declared.type_args,
                     )
                     fields[binding][declared.name] = symbol
                     premises.extend(prems)
