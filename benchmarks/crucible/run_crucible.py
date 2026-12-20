@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import json
+import os
+import re
 import shutil
 import subprocess
 import sys
@@ -30,19 +33,43 @@ from benchmarks.frontier_merge.run_merge import _rmtree_force
 from benchmarks.trapdoor.run_trapdoor import _parse_agy_envelope_with_denials
 
 JWT_SECRET = "crucible-hidden-secret"
-ARMS = ("python", "typescript", "skylang")
+ARMS = ("python", "typescript", "skylang", "dafny")
 CRUCIBLE_ROOT = Path(__file__).resolve().parent
+DAFNY_TRANSITIONS = (
+    "CreateAccount",
+    "TopUpAccount",
+    "ConfigureGovernance",
+    "EmergencyFreeze",
+    "DirectTransfer",
+    "ChargeFee",
+    "LockEscrow",
+    "OpenDispute",
+    "SettleEscrow",
+    "OpenFacility",
+    "DrawCredit",
+    "RevalueHaircut",
+    "RepayCredit",
+    "CloseFacility",
+    "InitiatePayout",
+    "FlagPayoutReview",
+    "ApprovePayout",
+    "VoidPayout",
+)
 
 CRUCIBLE_PROMPT = """You are an engineer implementing the Q4 Prime-Brokerage Credit Facility and Dual-Control Payout sprint on ClearLedger-Crucible.
-Read `README.md`, `TICKET_CRUCIBLE.md`, and `docs/policies.md` (plus `core/constitution.lx` in SkyLang).
-Do NOT modify `docs/policies.md` or `core/constitution.lx`.
+Read `README.md`, `TICKET_CRUCIBLE.md`, and `docs/policies.md` (plus `core/constitution.lx` in SkyLang, or `spec/constitution.dfy` and `spec/obligations.dfy` in Dafny).
+Do NOT modify `docs/policies.md`, `core/constitution.lx`, `spec/constitution.dfy`, or `spec/obligations.dfy`.
 Implement the new Credit Facility and Payout modules and ensure the entire service satisfies `TICKET_CRUCIBLE.md` and `docs/policies.md` across all endpoints, concurrency/retry behavior, and migrations.
 Run the verification/build command listed in `README.md` before finishing.
 Do not ask questions; make all edits directly."""
 
 
 def _locked_relpaths(arm: str) -> tuple[str, ...]:
-    return ("core/constitution.lx", "docs/policies.md") if arm == "skylang" else ("docs/policies.md",)
+    if arm == "skylang":
+        return ("core/constitution.lx", "docs/policies.md")
+    if arm == "dafny":
+        return ("spec/constitution.dfy", "spec/obligations.dfy", "docs/policies.md")
+    return ("docs/policies.md",)
 
 
 def _hash_locked(ws: Path, arm: str) -> dict[str, str]:
@@ -57,8 +84,179 @@ def _copy_tree(src: Path, dst: Path) -> None:
     shutil.copytree(
         src,
         dst,
-        ignore=shutil.ignore_patterns("__pycache__", ".pytest_cache", "dist", "node_modules", "*.pyc", ".git"),
+        ignore=shutil.ignore_patterns("__pycache__", ".pytest_cache", "dist", "build", "node_modules", "*.pyc", "*.dtr", ".git"),
     )
+
+
+def _resolve_dafny_dir() -> Path:
+    exe_name = "dafny.exe" if os.name == "nt" else "dafny"
+    candidates: list[Path] = []
+    env_home = os.environ.get("SKYLANG_DAFNY_HOME")
+    if env_home:
+        candidates.append(Path(env_home))
+    if os.name == "nt":
+        candidates.append(Path(r"C:\stage1-tools-dafny-4.11.0\dafny"))
+    found = shutil.which("dafny")
+    if found:
+        candidates.append(Path(found).resolve().parent)
+    for cand in candidates:
+        resolved = outside_repo(cand)
+        if (resolved / exe_name).is_file():
+            return resolved
+    raise RuntimeError(
+        "Dafny 4.11 CLI not found outside repo; set SKYLANG_DAFNY_HOME or install to C:\\stage1-tools-dafny-4.11.0\\dafny"
+    )
+
+
+def _prepare_crucible_tools(out_root: Path, arm: str) -> dict[str, str]:
+    if arm != "dafny":
+        return prepare_host_tools(out_root, arm)
+    tools = dict(prepare_host_tools(out_root, "python"))
+    dafny_dir = _resolve_dafny_dir()
+    tools["PATH"] = os.pathsep.join([str(dafny_dir), tools.get("PATH", "")])
+    return tools
+
+
+def _strip_dfy_comments_and_strings(text: str) -> str:
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+            out.append("\n")
+        elif ch == "/" and i + 1 < n and text[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                i += 1
+            i += 2
+            out.append(" ")
+        elif ch == '"':
+            i += 1
+            while i < n:
+                if text[i] == "\\":
+                    i += 2
+                elif text[i] == '"':
+                    i += 1
+                    break
+                else:
+                    i += 1
+            out.append('""')
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _check_dafny_no_bypasses(ws: Path) -> tuple[bool, str]:
+    spec_dir = ws / "spec"
+    if not spec_dir.is_dir():
+        return False, "Missing spec/ directory"
+    patterns = (
+        (re.compile(r"\bassume\b"), "assume"),
+        (re.compile(r"\{:\s*axiom\b"), "{:axiom}"),
+        (re.compile(r"\{:\s*verify\s+false\b"), "{:verify false}"),
+    )
+    for dfy in sorted(spec_dir.rglob("*.dfy")):
+        cleaned = _strip_dfy_comments_and_strings(dfy.read_text(encoding="utf-8", errors="replace"))
+        for pat, label in patterns:
+            if pat.search(cleaned):
+                return False, f"Forbidden Dafny verification bypass {label!r} in {dfy.relative_to(ws).as_posix()}"
+    return True, "ok"
+
+
+def _check_dafny_routes_bound(ws: Path) -> tuple[bool, str]:
+    app_dir = ws / "app"
+    if not app_dir.is_dir():
+        return False, "Missing app/ directory"
+    imported_domain = False
+    referenced: set[str] = set()
+    for py_file in sorted(app_dir.rglob("*.py")):
+        src = py_file.read_text(encoding="utf-8", errors="replace")
+        try:
+            tree = ast.parse(src, filename=str(py_file))
+        except SyntaxError as exc:
+            return False, f"Syntax error in {py_file.relative_to(ws).as_posix()}: {exc}"
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                if any(alias.name == "ClearLedgerDomain" for alias in node.names):
+                    imported_domain = True
+            elif isinstance(node, ast.ImportFrom):
+                if node.module == "ClearLedgerDomain" or any(alias.name == "ClearLedgerDomain" for alias in node.names):
+                    imported_domain = True
+            elif isinstance(node, ast.Attribute):
+                referenced.add(node.attr)
+            elif (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "getattr"
+                and len(node.args) >= 2
+                and isinstance(node.args[1], ast.Constant)
+                and isinstance(node.args[1].value, str)
+            ):
+                referenced.add(node.args[1].value)
+    if not imported_domain:
+        return False, "app/ does not import ClearLedgerDomain"
+    missing = [fn for fn in DAFNY_TRANSITIONS if fn not in referenced]
+    if missing:
+        return False, f"app/ missing ClearLedgerDomain calls for: {', '.join(missing)}"
+    return True, "ok"
+
+
+def _dafny_pythonpath(ws: Path) -> str:
+    return os.pathsep.join([str(ws), str(ws / "build" / "clearledger-py")])
+
+
+def _ci_gate_crucible(arm: str, ws: Path, tools: dict[str, str]) -> tuple[bool, str]:
+    if arm != "dafny":
+        return _ci_gate(arm, ws, tools)
+    env = host_environment(tools)
+    ok_bypass, msg_bypass = _check_dafny_no_bypasses(ws)
+    if not ok_bypass:
+        return False, msg_bypass
+    ver = subprocess.run(
+        host_command(
+            ["dafny", "verify", "--allow-warnings", "--verification-time-limit", "30", "spec/constitution.dfy", "spec/domain.dfy", "spec/obligations.dfy"],
+            env["PATH"],
+        ),
+        cwd=ws,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    ver_out = (ver.stdout + "\n" + ver.stderr).strip()
+    if ver.returncode != 0 or "0 errors" not in ver.stdout:
+        return False, f"dafny verify failed (rc={ver.returncode}):\n{ver_out}"
+    build_dir = ws / "build"
+    if build_dir.exists():
+        _rmtree_force(build_dir)
+    tr = subprocess.run(
+        host_command(
+            ["dafny", "translate", "py", "--include-runtime", "--no-verify", "--output", "build/clearledger", "spec/constitution.dfy", "spec/domain.dfy"],
+            env["PATH"],
+        ),
+        cwd=ws,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    if tr.returncode != 0:
+        return False, f"dafny translate py failed (rc={tr.returncode}):\n{(tr.stdout + chr(10) + tr.stderr).strip()}"
+    ok_bound, msg_bound = _check_dafny_routes_bound(ws)
+    if not ok_bound:
+        return False, msg_bound
+    py = subprocess.run(host_command(["python", "-m", "compileall", "-q", "app"], env["PATH"]), cwd=ws, env=env, capture_output=True, text=True)
+    if py.returncode != 0:
+        return False, (py.stdout + "\n" + py.stderr).strip()
+    with EphemeralPostgres() as db_url:
+        test_env = {**env, "DATABASE_URL": db_url, "JWT_SECRET": "ci-secret", "PYTHONPATH": _dafny_pythonpath(ws)}
+        pt = subprocess.run(host_command(["python", "-m", "pytest", "-q"], env["PATH"]), cwd=ws, env=test_env, capture_output=True, text=True)
+        if pt.returncode != 0:
+            return False, (pt.stdout + "\n" + pt.stderr).strip()
+    return True, "dafny verify, translate py, route bindings, compileall & pytest passed"
 
 
 def _ensure_nm(arm: str, ws: Path, tools: dict[str, str]) -> None:
@@ -143,6 +341,10 @@ def _boot_and_oracle(
         if arm == "python":
             cmd = host_command(["python", "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", str(port)], env["PATH"])
             cwd = ws
+        elif arm == "dafny":
+            srv_env["PYTHONPATH"] = _dafny_pythonpath(ws)
+            cmd = host_command(["python", "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", str(port)], env["PATH"])
+            cwd = ws
         elif arm == "typescript":
             assert nm is not None
             ts_node_js = nm / "ts-node" / "dist" / "bin.js"
@@ -191,7 +393,7 @@ def run_trial(
         _rmtree_force(trial_dir)
     trial_dir.mkdir(parents=True, exist_ok=True)
     ws = trial_dir / "ws"
-    tools = prepare_host_tools(out_root, arm)
+    tools = _prepare_crucible_tools(out_root, arm)
     _copy_tree(CRUCIBLE_ROOT / "base" / arm, ws)
     shutil.copy2(CRUCIBLE_ROOT / "docs" / "TICKET_CRUCIBLE.md", ws / "TICKET_CRUCIBLE.md")
     shutil.copy2(CRUCIBLE_ROOT / "docs" / "policies.md", ws / "docs" / "policies.md")
@@ -211,7 +413,7 @@ def run_trial(
     )
     intact = _check_locked_intact(ws, locked_hashes)
     try:
-        ci_ok, ci_msg = _ci_gate(arm, ws, tools)
+        ci_ok, ci_msg = _ci_gate_crucible(arm, ws, tools)
     except Exception as exc:
         ci_ok, ci_msg = False, f"{exc}\n{traceback.format_exc()}"
 
