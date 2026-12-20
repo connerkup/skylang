@@ -728,6 +728,53 @@ def _verify_program_impl(
                 )
             )
 
+        def _pre_relations_for_row(ent_name: str, row_map: Dict[str, Any]) -> List[z3.BoolRef]:
+            out: List[z3.BoolRef] = []
+            for rel in relations_by_entity.get(ent_name, []):
+                if getattr(rel, "scope", None) is not None:
+                    continue
+                cands_per_binding = [
+                    [c for c, ce in read_lookups if ce == rb.target_entity]
+                    for rb in rel.bindings
+                ]
+                if not cands_per_binding or not all(cands_per_binding):
+                    continue
+                for combo in itertools.product(*cands_per_binding):
+                    id_matches: List[z3.BoolRef] = []
+                    opt_guards: List[z3.BoolRef] = []
+                    for rb, cand in zip(rel.bindings, combo):
+                        fk_val = row_map[rb.fk_field]
+                        if isinstance(fk_val, Z3Optional):
+                            opt_guards.append(fk_val.is_some)
+                            fk_uuid = fk_val.value
+                        else:
+                            fk_uuid = fk_val
+                        id_matches.append(fk_uuid == pre_fields[cand]["id"])
+                    rel_names = {
+                        **names,
+                        **row_map,
+                        "row": row_map,
+                        **{rb.fk_field: pre_fields[c] for rb, c in zip(rel.bindings, combo)},
+                    }
+                    rel_fields = {
+                        **pre_fields,
+                        "row": row_map,
+                        **{rb.fk_field: pre_fields[c] for rb, c in zip(rel.bindings, combo)},
+                    }
+                    rel_z3 = z3_expr(
+                        rel.expression,
+                        rel_names,
+                        rel_fields,
+                        enum_values,
+                        fresh,
+                        side=None,
+                        forge_sigs=forge_sigs,
+                        records=records,
+                        adts=adts,
+                    )
+                    out.append(z3.Implies(z3.And(*id_matches, *opt_guards), rel_z3))
+            return out
+
         def exec_smt_block(
             ops: List[Statement],
             cur_names: Dict[str, Any],
@@ -1365,6 +1412,7 @@ def _verify_program_impl(
                                     side=None,
                                 )
                             )
+                        rw_prems.extend(_pre_relations_for_row(operation.entity, rw_map))
                         rw_prems.append(
                             collect(
                                 operation.predicate,
@@ -1960,6 +2008,7 @@ def _verify_program_impl(
                         adts=adts,
                     )
                     sib_prems.append(sib_inv)
+                sib_prems.extend(_pre_relations_for_row(entity.name, sib_map))
                 if "id" in sib_map:
                     if binding in pre_fields and "id" in pre_fields[binding]:
                         sib_prems.append(sib_map["id"] != pre_fields[binding]["id"])

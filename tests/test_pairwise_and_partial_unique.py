@@ -292,3 +292,52 @@ def test_pairwise_update_uses_prestate_induction_for_unchanged_partial_unique():
     r_bad = compile_source(activate_spec, run_surfaces=False, use_cache=False)
     assert r_bad.halted is True
     assert any(o.contract == "Activate" and o.invariant == "unique_tenantId_workloadKey_where" and o.status == "sat" for o in r_bad.verify.obligations)
+
+
+def test_where_witness_propagates_pre_relation_for_read_policy():
+    spec = """system RelPolicyWhereDemo {
+  principal User {
+    id: UUID
+    tenantId: UUID
+  }
+  entity Cluster {
+    id: UUID
+    tenantId: UUID
+  }
+  entity Reservation {
+    id: UUID
+    tenantId: UUID
+    clusterId: ref<Cluster>
+    startSlot: Int
+    endSlot: Int
+    status: Enum(Active, Released)
+    invariant ValidWindow: startSlot >= 0 && endSlot > startSlot && endSlot <= 100
+    invariant NoOverlap pairwise (a, b): (a.clusterId == b.clusterId && a.status == Active && b.status == Active) ==> (a.endSlot <= b.startSlot || b.endSlot <= a.startSlot)
+  }
+  store Db: Relational<Cluster, Reservation>
+
+  policy cluster_tenant on Cluster: actor.tenantId == row.tenantId
+  policy res_tenant on Reservation: actor.tenantId == row.tenantId
+  relation res_backing on Reservation(clusterId -> Cluster): row.tenantId == clusterId.tenantId
+
+  contract Book(actor: User, resId: UUID, clusterId: UUID, startSlot: Int, endSlot: Int) {
+    guarantee: Atomic
+    onExecute {
+      ensure startSlot >= 0 && endSlot > startSlot && endSlot <= 100 else reject("BAD_WINDOW")
+      c = Db.get(Cluster, clusterId) else reject("NF")
+      ensure c.tenantId == actor.tenantId else reject("FORBIDDEN")
+      conflicts = Db.where(Reservation, r => r.clusterId == clusterId && r.status == Active && r.startSlot < endSlot && startSlot < r.endSlot, limit: 4)
+      ensure conflicts.length == 0 else reject("OVERLAP")
+      res = Reservation(id: resId, tenantId: actor.tenantId, clusterId: clusterId, startSlot: startSlot, endSlot: endSlot, status: Active)
+      Db.save(res)
+    }
+  }
+}
+"""
+    res = compile_source(spec, run_surfaces=False, use_cache=False)
+    assert not res.halted, (
+        res.diagnostics,
+        [(o.contract, o.entity, o.invariant, o.status, o.counterexample) for o in res.verify.obligations if o.status != "unsat"],
+    )
+    assert any(o.invariant == "policy.res_tenant" and o.status == "unsat" for o in res.verify.obligations)
+    assert any(o.invariant == "NoOverlap" and o.status == "unsat" for o in res.verify.obligations)
