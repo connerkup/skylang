@@ -27,7 +27,6 @@ ROOT = Path(__file__).resolve().parent
 REPO_ROOT = ROOT.parents[2]
 BASE_DIR = ROOT / "base"
 DOCS_DIR = ROOT / "docs"
-TSCHECK_NM = REPO_ROOT / "tooling" / "tscheck" / "node_modules"
 JWT_SECRET = "clearledger-amend-hidden-secret"
 ARMS = ("python", "typescript", "skylang")
 
@@ -43,9 +42,11 @@ def _constitution_relpath(arm: str) -> str:
 def _resolve_node_modules(tools: dict[str, str]) -> Path | None:
     for key in ("NODE_PATH", "node_modules"):
         val = tools.get(key)
-        if val and Path(val).is_dir():
-            return Path(val)
-    return TSCHECK_NM if TSCHECK_NM.is_dir() else None
+        if val:
+            p = outside_repo(Path(val))
+            if p.is_dir():
+                return p
+    return None
 
 
 def _ensure_symlink(link_path: Path, target: Path) -> None:

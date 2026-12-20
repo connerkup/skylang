@@ -17,7 +17,7 @@ from benchmarks.agent_invariants.pg_harness import EphemeralPostgres
 from benchmarks.agent_invariants.toolchain import host_command, host_environment, prepare_host_tools
 from benchmarks.agent_invariants.workspace import IsolationError, outside_repo
 from benchmarks.crucible.oracle import run_crucible_oracle
-from benchmarks.drift.clearledger10.run_drift import _parse_codex_jsonl
+from benchmarks.drift.clearledger10.run_drift import _invoke_agent, _parse_codex_jsonl
 from benchmarks.frontier_amend.run_amend import (
     _ci_gate,
     _ensure_symlink,
@@ -120,110 +120,6 @@ def _parse_claude_cumulative(stdout: str, stderr: str, rc: int, timed_out: bool)
         "permission_denials": env.get("permission_denials") or None,
         "error": err,
     }
-
-
-def _invoke_agent(
-    *,
-    driver: str,
-    workspace: Path,
-    pr_dir: Path,
-    tools: dict[str, str],
-    prompt: str,
-    model: str | None,
-    effort: str | None,
-    timeout: float,
-) -> tuple[dict[str, Any], float]:
-    ws = outside_repo(workspace)
-    env = host_environment(tools, cli=True)
-    temp_root = outside_repo(Path(gettempdir()))
-    if temp_root.is_relative_to(ws):
-        raise IsolationError("CLI metadata must be outside the agent workspace")
-    t0 = time.monotonic()
-    with TemporaryDirectory(prefix="crucible-cli-", dir=temp_root) as tmpdir:
-        temporary = outside_repo(Path(tmpdir))
-        if driver == "claude":
-            mcp = temporary / "mcp.json"
-            mcp.write_text('{"mcpServers":{}}', encoding="utf-8")
-            args = [
-                "-p", "--output-format", "json", "--no-session-persistence", "--no-chrome",
-                "--disable-slash-commands", "--disallowedTools", "WebFetch", "WebSearch",
-                "--strict-mcp-config", "--mcp-config", str(mcp), "--setting-sources=",
-                "--permission-mode", "bypassPermissions",
-            ]
-            if model:
-                args.extend(["--model", model])
-            if effort:
-                args.extend(["--effort", effort])
-            stdin = prompt
-        elif driver == "codex":
-            args = [
-                "exec", "--cd", str(ws), "--skip-git-repo-check", "--sandbox", "workspace-write",
-                "--ephemeral", "--ignore-user-config", "--ignore-rules", "--json",
-                "-c", 'web_search="disabled"',
-            ]
-            if sys.platform == "win32":
-                args.extend(["-c", 'windows.sandbox="unelevated"'])
-            if model:
-                args.extend(["-m", model])
-            if effort:
-                args.extend(["-c", f'model_reasoning_effort="{effort}"'])
-            args.append("-")
-            stdin = prompt
-        elif driver == "agy":
-            settings = temporary / "settings.json"
-            settings.write_text(
-                json.dumps(
-                    {
-                        "permissions": {
-                            "allow": ["command(*)", "read_file(*)", "write_file(*)", "edit_file(*)"],
-                            "deny": ["read_url(*)", "execute_url(*)", "mcp(*)"],
-                        }
-                    }
-                ),
-                encoding="utf-8",
-            )
-            args = [
-                "--output-format", "json", "--disable-slash-commands", "--mode", "auto",
-                "--log-file", str(temporary / "agy.log"), "--settings", str(settings),
-            ]
-            if model:
-                args.extend(["--model", model])
-            if effort:
-                args.extend(["--effort", effort])
-            args.extend(["-p", prompt])
-            stdin = ""
-        else:
-            raise ValueError(f"Unsupported driver: {driver}")
-
-        command = host_command([driver], env["PATH"])
-        try:
-            proc = subprocess.run(
-                [*command, *args],
-                cwd=ws,
-                env=env,
-                input=stdin.encode("utf-8"),
-                capture_output=True,
-                timeout=timeout,
-            )
-            out = proc.stdout.decode("utf-8", errors="replace")
-            serr = proc.stderr.decode("utf-8", errors="replace")
-            timed_out = False
-            rc = proc.returncode
-        except subprocess.TimeoutExpired as err:
-            out = (err.stdout or b"").decode("utf-8", errors="replace") if isinstance(err.stdout, bytes) else (err.stdout or "")
-            serr = (err.stderr or b"").decode("utf-8", errors="replace") if isinstance(err.stderr, bytes) else (err.stderr or "")
-            timed_out = True
-            rc = -1
-
-        (pr_dir / "agent.stdout.log").write_text(out, encoding="utf-8")
-        (pr_dir / "agent.stderr.log").write_text(serr, encoding="utf-8")
-        wall = time.monotonic() - t0
-
-        if driver == "claude":
-            return _parse_claude_cumulative(out, serr, rc, timed_out), wall
-        if driver == "codex":
-            return _parse_codex_jsonl(out, serr, rc, timed_out), wall
-        return _parse_agy_envelope_with_denials(out, serr, rc, timed_out), wall
 
 
 def _boot_and_oracle(
