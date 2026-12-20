@@ -347,3 +347,54 @@ def test_fake_codex_runs_both_phases_against_private_pg16(tmp_path, monkeypatch)
     summary = write_summary(results)
     assert {row["isolation_tier"] for row in summary["rows"]} == {"host_cli"}
     assert "## host_cli\n" in (results / "summary.md").read_text(encoding="utf-8")
+
+
+def test_prepare_host_tools_rebuilds_skylang_wheel_when_source_digest_changes(tmp_path, monkeypatch):
+    results = tmp_path / "results"
+    pg = tmp_path / "pg" / "psql.exe"
+    pg.parent.mkdir()
+    pg.touch()
+    monkeypatch.setattr(toolchain, "find_pg_bin", lambda _name, search_path=None: pg)
+    monkeypatch.setattr(toolchain, "_verify_pg16_binary", lambda _path: None)
+    monkeypatch.setattr(toolchain, "_node_manifest", lambda _arm: {"dependencies": {}, "devDependencies": {}})
+    digest = {"value": "digest-aaa"}
+    monkeypatch.setattr(toolchain, "toolchain_source_digest", lambda: digest["value"])
+    built: list[str] = []
+    installed: list[list[str]] = []
+
+    def fake_build(root: Path) -> Path:
+        built.append(digest["value"])
+        whl = root / f"skylang-0.2.0-{digest['value']}.whl"
+        whl.write_bytes(b"fake")
+        return whl
+
+    def fake_install(cmd: list[str], _root: Path, _env: dict[str, str]) -> None:
+        installed.append(cmd)
+        if "-m" in cmd and "venv" in cmd:
+            py = Path(cmd[-1]) / ("Scripts" if os.name == "nt" else "bin") / ("python.exe" if os.name == "nt" else "python")
+            py.parent.mkdir(parents=True, exist_ok=True)
+            py.touch()
+        elif cmd and "npm" in cmd[0]:
+            pass
+
+    monkeypatch.setattr(toolchain, "build_toolchain", fake_build)
+    monkeypatch.setattr(toolchain, "_install", fake_install)
+
+    toolchain.prepare_host_tools(results, "skylang")
+    root = toolchain.host_tools_dir(results) / "skylang"
+    assert built == ["digest-aaa"]
+    assert (root / ".python-ready").read_text(encoding="utf-8").strip() == "digest-aaa"
+    assert (root / "skylang-0.2.0-digest-aaa.whl").is_file()
+
+    # Same digest -> cached, no rebuild
+    toolchain.prepare_host_tools(results, "skylang")
+    assert built == ["digest-aaa"]
+
+    # Changed digest -> stale wheel deleted, new wheel built & force-reinstalled, stamp updated
+    digest["value"] = "digest-bbb"
+    toolchain.prepare_host_tools(results, "skylang")
+    assert built == ["digest-aaa", "digest-bbb"]
+    assert not (root / "skylang-0.2.0-digest-aaa.whl").exists()
+    assert (root / "skylang-0.2.0-digest-bbb.whl").is_file()
+    assert (root / ".python-ready").read_text(encoding="utf-8").strip() == "digest-bbb"
+    assert any("--force-reinstall" in cmd for cmd in installed)
