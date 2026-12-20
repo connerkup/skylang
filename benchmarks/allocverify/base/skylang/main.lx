@@ -1,0 +1,11 @@
+import "./core/constitution.lx"
+import "./core/clusters.lx"
+
+system AllocVerify {
+  store Db: Relational<Cluster, BatchRun, Reservation>
+
+  query GetCluster(actor: Operator, id: UUID) -> List<Cluster, 1> {
+    rows = Db.where(Cluster, row => row.id == id && row.tenant_id == actor.tenant_id, limit: 1)
+    return rows
+  }
+}

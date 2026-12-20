@@ -263,4 +263,4 @@ jobs:
         run: |
           export PATH="/usr/lib/postgresql/16/bin:$PATH"
           cargo build --release --workspace --manifest-path rust/Cargo.toml
-          pytest -v -W error tests/test_benchmark_stage0.py tests/test_benchmark_stage1_harness.py tests/test_benchmark_stage1_host_cli.py
+          pytest -v -W error tests/test_benchmark_stage0.py tests/test_benchmark_stage1_harness.py tests/test_benchmark_stage1_host_cli.py tests/test_allocverify_stage0.py
