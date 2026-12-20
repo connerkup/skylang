@@ -81,6 +81,7 @@ jobs:
             tests/test_smt_verifier.py \
             tests/test_logical_worlds.py \
             tests/test_worlddiff_corpus.py \
+            tests/test_git_merge_driver.py \
             tests/test_proof_potent_emit_v1.py \
             tests/test_proof_potent_emit_v2.py \
             tests/test_boundary_resolution.py \

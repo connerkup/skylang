@@ -119,32 +119,49 @@ def _cmd_merge(args: argparse.Namespace) -> int:
     from skylang.loom.worlds import (
         MergeVerdict,
         merge_contract_worlds,
+        merge_program_worlds,
         profile_named,
         three_way_document,
+        three_way_program_document,
     )
 
     profile = profile_named(args.profile)
     system = _sole_system(base_program, args.system)
     if system is None:
         return 2
+    digests = {
+        "base": _sha256(args.base),
+        "ours": _sha256(args.ours),
+        "theirs": _sha256(args.theirs),
+    }
     contract = args.contract
     if contract is None:
-        contracts = sorted(
-            {
-                c.name
-                for s in base_program.systems
-                if s.name == system
-                for c in s.contracts
-            }
+        base_contracts = sorted(
+            {c.name for s in base_program.systems if s.name == system for c in s.contracts}
         )
-        if len(contracts) != 1:
-            print(
-                "error: --contract required when the base system declares "
-                f"{len(contracts)} contracts",
-                file=sys.stderr,
+        ours_contracts = sorted(
+            {c.name for s in ours_program.systems if s.name == system for c in s.contracts}
+        )
+        theirs_contracts = sorted(
+            {c.name for s in theirs_program.systems if s.name == system for c in s.contracts}
+        )
+        if len(base_contracts) == 1 and base_contracts == ours_contracts == theirs_contracts:
+            contract = base_contracts[0]
+        else:
+            prog_result = merge_program_worlds(
+                base_program,
+                ours_program,
+                theirs_program,
+                system=system,
+                profile=profile,
             )
-            return 2
-        contract = contracts[0]
+            document = three_way_program_document(prog_result, digests=digests)
+            print(json.dumps(document.to_dict(), indent=2))
+            if prog_result.verdict == MergeVerdict.NON_ADJUDICABLE:
+                return 2
+            if prog_result.verdict == MergeVerdict.EXCLUSIVE:
+                return 1
+            return 0
     result = merge_contract_worlds(
         base_program,
         ours_program,
@@ -153,20 +170,64 @@ def _cmd_merge(args: argparse.Namespace) -> int:
         contract=contract,
         profile=profile,
     )
-    document = three_way_document(
-        result,
-        digests={
-            "base": _sha256(args.base),
-            "ours": _sha256(args.ours),
-            "theirs": _sha256(args.theirs),
-        },
-    )
+    document = three_way_document(result, digests=digests)
     print(json.dumps(document.to_dict(), indent=2))
     if result.verdict == MergeVerdict.NON_ADJUDICABLE:
         return 2
     if result.verdict == MergeVerdict.EXCLUSIVE:
         return 1
     return 0
+
+
+def _cmd_git_merge(args: argparse.Namespace) -> int:
+    from skylang.loom.worlds.git_driver import (
+        install_git_merge_driver,
+        run_git_merge_driver,
+    )
+
+    if args.install is not None:
+        try:
+            rep = install_git_merge_driver(
+                args.install,
+                install_hook=bool(args.hook),
+                force=bool(args.force),
+            )
+        except (FileExistsError, RuntimeError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        if args.json:
+            print(json.dumps(rep, indent=2))
+        else:
+            print(f"installed SkyLang Git merge driver in {rep['repo_root']}")
+            print(f"  gitattributes: {rep['gitattributes']}")
+            print(f"  driver: {rep['driver']}")
+            if rep["pre_merge_commit_hook"]:
+                print(f"  hook: {rep['pre_merge_commit_hook']}")
+        return 0
+
+    if args.base is None or args.ours is None or args.theirs is None:
+        print(
+            "error: provide <base> <ours> <theirs> [marker_size] [path] or --install [repo_dir]",
+            file=sys.stderr,
+        )
+        return 2
+
+    res = run_git_merge_driver(
+        args.base,
+        args.ours,
+        args.theirs,
+        marker_size=args.marker_size,
+        target_path=args.target_path,
+        profile=args.profile,
+        dry_run=bool(args.dry_run),
+    )
+    if args.json:
+        print(json.dumps(res.as_dict(), indent=2))
+    elif res.exit_code != 0:
+        print(f"skylang git-merge [{res.stage}]: {res.summary}", file=sys.stderr)
+        for detail in res.details:
+            print(f"  - {detail}", file=sys.stderr)
+    return res.exit_code
 
 
 def _cmd_check(args: argparse.Namespace) -> int:
@@ -544,6 +605,22 @@ def main(argv: list[str] | None = None) -> int:
     )
     merge_parser.set_defaults(func=_cmd_merge)
 
+    git_merge_parser = sub.add_parser(
+        "git-merge", help="Git custom merge driver (%O %A %B [marker_size] [path]) for .lx files"
+    )
+    git_merge_parser.add_argument("base", type=Path, nargs="?", help="Common ancestor temp file (%O)")
+    git_merge_parser.add_argument("ours", type=Path, nargs="?", help="Current branch temp file (%A)")
+    git_merge_parser.add_argument("theirs", type=Path, nargs="?", help="Incoming branch temp file (%B)")
+    git_merge_parser.add_argument("marker_size", type=int, nargs="?", default=7, help="Conflict marker size (%L)")
+    git_merge_parser.add_argument("target_path", nargs="?", default=None, help="Repository-relative file path (%P)")
+    git_merge_parser.add_argument("--install", type=Path, nargs="?", const=Path("."), default=None, help="Configure .gitattributes and git config merge.skylang.driver in repo_dir")
+    git_merge_parser.add_argument("--hook", action="store_true", help="With --install, also install a pre-merge-commit hook running skylang check")
+    git_merge_parser.add_argument("--force", action="store_true", help="With --install --hook, overwrite an existing pre-merge-commit hook")
+    git_merge_parser.add_argument("--profile", default="contract_baseline", help="Observation profile name")
+    git_merge_parser.add_argument("--dry-run", action="store_true", help="Do not overwrite ours (%A)")
+    git_merge_parser.add_argument("--json", action="store_true", help="Print JSON result")
+    git_merge_parser.set_defaults(func=_cmd_git_merge)
+
     check_parser = sub.add_parser("check", help="Compile multi-file project with proof cache & lock check")
     check_parser.add_argument("target", type=Path, nargs="?", default=Path("."), help="Project dir or .lx entry")
     check_parser.add_argument("--refines", type=Path, default=None, help="Verify realization refines a higher-DoF spec .lx or project")
@@ -629,6 +706,7 @@ def main(argv: list[str] | None = None) -> int:
         "compare",
         "diff",
         "merge",
+        "git-merge",
         "check",
         "verify-cert",
         "worlds",

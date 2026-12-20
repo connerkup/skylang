@@ -11,7 +11,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Dict, Mapping, Optional
 
-from skylang.loom.worlds.model import WorldCompareResult, WorldMergeResult
+from skylang.loom.worlds.model import (
+    ProgramMergeResult,
+    WorldCompareResult,
+    WorldMergeResult,
+)
 
 
 SCHEMA = "language_x.worlddiff.v0.1"
@@ -39,6 +43,17 @@ _THREE_WAY_KEYS = {
     "reject_union",
     "signature_delta",
     "witnesses",
+    "failures",
+}
+
+_THREE_WAY_PROGRAM_KEYS = {
+    "verdict",
+    "adjudicable",
+    "profile",
+    "system",
+    "digests",
+    "results",
+    "contract_changes",
     "failures",
 }
 
@@ -98,6 +113,20 @@ def validate_worlddiff(document: Mapping[str, Any]) -> None:
             raise WorldDiffSchemaError(
                 f"unknown three_way verdict {document.get('verdict')!r}"
             )
+    elif kind == "three_way_program":
+        missing = _THREE_WAY_PROGRAM_KEYS - set(document)
+        if missing:
+            raise WorldDiffSchemaError(
+                f"three_way_program document missing keys {sorted(missing)}"
+            )
+        if document.get("verdict") not in {"clean", "exclusive", "non_adjudicable"}:
+            raise WorldDiffSchemaError(
+                f"unknown three_way_program verdict {document.get('verdict')!r}"
+            )
+        if not isinstance(document.get("results"), Mapping):
+            raise WorldDiffSchemaError(
+                "three_way_program document requires a results map"
+            )
     else:
         raise WorldDiffSchemaError(f"unknown worlddiff kind {kind!r}")
 
@@ -121,5 +150,17 @@ def three_way_document(
     payload = dict(result.as_dict())
     payload["digests"] = dict(digests or {})
     document = WorldDiffDocument(kind="three_way", payload=payload)
+    validate_worlddiff(document.to_dict())
+    return document
+
+
+def three_way_program_document(
+    result: ProgramMergeResult,
+    *,
+    digests: Optional[Mapping[str, str]] = None,
+) -> WorldDiffDocument:
+    payload = dict(result.as_dict())
+    payload["digests"] = dict(digests or {})
+    document = WorldDiffDocument(kind="three_way_program", payload=payload)
     validate_worlddiff(document.to_dict())
     return document

@@ -20,11 +20,17 @@ from skylang.loom.verify.symbolic import (
     model_assignment,
     translate_assignment,
 )
-from skylang.loom.worlds.compare import compare_encodings, input_alignment_failure
+from skylang.loom.worlds.compare import (
+    compare_contract_worlds,
+    compare_encodings,
+    input_alignment_failure,
+)
 from skylang.loom.worlds.model import (
     AdjudicationFailure,
     MergeVerdict,
     ObservationProfile,
+    ProgramMergeResult,
+    RevisionRelation,
     SignatureDelta,
     WorldMergeResult,
     WorldWitness,
@@ -259,4 +265,216 @@ def merge_contract_worlds(
         ],
         scope=scope,
         signature_delta=delta,
+    )
+
+
+def _system_contracts(program: Program, system: str) -> set[str]:
+    return {
+        c.name
+        for s in program.systems
+        if s.name == system
+        for c in s.contracts
+    }
+
+
+def _resolve_merge_system(
+    base_program: Program,
+    ours_program: Program,
+    theirs_program: Program,
+    system: Optional[str],
+) -> Tuple[Optional[str], Optional[AdjudicationFailure]]:
+    if system is not None:
+        return system, None
+    base_names = sorted({s.name for s in base_program.systems})
+    if len(base_names) == 1:
+        return base_names[0], None
+    if len(base_names) > 1:
+        return None, AdjudicationFailure(
+            code="LXW003",
+            message=(
+                f"base program declares {len(base_names)} systems ({', '.join(base_names)}); "
+                "pass --system to disambiguate"
+            ),
+        )
+    ours_names = sorted({s.name for s in ours_program.systems})
+    if len(ours_names) == 1:
+        return ours_names[0], None
+    theirs_names = sorted({s.name for s in theirs_program.systems})
+    if len(theirs_names) == 1:
+        return theirs_names[0], None
+    return None, AdjudicationFailure(
+        code="LXW003",
+        message="no single system found across base, ours, and theirs programs",
+    )
+
+
+def _pair_equivalence_merge_result(
+    left_program: Program,
+    right_program: Program,
+    *,
+    system: str,
+    contract: str,
+    profile: ObservationProfile,
+    conflict_note: str,
+) -> Optional[WorldMergeResult]:
+    cmp = compare_contract_worlds(
+        left_program,
+        right_program,
+        system=system,
+        contract=contract,
+        profile=profile,
+    )
+    scope: Dict[str, object] = {
+        "system": system,
+        "contract": contract,
+        "domain": "contract",
+    }
+    if not cmp.adjudicable:
+        return WorldMergeResult(
+            verdict=MergeVerdict.NON_ADJUDICABLE,
+            profile=profile,
+            failures=list(cmp.failures),
+            scope=scope,
+            signature_delta=cmp.signature_delta,
+        )
+    if cmp.relation == RevisionRelation.EQUIVALENT and cmp.signature_delta.is_empty:
+        return WorldMergeResult(
+            verdict=MergeVerdict.CLEAN,
+            profile=profile,
+            relation_ours=cmp.relation,
+            relation_theirs=cmp.relation,
+            witnesses=list(cmp.witnesses),
+            scope=scope,
+            signature_delta=cmp.signature_delta,
+        )
+    return WorldMergeResult(
+        verdict=MergeVerdict.EXCLUSIVE,
+        profile=profile,
+        relation_ours=cmp.relation,
+        witnesses=[
+            WorldWitness(
+                region="joint",
+                notes=conflict_note,
+            )
+        ],
+        scope=scope,
+        signature_delta=cmp.signature_delta,
+    )
+
+
+def merge_program_worlds(
+    base_program: Program,
+    ours_program: Program,
+    theirs_program: Program,
+    *,
+    system: Optional[str] = None,
+    profile: ObservationProfile | str = CONTRACT_BASELINE,
+) -> ProgramMergeResult:
+    """Three-way WorldDiff composition across every contract in a system."""
+    if isinstance(profile, str):
+        profile = profile_named(profile)
+
+    resolved_sys, sys_fail = _resolve_merge_system(
+        base_program, ours_program, theirs_program, system
+    )
+    if sys_fail is not None or resolved_sys is None:
+        return ProgramMergeResult(
+            verdict=MergeVerdict.NON_ADJUDICABLE,
+            profile=profile,
+            system=system or "",
+            failures=[sys_fail] if sys_fail is not None else [],
+        )
+
+    seam_failures = profile_seam_failures(profile)
+    if seam_failures:
+        return ProgramMergeResult(
+            verdict=MergeVerdict.NON_ADJUDICABLE,
+            profile=profile,
+            system=resolved_sys,
+            failures=seam_failures,
+        )
+
+    base_c = _system_contracts(base_program, resolved_sys)
+    ours_c = _system_contracts(ours_program, resolved_sys)
+    theirs_c = _system_contracts(theirs_program, resolved_sys)
+
+    shared = sorted(base_c & ours_c & theirs_c)
+    added_ours = sorted((ours_c - base_c) - theirs_c)
+    added_theirs = sorted((theirs_c - base_c) - ours_c)
+    added_both = sorted((ours_c & theirs_c) - base_c)
+    removed_both = sorted(base_c - ours_c - theirs_c)
+    removed_ours = sorted((base_c & theirs_c) - ours_c)
+    removed_theirs = sorted((base_c & ours_c) - theirs_c)
+
+    contract_changes: Dict[str, List[str]] = {
+        "added_ours": added_ours,
+        "added_theirs": added_theirs,
+        "added_both": added_both,
+        "removed_both": removed_both,
+        "removed_ours": removed_ours,
+        "removed_theirs": removed_theirs,
+    }
+    results: Dict[str, WorldMergeResult] = {}
+
+    for contract in shared:
+        results[f"{resolved_sys}/{contract}"] = merge_contract_worlds(
+            base_program,
+            ours_program,
+            theirs_program,
+            system=resolved_sys,
+            contract=contract,
+            profile=profile,
+        )
+
+    for contract in added_both:
+        res = _pair_equivalence_merge_result(
+            ours_program,
+            theirs_program,
+            system=resolved_sys,
+            contract=contract,
+            profile=profile,
+            conflict_note=(
+                "contract independently added in ours and theirs with non-equivalent semantics"
+            ),
+        )
+        if res is not None:
+            results[f"{resolved_sys}/{contract}"] = res
+
+    for contract in removed_ours:
+        res = _pair_equivalence_merge_result(
+            base_program,
+            theirs_program,
+            system=resolved_sys,
+            contract=contract,
+            profile=profile,
+            conflict_note="contract deleted in ours while modified in theirs",
+        )
+        if res is not None and res.verdict != MergeVerdict.CLEAN:
+            results[f"{resolved_sys}/{contract}"] = res
+
+    for contract in removed_theirs:
+        res = _pair_equivalence_merge_result(
+            base_program,
+            ours_program,
+            system=resolved_sys,
+            contract=contract,
+            profile=profile,
+            conflict_note="contract deleted in theirs while modified in ours",
+        )
+        if res is not None and res.verdict != MergeVerdict.CLEAN:
+            results[f"{resolved_sys}/{contract}"] = res
+
+    if any(r.verdict == MergeVerdict.NON_ADJUDICABLE for r in results.values()):
+        verdict = MergeVerdict.NON_ADJUDICABLE
+    elif any(r.verdict == MergeVerdict.EXCLUSIVE for r in results.values()):
+        verdict = MergeVerdict.EXCLUSIVE
+    else:
+        verdict = MergeVerdict.CLEAN
+
+    return ProgramMergeResult(
+        verdict=verdict,
+        profile=profile,
+        system=resolved_sys,
+        results=results,
+        contract_changes=contract_changes,
     )

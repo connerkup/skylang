@@ -201,3 +201,30 @@ class WorldMergeResult:
             "witnesses": [w.as_dict() for w in self.witnesses],
             "failures": [f.as_dict() for f in self.failures],
         }
+
+
+@dataclass
+class ProgramMergeResult:
+    """Multi-contract three-way world composition result for a system."""
+
+    verdict: MergeVerdict
+    profile: ObservationProfile
+    system: str
+    results: Dict[str, WorldMergeResult] = field(default_factory=dict)
+    contract_changes: Dict[str, List[str]] = field(default_factory=dict)
+    failures: List[AdjudicationFailure] = field(default_factory=list)
+
+    @property
+    def adjudicable(self) -> bool:
+        return self.verdict != MergeVerdict.NON_ADJUDICABLE and not self.failures
+
+    def as_dict(self) -> Dict[str, Any]:
+        return {
+            "verdict": self.verdict.value,
+            "adjudicable": self.adjudicable,
+            "profile": self.profile.as_dict(),
+            "system": self.system,
+            "results": {k: v.as_dict() for k, v in self.results.items()},
+            "contract_changes": {k: list(v) for k, v in self.contract_changes.items()},
+            "failures": [f.as_dict() for f in self.failures],
+        }
