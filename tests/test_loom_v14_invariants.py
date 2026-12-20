@@ -584,3 +584,110 @@ system PolicyArith:
     res = compile_source(source, run_surfaces=False, use_cache=False)
     assert not res.halted, res.diagnostics
     assert all(ob.status == "unsat" for ob in res.verify.obligations)
+
+
+def test_policy_row_binding_shadowing_cannot_bypass_tenant_check():
+    source = """system CrossTenantShadow {
+  principal Operator {
+    id: UUID
+    org_id: UUID
+  }
+  entity AuditLog {
+    id: UUID
+    org_id: UUID
+  }
+  entity Vault {
+    id: UUID
+    org_id: UUID
+    balance: Int
+    invariant nonneg: balance >= 0
+  }
+  store Db: Relational<AuditLog, Vault>
+  policy log_tenant on AuditLog: actor.org_id == row.org_id
+  policy vault_tenant on Vault: actor.org_id == row.org_id
+
+  contract StealVault(req_id: UUID, actor: Operator, my_log_id: UUID, victim_vault_id: UUID) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: req_id
+    onExecute {
+      row = Db.get(AuditLog, my_log_id) else reject("LOG_NF")
+      ensure row.org_id == actor.org_id else reject("NOT_MY_LOG")
+      v = Db.get(Vault, victim_vault_id) else reject("VAULT_NF")
+      v.balance = 0
+      Db.save(v)
+    }
+  }
+}
+"""
+    res = compile_source(source, run_surfaces=False, use_cache=False)
+    assert res.halted, "expected CrossTenantShadow to halt due to vault_tenant violation"
+    assert any(
+        ob.entity == "Vault" and ob.invariant == "policy.vault_tenant" and ob.status == "sat"
+        for ob in res.verify.obligations
+    ), res.verify.obligations
+
+
+def test_contract_enum_param_and_optional_enum_field_domain_axioms():
+    source = """system ParamAndOptionalEnum {
+  entity Config {
+    id: UUID
+    tag: Optional<Enum(Alpha, Beta)>
+    val: Int
+    invariant ok: val == 1 || val == 2
+  }
+  store Db: Relational<Config>
+  contract Apply(cid: UUID, mode: Enum(Fast, Safe)) {
+    guarantee: Atomic
+    onExecute {
+      c = Db.get(Config, cid) else reject("NF")
+      if c.tag.isSome {
+        ensure c.tag.unwrap == Alpha || c.tag.unwrap == Beta else reject("IMPOSSIBLE_TAG")
+      }
+      let v: Int = 0
+      if mode == Fast {
+        set v = 1
+      }
+      if mode == Safe {
+        set v = 2
+      }
+      c.val = v
+      Db.save(c)
+    }
+  }
+}
+"""
+    res = compile_source(source, run_surfaces=False, use_cache=False)
+    assert not res.halted, res.diagnostics
+    assert all(ob.status == "unsat" for ob in res.verify.obligations), res.verify.obligations
+
+
+def test_conditional_update_policy_arithmetic_guarded_by_write_guard():
+    source = """system CondPolicyArith {
+  principal Operator {
+    id: UUID
+    role: Enum(Staff, Admin)
+  }
+  entity Account {
+    id: UUID
+    balance: Int
+    invariant bounds: balance >= 0 && balance <= 2147483647
+  }
+  store Db: Relational<Account>
+  policy large_debit on update Account: row.balance + 5000 > old(row.balance) || actor.role == Admin
+  contract MaybeDebit(req_id: UUID, actor: Operator, aid: UUID, flag: Bool) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: req_id
+    onExecute {
+      a = Db.get(Account, aid) else reject("NF")
+      if flag {
+        ensure a.balance >= 10 && a.balance <= 100000 else reject("OUT_OF_RANGE")
+        a.balance = a.balance - 10
+      }
+      Db.save(a)
+    }
+  }
+}
+"""
+    res = compile_source(source, run_surfaces=False, use_cache=False)
+    assert not res.halted, res.diagnostics
+    assert all(ob.status == "unsat" for ob in res.verify.obligations), res.verify.obligations
