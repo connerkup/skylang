@@ -186,7 +186,10 @@ def _sql_expr(expr, enum_values: set[str] | None = None) -> str:
         if expr.function in {"Duration.seconds", "Duration.minutes", "Duration.hours", "Duration.days"} and len(expr.args) == 1:
             mult = {"Duration.seconds": 1000, "Duration.minutes": 60000, "Duration.hours": 3600000, "Duration.days": 86400000}[expr.function]
             return f"({_sql_expr(expr.args[0], enum_values)} * {mult})"
-        raise ValueError(f"unsupported SQL invariant call {expr.function}")
+        hint = ""
+        if expr.function.endswith((".is_none", ".is_some", ".unwrap", ".unwrap_or", ".len", ".length")):
+            hint = "; hint: use Loom property access (.isNone, .isSome, .unwrap, .length), unwrapOr(opt, default), or str.len(s)"
+        raise ValueError(f"unsupported SQL invariant call {expr.function}{hint}")
     if isinstance(expr, BinaryExpr) and expr.op in {
         "+", "-", "*", "/", ">=", "<=", ">", "<", "==", "!=", "&&", "||"
     }:
