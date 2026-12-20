@@ -9,7 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Sort same-table top-level row locks by deduplicated runtime key order in the emitted TypeScript runtime to prevent PostgreSQL `40P01` deadlocks under bidirectional concurrent updates (#35).
 - Propagate `Enum(...)` `type_args` domain axioms across Z3 verification, world enumeration, and refinement checking; bind `actor` and `row` types inside update-policy scopes; and print failed obligations and counterexamples in `skylang check` output (#29).
+- Emitted `requirePrincipalMiddleware` in `auth.ts` now falls back to RFC 7519 `claims.sub` when a Loom `principal` declares `id`, the JWT omits `id`, and no explicit `sub` field is declared; explicit invalid `id` claims still fail closed with `401` (#40).
 - Stage 1 trials accept standard dependency and build artifacts in agent workspaces, preserve partial timeout transcripts, and record the Phase 1 database seed as setup metadata. The neutral SkyLang primer covers the Loom syntax and generated service runtime used by both phases.
 - Require Loom contracts to finalize constructed and looked-up rows before saving and reject repeat saves of a binding. The Rust frontend checks every binding in a multi-argument save, and the browser runtime persists each one.
 - Check Loom creation policies against final row values before commit, and apply state-machine transitions only to looked-up rows.
@@ -17,7 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - R2 core audit: standalone server imports no longer require migration files; scoped update policies agree across compiler/checkers; Contract IR v1.5 versions Loom v1.4 scopes and ensures; browser runtime uses pre-state snapshots and scoped policies/invariants.
 
 ### Added
+- Frontier multi-module evolution, semantic merge, synthetic scale generator, and concurrency benchmark suites (ClearLedger-Amend, ClearLedger-Merge, ScaleGen, ClearLedger-Trapdoor, and ClearLedger-Crucible) (#31).
+- Multi-arm sequential drift and adversarial Stage 0 benchmark suites (ClearLedger-10, VaultCore-18, VaultCore-Guardrails, and LeaseMesh) (#30).
 - Stage 1 subscription CLI pilots for Codex, Claude Code, and Antigravity, with external per-arm toolchains, transcript contamination checks, and separate isolation-tier reports (#26).
+- Actionable `; hint: ...` remediation guidance on common `LXS001` control-flow/binding lowering errors (`Db.save`, `Db.where`, entity construction, `emit`, `set`) and `LXP001` syntax errors (chained `.is_none()`/`.is_some()`/`.unwrap()`/`.len()` calls and bare local assignments missing `let`/`set`) (#39).
 - Deterministic LedgerGuard Stage 1 trial runner with a neutral Loom and Forge primer, isolated headless sessions, hidden PostgreSQL 16 checks, and escape-rate reports (#24).
 - **Public landing site for `https://skylang.dev` (`site/`, `#8`):**
   - Added static responsive landing page (`site/index.html`, `site/styles.css`, `site/favicon.svg`, `site/og-card.png`, `site/README.md`) presenting SkyLang's four pillars (Loom, Forge/Clay, DoF/WorldDiff, and re-locked E3 v2), quickstart CLI workflow (`skylang doctor` / `init` / `check` / `build` / `verify-cert`), and direct links to `connerkup/skylang` and `https://learn.skylang.dev` with automated HTML/link validation in `tests/test_site_landing.py`.
@@ -39,6 +44,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Open-source engineering governance: structured GitHub issue templates (`.github/ISSUE_TEMPLATE/`), updated PR template, `CHANGELOG.md`, and issue-first workflow policy in `CONTRIBUTING.md` and `AGENTS.md`.
 
 ### Changed
+- Persist the content-addressed `ProofCache` and Farkas LP witness cache across `skylang check` / `skylang build` invocations under `SKYLANG_CACHE_DIR` (defaulting to the OS temp directory) and skip the duplicate `allow_callees=True` Farkas LP pass when no constraint row carries a callee tag (#37).
 - Rewrote `README.md` front door around SkyLang's 4-pillar product vision (Polyglot Weaving Frame, DoF & World Collapse, Progressive Typing/Seams, E3 Constructive Core + Z3 Oracle), verified upfront Loom snippet, active `v1.4.0`–`v1.6.0` milestones, and complete monorepo table.
 - Upgraded GitHub Actions workflow `.github/workflows/ci.yml` to `actions/checkout@v7`, `actions/setup-python@v7`, and `actions/setup-node@v7` with PR concurrency cancellation.
 

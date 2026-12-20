@@ -662,8 +662,14 @@ def _emit_router_body(
         opt_inner = _unwrap_optional(param.type_name)
         list_info = _unwrap_list(param.type_name)
         if opt_inner is not None:
+            is_uuid_opt = opt_inner == "UUID" or (opt_inner.startswith("Ref<") and opt_inner.endswith(">"))
             iface_fields.append(f"  {param.name}?: {_ts_type(opt_inner, refinements)} | null;")
-            extract_lines.append(f"  const {param.name} = input.{param.name} ?? null;")
+            if is_uuid_opt:
+                extract_lines.append(
+                    f'  const {param.name} = typeof input.{param.name} === "string" ? input.{param.name}.toLowerCase() : (input.{param.name} ?? null);'
+                )
+            else:
+                extract_lines.append(f"  const {param.name} = input.{param.name} ?? null;")
             for check_line in _scalar_validation(param.name, opt_inner, reject, refinements):
                 validations.append(f"  if ({param.name} !== null) {{\n  {check_line}\n  }}")
         elif list_info is not None:
@@ -690,7 +696,10 @@ def _emit_router_body(
         elif param.type_name in principals:
             pr = principals[param.type_name]
             iface_fields.append(f"  {param.name}: {param.type_name};")
-            extract_lines.append(f"  const {param.name} = input.{param.name};")
+            extract_lines.append(
+                f'  const {param.name} = input.{param.name} && typeof input.{param.name} === "object" '
+                f"? {{ ...input.{param.name} }} : input.{param.name};"
+            )
             validations.append(
                 f'  if (!{param.name} || typeof {param.name} !== "object") throw new HttpError(400, "{reject}");'
             )
@@ -698,14 +707,24 @@ def _emit_router_body(
                 validations.extend(
                     _scalar_validation(f"{param.name}.{fld.name}", fld.type_name, reject, refinements)
                 )
+                if fld.type_name == "UUID" or (fld.type_name.startswith("Ref<") and fld.type_name.endswith(">")):
+                    validations.append(
+                        f"  {param.name}.{fld.name} = {param.name}.{fld.name}.toLowerCase();"
+                    )
                 if fld.type_name == "Enum" and fld.type_args:
                     allowed = ", ".join(repr(v) for v in fld.type_args)
                     validations.append(
                         f'  if (![{allowed}].includes({param.name}.{fld.name})) throw new HttpError(400, "{reject}");'
                     )
         else:
+            is_uuid_param = param.type_name == "UUID" or (param.type_name.startswith("Ref<") and param.type_name.endswith(">"))
             iface_fields.append(f"  {param.name}: {_ts_type(param.type_name, refinements)};")
-            extract_lines.append(f"  const {param.name} = input.{param.name};")
+            if is_uuid_param:
+                extract_lines.append(
+                    f'  const {param.name} = typeof input.{param.name} === "string" ? input.{param.name}.toLowerCase() : input.{param.name};'
+                )
+            else:
+                extract_lines.append(f"  const {param.name} = input.{param.name};")
             validations.extend(_scalar_validation(param.name, param.type_name, reject, refinements))
 
     params = ", ".join(param.name for param in contract.params)
@@ -740,47 +759,160 @@ def _emit_router_body(
     value_names = set(selected.params) | set(selected.bindings)
     entity_list_types: dict[str, str] = {}
 
+    # Build independent top-level lookup locking lines in canonical deadlock-free order.
+    # For same-table lookups, acquire locks in deduplicated sorted runtime key order using
+    # type-aware key comparison (never lowercasing case-sensitive String primary keys), and
+    # fail closed with 409 ALIASED_ROW_MUTATION if two mutated bindings resolve to one row.
+    # Emit the block at the first early lookup site so preceding `ensure`/`let` run first.
+    mutated_bindings = {w.binding for w in selected.writes}
+    emitted_early_lookups: set[str] = set()
+    early_lock_lines: list[str] = []
     if not is_query and len(selected.lock_order) > 1:
         lock_summary = ", ".join(f"{t}({b})" for t, b, _k in selected.lock_order)
-        operation_lines.append(f"    // Canonical lock order: [{lock_summary}]")
-
-    # Emit independent top-level lookups in canonical deadlock-free order when multiple exist
-    emitted_early_lookups: set[str] = set()
-    if not is_query and len(selected.lock_order) > 1:
+        early_lock_lines.append(f"    // Canonical lock order: [{lock_summary}]")
         top_lookup_by_binding = {
             op.binding: op
             for op in selected.operations
             if isinstance(op, LookupStatement)
         }
+        grouped_lookups: list[tuple[str, list[LookupStatement]]] = []
+        group_index: dict[str, int] = {}
         for _tbl, bname, _ksrc in selected.lock_order:
             op = top_lookup_by_binding.get(bname)
             if op is None:
                 continue
-            emitted_early_lookups.add(bname)
-            operation_lines.extend(
-                [
-                    f'    const {op.binding} = await trx("{_table(op.entity)}").where({{ id: {_ts_expr(op.key, entity_bindings, enum_names)} }}).forUpdate().first();',
-                    f'    if (!{op.binding}) throw new HttpError(404, "{op.reject_code}");',
-                ]
-            )
-            for fn_name, cmap in (
-                ("readMoney", money_columns),
-                ("readQuantity", quantity_columns),
-                ("readTimestamp", timestamp_columns),
-                ("readJson", json_columns),
-            ):
-                cols = cmap.get(op.entity, [])
-                if cols:
-                    operation_lines.append(
-                        f"    {fn_name}({op.binding}, {_ts_columns(cols)});"
+            tbl_name = _table(op.entity)
+            if tbl_name not in group_index:
+                group_index[tbl_name] = len(grouped_lookups)
+                grouped_lookups.append((tbl_name, []))
+            grouped_lookups[group_index[tbl_name]][1].append(op)
+
+        for tbl_name, ops_group in grouped_lookups:
+            ent_obj = entities_map.get(ops_group[0].entity)
+            id_field = next((f for f in ent_obj.fields if f.name == "id"), None) if ent_obj else None
+            id_type = id_field.type_name if id_field else "String"
+            is_uuid_pk = id_type == "UUID" or (id_type.startswith("Ref<") and id_type.endswith(">"))
+            is_num_pk = id_type in {"Int", "Quantity", "Currency", "Timestamp"}
+
+            def _norm_key(js_expr: str) -> str:
+                if is_uuid_pk:
+                    return f"String({js_expr}).toLowerCase()"
+                if is_num_pk:
+                    return f"Number({js_expr})"
+                return f"String({js_expr})"
+
+            sort_call = ".sort((a, b) => a - b)" if is_num_pk else ".sort()"
+            group_mutated = [op.binding for op in ops_group if op.binding in mutated_bindings]
+
+            if len(ops_group) == 1:
+                op = ops_group[0]
+                emitted_early_lookups.add(op.binding)
+                early_lock_lines.extend(
+                    [
+                        f'    const {op.binding} = await trx("{tbl_name}").where({{ id: {_ts_expr(op.key, entity_bindings, enum_names)} }}).forUpdate().first();',
+                        f'    if (!{op.binding}) throw new HttpError(404, "{op.reject_code}");',
+                    ]
+                )
+            elif len(ops_group) == 2:
+                op0, op1 = ops_group
+                emitted_early_lookups.add(op0.binding)
+                emitted_early_lookups.add(op1.binding)
+                k0 = _ts_expr(op0.key, entity_bindings, enum_names)
+                k1 = _ts_expr(op1.key, entity_bindings, enum_names)
+                nk0 = _norm_key(k0)
+                nk1 = _norm_key(k1)
+                if len(group_mutated) >= 2:
+                    early_lock_lines.append(
+                        f'    if ({nk0} === {nk1}) throw new HttpError(409, "ALIASED_ROW_MUTATION");'
                     )
+                early_lock_lines.extend(
+                    [
+                        f"    let {op0.binding}: any;",
+                        f"    let {op1.binding}: any;",
+                        f"    if ({nk0} <= {nk1}) {{",
+                        f'      {op0.binding} = await trx("{tbl_name}").where({{ id: {k0} }}).forUpdate().first();',
+                        f"      {op1.binding} = {nk1} === {nk0}",
+                        f"        ? ({op0.binding} ? structuredClone({op0.binding}) : {op0.binding})",
+                        f'        : await trx("{tbl_name}").where({{ id: {k1} }}).forUpdate().first();',
+                        "    } else {",
+                        f'      {op1.binding} = await trx("{tbl_name}").where({{ id: {k1} }}).forUpdate().first();',
+                        f'      {op0.binding} = await trx("{tbl_name}").where({{ id: {k0} }}).forUpdate().first();',
+                        "    }",
+                        f'    if (!{op0.binding}) throw new HttpError(404, "{op0.reject_code}");',
+                        f'    if (!{op1.binding}) throw new HttpError(404, "{op1.reject_code}");',
+                    ]
+                )
+            else:
+                key_vars: list[str] = []
+                mut_norm_vars: list[str] = []
+                for op in ops_group:
+                    emitted_early_lookups.add(op.binding)
+                    kvar = f"_lkKey_{op.binding}"
+                    key_vars.append(kvar)
+                    early_lock_lines.append(
+                        f"    const {kvar} = {_ts_expr(op.key, entity_bindings, enum_names)};"
+                    )
+                    if op.binding in mutated_bindings:
+                        mut_norm_vars.append(_norm_key(kvar))
+                if len(mut_norm_vars) >= 2:
+                    seen_var = f"_seenMut_{tbl_name}"
+                    early_lock_lines.extend(
+                        [
+                            f"    const {seen_var} = new Set<any>();",
+                            f"    for (const _mk of [{', '.join(mut_norm_vars)}]) {{",
+                            f'      if ({seen_var}.has(_mk)) throw new HttpError(409, "ALIASED_ROW_MUTATION");',
+                            f"      {seen_var}.add(_mk);",
+                            "    }",
+                        ]
+                    )
+                orig_var = f"_origKeys_{tbl_name}"
+                map_var = f"_lockedRows_{tbl_name}"
+                early_lock_lines.append(f"    const {orig_var} = new Map<any, any>();")
+                for kvar in key_vars:
+                    nk = _norm_key(kvar)
+                    early_lock_lines.append(f"    if (!{orig_var}.has({nk})) {orig_var}.set({nk}, {kvar});")
+                early_lock_lines.extend(
+                    [
+                        f"    const {map_var} = new Map<any, any>();",
+                        f"    for (const _nk of [...{orig_var}.keys()]{sort_call}) {{",
+                        f'      const _row = await trx("{tbl_name}").where({{ id: {orig_var}.get(_nk) }}).forUpdate().first();',
+                        f"      if (_row) {map_var}.set({_norm_key('_row.id')}, _row);",
+                        "    }",
+                    ]
+                )
+                for op, kvar in zip(ops_group, key_vars):
+                    raw_var = f"_raw_{op.binding}"
+                    early_lock_lines.extend(
+                        [
+                            f"    const {raw_var} = {map_var}.get({_norm_key(kvar)});",
+                            f'    if (!{raw_var}) throw new HttpError(404, "{op.reject_code}");',
+                            f"    const {op.binding} = structuredClone({raw_var});",
+                        ]
+                    )
+            for op in ops_group:
+                for fn_name, cmap in (
+                    ("readMoney", money_columns),
+                    ("readQuantity", quantity_columns),
+                    ("readTimestamp", timestamp_columns),
+                    ("readJson", json_columns),
+                ):
+                    cols = cmap.get(op.entity, [])
+                    if cols:
+                        early_lock_lines.append(
+                            f"    {fn_name}({op.binding}, {_ts_columns(cols)});"
+                        )
+
+    early_locks_flushed = False
 
     def emit_ops(ops: list[Statement], indent: int = 4) -> None:
-        nonlocal result_binding
+        nonlocal result_binding, early_locks_flushed
         pad = " " * indent
         for operation in ops:
             if isinstance(operation, LookupStatement):
                 if operation.binding in emitted_early_lookups:
+                    if not early_locks_flushed:
+                        operation_lines.extend(early_lock_lines)
+                        early_locks_flushed = True
                     continue
                 lock_suffix = "" if is_query else ".forUpdate()"
                 operation_lines.extend(
