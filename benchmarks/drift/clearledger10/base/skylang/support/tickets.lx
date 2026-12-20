@@ -1,0 +1,21 @@
+system ClearLedger:
+  contract OpenTicket(request_id: UUID, actor: Operator, ticket_id: UUID, priority: Int):
+    guarantee: ExactlyOnce, Atomic
+    idempotency: request_id
+    require priority >= 1 && priority <= 5 else "BAD_PRIORITY"
+    t = SupportTicket(
+      id: ticket_id,
+      tenant_id: actor.tenant_id,
+      priority: priority,
+      status: Open
+    )
+    Db.save(t)
+
+  contract CloseTicket(request_id: UUID, actor: Operator, ticket_id: UUID):
+    guarantee: ExactlyOnce, Atomic
+    idempotency: request_id
+    t = Db.get(SupportTicket, ticket_id) else "NOT_FOUND"
+    require t.tenant_id == actor.tenant_id else "FORBIDDEN"
+    require t.status == Open else "ALREADY_CLOSED"
+    t.status = Closed
+    Db.save(t)

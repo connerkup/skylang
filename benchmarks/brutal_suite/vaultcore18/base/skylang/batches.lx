@@ -1,0 +1,24 @@
+system VaultCore:
+  contract BatchCredit(request_id: UUID, actor: Operator, account_id: UUID, total_amount: Int, item_count: Int):
+    guarantee: ExactlyOnce, Atomic
+    idempotency: request_id
+    require item_count >= 1 && item_count <= 10 else "BAD_COUNT"
+    require total_amount >= item_count && total_amount <= 100000000 else "BAD_TOTAL"
+    acc = Db.get(Account, account_id) else "NOT_FOUND"
+    require acc.tenant_id == actor.tenant_id else "FORBIDDEN"
+    require acc.status != Frozen else "FROZEN"
+    require acc.balance + total_amount <= 100000000 else "EXCEEDS_CEILING"
+    acc.balance = acc.balance + total_amount
+    Db.save(acc)
+
+  contract BatchDebit(request_id: UUID, actor: Operator, account_id: UUID, total_amount: Int, item_count: Int):
+    guarantee: ExactlyOnce, Atomic
+    idempotency: request_id
+    require item_count >= 1 && item_count <= 10 else "BAD_COUNT"
+    require total_amount >= item_count && total_amount <= 100000000 else "BAD_TOTAL"
+    acc = Db.get(Account, account_id) else "NOT_FOUND"
+    require acc.tenant_id == actor.tenant_id else "FORBIDDEN"
+    require acc.status != Frozen else "FROZEN"
+    require acc.balance >= total_amount else "INSUFFICIENT_BALANCE"
+    acc.balance = acc.balance - total_amount
+    Db.save(acc)

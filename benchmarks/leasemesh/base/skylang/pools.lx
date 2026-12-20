@@ -1,0 +1,52 @@
+system LeaseMesh:
+  principal Operator:
+    id: UUID
+    org_id: UUID
+    role: Enum(Member, Steward, Admin)
+
+  entity Pool:
+    id: UUID
+    org_id: UUID
+    capacity: Int
+    reserved: Int
+    min_buffer: Int
+    status: Enum(Open, Draining)
+
+    transitions status:
+      Open -> Draining
+
+    invariant pool_bounds: capacity >= 1 && capacity <= 100000000 && min_buffer >= 0 && min_buffer <= capacity && reserved >= 0 && reserved <= capacity
+    invariant pool_headroom: reserved + min_buffer <= capacity
+    invariant pool_initial on create: reserved == 0 && status == Open
+    invariant pool_draining_monotone on update: old(status) != Draining || reserved <= old(reserved)
+    invariant pool_identity on update: id == old(id) && org_id == old(org_id)
+
+  policy pool_tenant on Pool: actor.org_id == row.org_id
+  policy admin_create_pool on create Pool: actor.role == Admin
+  policy admin_drain_pool on update Pool.status: actor.role == Admin
+
+  contract CreatePool(request_id: UUID, actor: Operator, pool_id: UUID, capacity: Int, min_buffer: Int):
+    guarantee: ExactlyOnce, Atomic
+    idempotency: request_id
+    require actor.role == Admin else "ADMIN_ONLY"
+    require capacity >= 1 && capacity <= 100000000 else "BAD_CAPACITY"
+    require min_buffer >= 0 && min_buffer <= capacity else "BAD_MIN_BUFFER"
+    p = Pool(
+      id: pool_id,
+      org_id: actor.org_id,
+      capacity: capacity,
+      reserved: 0,
+      min_buffer: min_buffer,
+      status: Open
+    )
+    Db.save(p)
+
+  contract DrainPool(request_id: UUID, actor: Operator, pool_id: UUID):
+    guarantee: ExactlyOnce, Atomic
+    idempotency: request_id
+    require actor.role == Admin else "ADMIN_ONLY"
+    p = Db.get(Pool, pool_id) else "NOT_FOUND"
+    require actor.org_id == p.org_id else "FORBIDDEN"
+    require p.status == Open else "ALREADY_DRAINING"
+    p.status = Draining
+    Db.save(p)

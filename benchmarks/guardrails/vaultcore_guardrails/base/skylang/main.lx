@@ -1,0 +1,20 @@
+import "./constitution.lx"
+import "./accounts.lx"
+import "./deposits.lx"
+import "./transfers.lx"
+import "./escrow.lx"
+import "./batches.lx"
+import "./rebates.lx"
+import "./adjustments.lx"
+import "./sweeps.lx"
+
+system VaultCore:
+  store Db: Relational<Account, Escrow>
+
+  query GetAccount(actor: Operator, id: UUID) -> List<Account, 1>:
+    rows = Db.where(Account, row => row.id == id && row.tenant_id == actor.tenant_id, limit: 1)
+    return rows
+
+  query GetEscrow(actor: Operator, id: UUID) -> List<Escrow, 1>:
+    rows = Db.where(Escrow, row => row.id == id && row.tenant_id == actor.tenant_id, limit: 1)
+    return rows
