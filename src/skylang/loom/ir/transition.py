@@ -315,6 +315,7 @@ def inline_defs_in_program(program: Program) -> None:
             c.ensures = [_rewrite_expr(e) for e in getattr(c, "ensures", [])]
         for q in getattr(sys_item, "queries", []):
             q.body = _rewrite_stmts(q.body)
+            q.ensures = [_rewrite_expr(e) for e in getattr(q, "ensures", [])]
 
 
 def _unwrap_ref(type_name: str) -> str | None:
@@ -340,6 +341,8 @@ def _expression_type(
     if isinstance(expr, NameExpr):
         if expr.name in params:
             return params[expr.name]
+        if expr.name in bindings:
+            return bindings[expr.name]
         if expr.name in enum_values:
             return "Enum"
         raise TransitionLoweringError(f"unknown expression name {expr.name!r}")
@@ -789,7 +792,7 @@ def _lower_system_execs(system: System, *, is_query: bool) -> List[Transition]:
             principal_param=(principal_hits[0] if principal_hits else None),
             is_query=is_query,
             return_type=(getattr(contract, "return_type", "") if is_query else ""),
-            ensures_exprs=([] if is_query else list(getattr(contract, "ensures", []))),
+            ensures_exprs=list(getattr(contract, "ensures", [])),
             param_type_args={param.name: list(param.type_args) for param in contract.params if param.type_args},
         )
         dirty: set[str] = set()
@@ -1288,11 +1291,27 @@ def _lower_system_execs(system: System, *, is_query: bool) -> List[Transition]:
                         f"{contract.name}: opaque operation {type(operation).__name__}"
                     )
 
+        def _definitely_returns(ops: List[Statement]) -> bool:
+            for op in ops:
+                if isinstance(op, ReturnStatement):
+                    return True
+                if isinstance(op, IfStatement) and op.else_body:
+                    if _definitely_returns(op.then_body) and _definitely_returns(op.else_body):
+                        return True
+            return False
+
         lower_block(contract.body, top_scope, top_locals, in_branch=False, in_loop=False)
+        if is_query and not _definitely_returns(contract.body):
+            raise TransitionLoweringError(
+                f"{contract.name}: query must return a value on all execution paths"
+            )
+        ens_scope = dict(top_scope)
+        if is_query:
+            ens_scope["result"] = transition.return_type
         for ens in getattr(contract, "ensures", []):
             ens_t = _expression_type(
                 ens,
-                top_scope,
+                ens_scope,
                 transition.bindings,
                 entities,
                 enum_values,
@@ -1301,7 +1320,7 @@ def _lower_system_execs(system: System, *, is_query: bool) -> List[Transition]:
                 principals,
                 refinements,
                 adts,
-                allow_old=True,
+                allow_old=(not is_query),
             )
             if ens_t != "Bool":
                 raise TransitionLoweringError(

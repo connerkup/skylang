@@ -74,6 +74,7 @@ jobs:
         run: |
           pytest -q \
             tests/test_grammar_parser.py \
+            tests/test_verified_queries.py \
             tests/test_craftsman_ergonomics.py \
             tests/test_transition_verification.py \
             tests/test_numeric_tower.py \

@@ -321,6 +321,8 @@ def ite_sym(cond: z3.BoolRef, a: Any, b: Any) -> Any:
             value=z3.If(cond, a_c.value, b_c.value),
             inner_type=inner,
         )
+    if isinstance(a, dict) and isinstance(b, dict):
+        return {k: ite_sym(cond, a[k], b[k]) for k in a if k in b}
     return z3.If(cond, a, b)
 
 
@@ -343,6 +345,8 @@ def z3_expr(
     if isinstance(expr, NameExpr):
         if expr.name in names:
             return names[expr.name]
+        if expr.name in fields:
+            return fields[expr.name]
         if expr.name in enum_values:
             return z3.StringVal(expr.name)
         raise SymbolicUnsupported(f"unknown symbolic name {expr.name!r}")

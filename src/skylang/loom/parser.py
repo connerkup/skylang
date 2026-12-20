@@ -583,6 +583,9 @@ class LanguageXTransformer(Transformer):
             span=_meta_span(meta),
         )
 
+    def query_ensures(self, meta, items):
+        return ("ensures", items[0])
+
     def query_decl(self, meta, items):
         name = str(items[0])
         params: List[Param] = []
@@ -592,11 +595,16 @@ class LanguageXTransformer(Transformer):
             idx += 1
         ret_type, _ = items[idx]
         idx += 1
+        ensures: List[Expression] = []
+        while idx < len(items) and isinstance(items[idx], tuple) and items[idx][0] == "ensures":
+            ensures.append(items[idx][1])
+            idx += 1
         body = list(items[idx:])
         return QueryDecl(
             name=name,
             params=params,
             return_type=ret_type,
+            ensures=ensures,
             body=body,
             span=_meta_span(meta),
         )
