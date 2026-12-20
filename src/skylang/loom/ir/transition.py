@@ -112,6 +112,7 @@ class Transition:
     is_query: bool = False
     return_type: str = ""
     ensures_exprs: List[Expression] = field(default_factory=list)
+    param_type_args: Dict[str, List[str]] = field(default_factory=dict)
 
 
 @dataclass
@@ -502,7 +503,10 @@ def _expression_type(
                         f"forge call {expr.function} param {param.name}: expected {param.type_name}, got {arg_t}"
                     )
             return sig.return_type
-        raise TransitionLoweringError(f"unsupported expression call {expr.function}")
+        hint = ""
+        if expr.function.endswith((".is_none", ".is_some", ".unwrap", ".unwrap_or", ".len", ".length")):
+            hint = "; hint: use Loom property access (.isNone, .isSome, .unwrap, .length), unwrapOr(opt, default), or str.len(s)"
+        raise TransitionLoweringError(f"unsupported expression call {expr.function}{hint}")
     if isinstance(expr, MatchExpr):
         if not expr.arms:
             raise TransitionLoweringError("empty match expression")
@@ -635,6 +639,40 @@ def _compatible(
     return False
 
 
+def collect_system_enum_values(system: System) -> set[str]:
+    """Collect Enum variant names declared anywhere in a system."""
+    out: set[str] = set()
+
+    def _add(item: Any) -> None:
+        t = _unwrap_optional(item.type_name) or item.type_name
+        if t == "Enum":
+            out.update(item.type_args)
+
+    for entity in system.entities:
+        for declared in entity.fields:
+            _add(declared)
+    for p in getattr(system, "principals", []):
+        for declared in p.fields:
+            _add(declared)
+    for rec in getattr(system, "records", []):
+        for declared in rec.fields:
+            _add(declared)
+    for adt in getattr(system, "adts", []):
+        for variant in adt.variants:
+            for declared in variant.fields:
+                _add(declared)
+    for contract in system.contracts:
+        for param in contract.params:
+            _add(param)
+    for abs_c in getattr(system, "abstract_contracts", []):
+        for param in abs_c.params:
+            _add(param)
+    for query in getattr(system, "queries", []):
+        for param in query.params:
+            _add(param)
+    return out
+
+
 def expression_type_resolver(
     transition: "Transition",
     system: System,
@@ -663,27 +701,19 @@ def expression_type_resolver(
     for fd in getattr(system, "fabric_decls", []):
         for fn in fd.functions:
             forge_sigs.setdefault(f"{fd.name}.{fn.name}", fn)
-    enum_values = {
-        value
-        for entity in system.entities
-        for declared in entity.fields
-        if declared.type_name == "Enum"
-        for value in declared.type_args
-    } | {
-        value
-        for p in getattr(system, "principals", [])
-        for declared in p.fields
-        if declared.type_name == "Enum"
-        for value in declared.type_args
-    }
+    enum_values = collect_system_enum_values(system)
     scope = dict(transition.params)
     scope.update(transition.local_types)
+    eff_bindings = dict(transition.bindings)
     if extra_scope:
         scope.update(extra_scope)
+        for k in extra_scope:
+            eff_bindings.pop(k, None)
     if binding is not None:
         entity_name = transition.bindings.get(binding)
         if entity_name is not None:
             scope["row"] = entity_name
+            eff_bindings.pop("row", None)
             for declared in entities[entity_name].fields:
                 scope[declared.name] = declared.type_name
 
@@ -691,7 +721,7 @@ def expression_type_resolver(
         return _expression_type(
             expr,
             scope,
-            transition.bindings,
+            eff_bindings,
             entities,
             enum_values,
             records,
@@ -738,19 +768,7 @@ def _lower_system_execs(system: System, *, is_query: bool) -> List[Transition]:
             forge_sigs.setdefault(f"{fd.name}.{fn.name}", fn)
     stores = {store.name: store for store in system.stores}
     streams = {stream.name: stream for stream in system.streams}
-    enum_values = {
-        value
-        for entity in system.entities
-        for declared in entity.fields
-        if declared.type_name == "Enum"
-        for value in declared.type_args
-    } | {
-        value
-        for p in getattr(system, "principals", [])
-        for declared in p.fields
-        if declared.type_name == "Enum"
-        for value in declared.type_args
-    }
+    enum_values = collect_system_enum_values(system)
     lowered: List[Transition] = []
 
     decls = getattr(system, "queries", []) if is_query else system.contracts
@@ -772,6 +790,7 @@ def _lower_system_execs(system: System, *, is_query: bool) -> List[Transition]:
             is_query=is_query,
             return_type=(getattr(contract, "return_type", "") if is_query else ""),
             ensures_exprs=([] if is_query else list(getattr(contract, "ensures", []))),
+            param_type_args={param.name: list(param.type_args) for param in contract.params if param.type_args},
         )
         dirty: set[str] = set()
         saved: set[str] = set()
@@ -835,7 +854,8 @@ def _lower_system_execs(system: System, *, is_query: bool) -> List[Transition]:
                 elif isinstance(operation, WhereStatement):
                     if in_branch or in_loop:
                         raise TransitionLoweringError(
-                            f"{contract.name}: store where query is not allowed inside control flow blocks"
+                            f"{contract.name}: store where query is not allowed inside control flow blocks; "
+                            "hint: move Db.where(...) to the top level of the contract or query body"
                         )
                     store = stores.get(operation.store)
                     entity = entities.get(operation.entity)
@@ -950,7 +970,9 @@ def _lower_system_execs(system: System, *, is_query: bool) -> List[Transition]:
                 elif isinstance(operation, SetStatement):
                     if operation.target not in locals_set:
                         raise TransitionLoweringError(
-                            f"{contract.name}: set requires a declared local binding, got {operation.target!r}"
+                            f"{contract.name}: set requires a declared local binding, got {operation.target!r}; "
+                            "hint: declare locals with 'let x = ...' before 'set x = ...', "
+                            "or mutate entity fields directly as 'row.field = ...'"
                         )
                     target_type = scope[operation.target]
                     value_type = _expression_type(
@@ -1160,7 +1182,8 @@ def _lower_system_execs(system: System, *, is_query: bool) -> List[Transition]:
                 elif isinstance(operation, ConstructStatement):
                     if in_branch or in_loop:
                         raise TransitionLoweringError(
-                            f"{contract.name}: entity construction is not allowed inside control flow blocks"
+                            f"{contract.name}: entity construction is not allowed inside control flow blocks; "
+                            "hint: construct entities at the top level of the contract body"
                         )
                     entity = entities.get(operation.entity)
                     if entity is None:
@@ -1211,7 +1234,8 @@ def _lower_system_execs(system: System, *, is_query: bool) -> List[Transition]:
                 elif isinstance(operation, SaveStatement):
                     if in_branch or in_loop:
                         raise TransitionLoweringError(
-                            f"{contract.name}: store save is not allowed inside control flow blocks"
+                            f"{contract.name}: store save is not allowed inside control flow blocks; "
+                            "hint: move Db.save(...) to the top level of the contract body after the if/else or loop"
                         )
                     store = stores.get(operation.store)
                     if store is None:
@@ -1237,7 +1261,8 @@ def _lower_system_execs(system: System, *, is_query: bool) -> List[Transition]:
                 elif isinstance(operation, EmitStatement):
                     if in_branch or in_loop:
                         raise TransitionLoweringError(
-                            f"{contract.name}: stream emit is not allowed inside control flow blocks"
+                            f"{contract.name}: stream emit is not allowed inside control flow blocks; "
+                            "hint: move stream emit to the top level of the contract body"
                         )
                     stream = streams.get(operation.stream)
                     binding = _name(operation.value, "emit")

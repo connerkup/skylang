@@ -160,6 +160,7 @@ def _enumerate_system_worlds_impl(
                     principals=princs,
                     entities=ents,
                     refinements=refs,
+                    type_args=f.type_args,
                 )
                 esyms[f.name] = sym
                 prems.extend(fprems)
@@ -238,7 +239,13 @@ def _enumerate_system_worlds_impl(
             prems = []
             for p in ac.params:
                 sym, _fr, pprems = symbolic_alloc(
-                    p.name, p.type_name, records=recs, principals=princs, entities=ents, refinements=refs
+                    p.name,
+                    p.type_name,
+                    records=recs,
+                    principals=princs,
+                    entities=ents,
+                    refinements=refs,
+                    type_args=getattr(p, "type_args", None),
                 )
                 psyms[p.name] = sym
                 prems.extend(pprems)
