@@ -5,6 +5,7 @@ from decimal import Decimal
 from typing import Any, Dict, List, Optional, Tuple
 
 from skylang.loom.ast.nodes import (
+    ArrayAccess,
     AssignmentStatement,
     BinaryExpr,
     CallExpr,
@@ -25,6 +26,7 @@ from skylang.loom.ast.nodes import (
     PrincipalDecl,
     WhileStatement,
     Program,
+    QuantifierExpr,
     QueryDecl,
     RecordDecl,
     RefinementDecl,
@@ -74,6 +76,13 @@ def expression_to_source(expr: Expression) -> str:
     if isinstance(expr, CallExpr):
         args = ", ".join(expression_to_source(arg) for arg in expr.args)
         return f"{expr.function}({args})"
+    if isinstance(expr, ArrayAccess):
+        return f"{expression_to_source(expr.array)}[{expression_to_source(expr.index)}]"
+    if isinstance(expr, QuantifierExpr):
+        return (
+            f"{expr.kind}({expression_to_source(expr.collection)}, "
+            f"{expr.var_name} => {expression_to_source(expr.body)})"
+        )
     if isinstance(expr, MatchExpr):
         arms_src = ", ".join(f"... => {expression_to_source(a.body)}" for a in expr.arms)
         return f"match {expression_to_source(expr.expr)} {{ {arms_src} }}"
@@ -201,6 +210,21 @@ def _subst_expr(expr: Expression, env: Dict[str, Expression]) -> Expression:
             args=[_subst_expr(a, env) for a in expr.args],
             span=expr.span,
         )
+    if isinstance(expr, ArrayAccess):
+        return ArrayAccess(
+            array=_subst_expr(expr.array, env),
+            index=_subst_expr(expr.index, env),
+            span=expr.span,
+        )
+    if isinstance(expr, QuantifierExpr):
+        inner_env = {k: v for k, v in env.items() if k != expr.var_name}
+        return QuantifierExpr(
+            kind=expr.kind,
+            collection=_subst_expr(expr.collection, env),
+            var_name=expr.var_name,
+            body=_subst_expr(expr.body, inner_env),
+            span=expr.span,
+        )
     if isinstance(expr, MatchExpr):
         return MatchExpr(
             expr=_subst_expr(expr.expr, env),
@@ -237,6 +261,20 @@ def inline_defs_in_program(program: Program) -> None:
                     left=_rewrite_expr(expr.left, depth),
                     op=expr.op,
                     right=_rewrite_expr(expr.right, depth),
+                    span=expr.span,
+                )
+            if isinstance(expr, ArrayAccess):
+                return ArrayAccess(
+                    array=_rewrite_expr(expr.array, depth),
+                    index=_rewrite_expr(expr.index, depth),
+                    span=expr.span,
+                )
+            if isinstance(expr, QuantifierExpr):
+                return QuantifierExpr(
+                    kind=expr.kind,
+                    collection=_rewrite_expr(expr.collection, depth),
+                    var_name=expr.var_name,
+                    body=_rewrite_expr(expr.body, depth),
                     span=expr.span,
                 )
             if isinstance(expr, MatchExpr):
@@ -507,6 +545,51 @@ def _expression_type(
         if expr.function.endswith((".is_none", ".is_some", ".unwrap", ".unwrap_or", ".len", ".length")):
             hint = "; hint: use Loom property access (.isNone, .isSome, .unwrap, .length), unwrapOr(opt, default), or str.len(s)"
         raise TransitionLoweringError(f"unsupported expression call {expr.function}{hint}")
+    if isinstance(expr, ArrayAccess):
+        arr_t = _expression_type(
+            expr.array, params, bindings, entities, enum_values, records, forge_sigs, principals, refinements, adts, allow_old=allow_old
+        )
+        list_info = _unwrap_list(arr_t)
+        if list_info is None:
+            raise TransitionLoweringError(f"cannot index non-List type {arr_t}")
+        idx_t = _resolve_base_type(
+            _expression_type(
+                expr.index, params, bindings, entities, enum_values, records, forge_sigs, principals, refinements, adts, allow_old=allow_old
+            ),
+            refinements,
+        )
+        if idx_t not in {"Int", "Quantity"}:
+            raise TransitionLoweringError(f"list index must be Int or Quantity, got {idx_t}")
+        return list_info[0]
+    if isinstance(expr, QuantifierExpr):
+        coll_t = _expression_type(
+            expr.collection, params, bindings, entities, enum_values, records, forge_sigs, principals, refinements, adts, allow_old=allow_old
+        )
+        list_info = _unwrap_list(coll_t)
+        if list_info is None:
+            raise TransitionLoweringError(f"{expr.kind}() requires a bounded List<T, N>, got {coll_t}")
+        elem_t = list_info[0]
+        sub_params = {**params, expr.var_name: elem_t}
+        sub_bindings = {**bindings, expr.var_name: elem_t} if elem_t in entities else dict(bindings)
+        body_t = _resolve_base_type(
+            _expression_type(
+                expr.body, sub_params, sub_bindings, entities, enum_values, records, forge_sigs, principals, refinements, adts, allow_old=allow_old
+            ),
+            refinements,
+        )
+        if expr.kind in {"forall", "exists"}:
+            if body_t != "Bool":
+                raise TransitionLoweringError(f"{expr.kind}() body must be Bool, got {body_t}")
+            return "Bool"
+        if expr.kind == "count":
+            if body_t != "Bool":
+                raise TransitionLoweringError(f"count() body must be Bool, got {body_t}")
+            return "Int"
+        if expr.kind == "sum":
+            if body_t not in {"Int", "Quantity", "Currency"}:
+                raise TransitionLoweringError(f"sum() body must be numeric, got {body_t}")
+            return body_t
+        raise TransitionLoweringError(f"unsupported quantifier {expr.kind!r}")
     if isinstance(expr, MatchExpr):
         if not expr.arms:
             raise TransitionLoweringError("empty match expression")
@@ -744,6 +827,10 @@ def _collect_expr_names(expr: Expression) -> set[str]:
         return _collect_expr_names(expr.target)
     if isinstance(expr, BinaryExpr):
         return _collect_expr_names(expr.left) | _collect_expr_names(expr.right)
+    if isinstance(expr, ArrayAccess):
+        return _collect_expr_names(expr.array) | _collect_expr_names(expr.index)
+    if isinstance(expr, QuantifierExpr):
+        return _collect_expr_names(expr.collection) | (_collect_expr_names(expr.body) - {expr.var_name})
     if isinstance(expr, CallExpr):
         out: set[str] = set()
         for a in expr.args:

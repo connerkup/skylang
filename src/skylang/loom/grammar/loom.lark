@@ -264,7 +264,11 @@ patch_stmt: IDENT "=" patch_expr
 
 ?postfix: atom
         | postfix "." IDENT                  -> field_access
-        | postfix "(" [expression ("," expression)*] ")" -> call
+        | postfix "[" expression "]"         -> array_access
+        | postfix "(" [call_arg ("," call_arg)*] ")" -> call
+
+?call_arg: IDENT "=>" expression             -> lambda_arg
+         | expression
 
 ?atom: NUMBER                                -> number
      | STRING                                -> string
