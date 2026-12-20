@@ -31,6 +31,7 @@ package.json
 !tooling/tscheck/package.json
 !tooling/tscheck/package-lock.json
 !benchmarks/agent_invariants/starters/typescript/package.json
+!benchmarks/allocverify/base/typescript/package.json
 !studio/package.json
 !studio/package-lock.json
 !editors/vscode/package.json
