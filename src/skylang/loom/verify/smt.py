@@ -185,7 +185,21 @@ def _ir_farkas_witness(
         )
         cached = active_cache.get_witness(wkey)
         if cached is not _WITNESS_MISSING:
-            return cached
+            if cached is None:
+                return None
+            cand_witness, _cand_used = cached
+            check_entry = {
+                "contract": contract,
+                "entity": entity,
+                "invariant": invariant,
+                "witness": cand_witness,
+            }
+            try:
+                ok, _reason, used = check_ir_farkas(ir, check_entry)
+            except (KeyError, IndexError, TypeError, AttributeError, ValueError, StopIteration):
+                ok, used = False, []
+            if ok:
+                return (cand_witness, used)
     try:
         cases = derive_cases(ir, contract, entity, invariant)
     except (KeyError, IndexError, TypeError, AttributeError, ValueError, StopIteration):

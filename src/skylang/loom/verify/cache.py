@@ -5,18 +5,39 @@ from __future__ import annotations
 from collections import OrderedDict
 from dataclasses import fields as dc_fields, is_dataclass
 from decimal import Decimal
+from functools import lru_cache
 import hashlib
 import json
 import os
 from pathlib import Path
+import stat
 import tempfile
 import threading
 from typing import Any, Dict, List, Optional, Tuple
 
 import z3
 
-CACHE_FORMAT_VERSION = "v0.2.2"
+CACHE_FORMAT_VERSION = "v0.2.3"
 _MISSING = object()
+
+
+@lru_cache(maxsize=1)
+def _verifier_source_digest() -> str:
+    """Digest core verifier and checker sources so code edits invalidate disk cache entries."""
+    here = Path(__file__).resolve().parent
+    targets = (
+        here / "smt.py",
+        here / "symbolic.py",
+        here.parents[1] / "kernel_e3" / "certificate.py",
+    )
+    h = hashlib.sha256()
+    for p in targets:
+        h.update(p.name.encode("utf-8"))
+        try:
+            h.update(p.read_bytes())
+        except OSError:
+            h.update(b"<missing>")
+    return h.hexdigest()
 
 
 def _canonicalize(obj: Any) -> Any:
@@ -55,6 +76,7 @@ def compute_system_context_digest(system: Any) -> str:
     return canonical_hash(
         {
             "version": CACHE_FORMAT_VERSION,
+            "verifier": _verifier_source_digest(),
             "z3": z3.get_version_string(),
             "system": system.name,
             "refines": getattr(system, "refines", None),
@@ -69,6 +91,9 @@ def compute_system_context_digest(system: Any) -> str:
             "adts": getattr(system, "adts", []),
             "abstract_contracts": getattr(system, "abstract_contracts", []),
             "forge_joints": getattr(system, "forge_joints", []),
+            "seams": getattr(system, "seams", []),
+            "workflows": getattr(system, "workflows", []),
+            "collapses": getattr(system, "collapses", []),
             "fabric_decls": [
                 (
                     fd,
@@ -86,8 +111,13 @@ def compute_transition_key(system_digest: str, transition: Any) -> str:
             "ctx": system_digest,
             "contract": transition.contract,
             "params": transition.params,
+            "param_type_args": getattr(transition, "param_type_args", {}),
             "operations": transition.operations,
             "guarantees": transition.guarantees,
+            "guarantee_scope": getattr(transition, "guarantee_scope", "contract"),
+            "idempotency_param": getattr(transition, "idempotency_param", None),
+            "modifiers": getattr(transition, "modifiers", []),
+            "ensures_exprs": getattr(transition, "ensures_exprs", []),
             "is_query": getattr(transition, "is_query", False),
             "return_type": getattr(transition, "return_type", ""),
         }
@@ -98,6 +128,7 @@ def compute_forge_key(z_module: Any, sigs: List[Any]) -> str:
     return canonical_hash(
         {
             "version": CACHE_FORMAT_VERSION,
+            "verifier": _verifier_source_digest(),
             "z3": z3.get_version_string(),
             "z_module": z_module,
             "sigs": sigs,
@@ -105,13 +136,50 @@ def compute_forge_key(z_module: Any, sigs: List[Any]) -> str:
     )
 
 
+def default_cache_dir() -> Path:
+    explicit = os.environ.get("SKYLANG_CACHE_DIR")
+    if explicit:
+        return Path(explicit)
+    if os.name == "nt":
+        base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+        return base / "skylang" / "proof_cache"
+    xdg = os.environ.get("XDG_CACHE_HOME")
+    base = Path(xdg) if xdg else (Path.home() / ".cache")
+    return base / "skylang" / "proof_cache"
+
+
 def default_cache_path() -> Path:
-    base = Path(os.environ.get("SKYLANG_CACHE_DIR") or tempfile.gettempdir())
-    return base / f"skylang_proof_cache_{CACHE_FORMAT_VERSION}.json"
+    return default_cache_dir()
+
+
+def _ensure_private_cache_dir(cache_dir: Path) -> Optional[Path]:
+    """Create and validate a private per-user cache directory; return None if unsafe."""
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    except OSError:
+        if os.name == "nt" or os.environ.get("SKYLANG_CACHE_DIR"):
+            return None
+        cache_dir = Path(tempfile.gettempdir()) / f"skylang-cache-{os.getuid()}"
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        except OSError:
+            return None
+    if os.name != "nt":
+        try:
+            st = os.lstat(cache_dir)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                return None
+            if st.st_uid != os.getuid():
+                return None
+            if (st.st_mode & 0o077) != 0:
+                os.chmod(cache_dir, 0o700)
+        except OSError:
+            return None
+    return cache_dir
 
 
 class ProofCache:
-    """Bounded LRU proof cache mapping canonical AST hashes to Z3 obligations and witnesses."""
+    """Bounded LRU proof cache backed by O(1) per-key content-addressed JSON files."""
 
     def __init__(self, max_entries: int = 2048, *, persistent: bool = False):
         self.max_entries = max_entries
@@ -119,64 +187,26 @@ class ProofCache:
         self._lock = threading.RLock()
         self._store: OrderedDict[str, List[Dict[str, Any]]] = OrderedDict()
         self._witnesses: OrderedDict[str, Optional[Tuple[Dict[str, Any], List[str]]]] = OrderedDict()
-        self._loaded_path: Optional[Path] = None
 
-    def _active_path(self) -> Optional[Path]:
-        return default_cache_path() if self.persistent else None
+    def _entry_path(self, kind: str, key: str) -> Optional[Path]:
+        if not self.persistent:
+            return None
+        cdir = _ensure_private_cache_dir(default_cache_dir())
+        if cdir is None:
+            return None
+        return cdir / f"skylang_proof_cache_{CACHE_FORMAT_VERSION}_{kind}_{key}.json"
 
-    def _ensure_loaded(self) -> None:
-        path = self._active_path()
-        if path is None or self._loaded_path == path:
-            return
-        self._loaded_path = path
-        self._store.clear()
-        self._witnesses.clear()
-        if not path.is_file():
+    def _write_once(self, path: Path, payload: Dict[str, Any]) -> None:
+        if path.exists():
             return
         try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-        except Exception:
-            return
-        if not isinstance(raw, dict) or raw.get("version") != CACHE_FORMAT_VERSION:
-            return
-        if raw.get("z3") != z3.get_version_string():
-            return
-        obs = raw.get("obligations")
-        if isinstance(obs, dict):
-            for k, v in obs.items():
-                if isinstance(k, str) and isinstance(v, list):
-                    self._store[k] = v
-        wits = raw.get("witnesses")
-        if isinstance(wits, dict):
-            for k, v in wits.items():
-                if not isinstance(k, str):
-                    continue
-                if v is None:
-                    self._witnesses[k] = None
-                elif isinstance(v, list) and len(v) == 2 and isinstance(v[0], dict) and isinstance(v[1], list):
-                    self._witnesses[k] = (v[0], [str(x) for x in v[1]])
-        while len(self._store) > self.max_entries:
-            self._store.popitem(last=False)
-        while len(self._witnesses) > self.max_entries:
-            self._witnesses.popitem(last=False)
-
-    def _flush(self) -> None:
-        path = self._active_path()
-        if path is None:
-            return
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            payload = {
-                "version": CACHE_FORMAT_VERSION,
-                "z3": z3.get_version_string(),
-                "obligations": dict(self._store),
-                "witnesses": {
-                    k: (None if v is None else [v[0], v[1]])
-                    for k, v in self._witnesses.items()
-                },
-            }
             fd, tmp_name = tempfile.mkstemp(prefix=".skylang_cache_", suffix=".tmp", dir=str(path.parent))
             try:
+                if os.name != "nt":
+                    try:
+                        os.chmod(tmp_name, 0o600)
+                    except OSError:
+                        pass
                 with os.fdopen(fd, "w", encoding="utf-8") as handle:
                     json.dump(payload, handle, separators=(",", ":"))
                 os.replace(tmp_name, path)
@@ -188,24 +218,54 @@ class ProofCache:
         except OSError:
             pass
 
+    def _read_json(self, path: Path) -> Optional[Dict[str, Any]]:
+        if not path.is_file():
+            return None
+        try:
+            if os.name != "nt":
+                st = os.lstat(path)
+                if stat.S_ISLNK(st.st_mode) or st.st_uid != os.getuid():
+                    return None
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+        if not isinstance(raw, dict):
+            return None
+        if raw.get("version") != CACHE_FORMAT_VERSION or raw.get("z3") != z3.get_version_string():
+            return None
+        return raw
+
+    @staticmethod
+    def _clone_obligations(entry: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        return [
+            {
+                "contract": o["contract"],
+                "entity": o["entity"],
+                "invariant": o["invariant"],
+                "formula": o["formula"],
+                "status": o["status"],
+                "counterexample": dict(o.get("counterexample", {})),
+            }
+            for o in entry
+        ]
+
     def get(self, key: str) -> Optional[List[Dict[str, Any]]]:
         with self._lock:
-            self._ensure_loaded()
             entry = self._store.get(key)
-            if entry is None:
-                return None
-            self._store.move_to_end(key)
-            return [
-                {
-                    "contract": o["contract"],
-                    "entity": o["entity"],
-                    "invariant": o["invariant"],
-                    "formula": o["formula"],
-                    "status": o["status"],
-                    "counterexample": dict(o.get("counterexample", {})),
-                }
-                for o in entry
-            ]
+            if entry is not None:
+                self._store.move_to_end(key)
+                return self._clone_obligations(entry)
+            path = self._entry_path("ob", key)
+            if path is not None:
+                raw = self._read_json(path)
+                obs = raw.get("obligations") if raw is not None else None
+                if isinstance(obs, list):
+                    self._store[key] = obs
+                    self._store.move_to_end(key)
+                    while len(self._store) > self.max_entries:
+                        self._store.popitem(last=False)
+                    return self._clone_obligations(obs)
+            return None
 
     def put(self, key: str, obligations: List[Any]) -> None:
         serialized = [
@@ -220,48 +280,79 @@ class ProofCache:
             for o in obligations
         ]
         with self._lock:
-            self._ensure_loaded()
             self._store[key] = serialized
             self._store.move_to_end(key)
             while len(self._store) > self.max_entries:
                 self._store.popitem(last=False)
-            self._flush()
+            path = self._entry_path("ob", key)
+            if path is not None:
+                self._write_once(
+                    path,
+                    {
+                        "version": CACHE_FORMAT_VERSION,
+                        "z3": z3.get_version_string(),
+                        "obligations": serialized,
+                    },
+                )
 
     def get_witness(self, key: str) -> Any:
         with self._lock:
-            self._ensure_loaded()
-            if key not in self._witnesses:
-                return _MISSING
-            self._witnesses.move_to_end(key)
-            val = self._witnesses[key]
-            if val is None:
-                return None
-            return (dict(val[0]), list(val[1]))
+            if key in self._witnesses:
+                self._witnesses.move_to_end(key)
+                val = self._witnesses[key]
+                return None if val is None else (dict(val[0]), list(val[1]))
+            path = self._entry_path("wt", key)
+            if path is not None:
+                raw = self._read_json(path)
+                if raw is not None and "witness" in raw:
+                    w = raw["witness"]
+                    parsed: Optional[Tuple[Dict[str, Any], List[str]]]
+                    if w is None:
+                        parsed = None
+                    elif isinstance(w, list) and len(w) == 2 and isinstance(w[0], dict) and isinstance(w[1], list):
+                        parsed = (w[0], [str(x) for x in w[1]])
+                    else:
+                        return _MISSING
+                    self._witnesses[key] = parsed
+                    self._witnesses.move_to_end(key)
+                    while len(self._witnesses) > self.max_entries:
+                        self._witnesses.popitem(last=False)
+                    return None if parsed is None else (dict(parsed[0]), list(parsed[1]))
+            return _MISSING
 
     def put_witness(self, key: str, value: Optional[Tuple[Dict[str, Any], List[str]]]) -> None:
         with self._lock:
-            self._ensure_loaded()
-            self._witnesses[key] = None if value is None else (dict(value[0]), list(value[1]))
+            stored = None if value is None else (dict(value[0]), list(value[1]))
+            self._witnesses[key] = stored
             self._witnesses.move_to_end(key)
             while len(self._witnesses) > self.max_entries:
                 self._witnesses.popitem(last=False)
-            self._flush()
+            path = self._entry_path("wt", key)
+            if path is not None:
+                self._write_once(
+                    path,
+                    {
+                        "version": CACHE_FORMAT_VERSION,
+                        "z3": z3.get_version_string(),
+                        "witness": None if stored is None else [stored[0], stored[1]],
+                    },
+                )
 
     def clear(self) -> None:
         with self._lock:
             self._store.clear()
             self._witnesses.clear()
-            self._loaded_path = None
-            path = self._active_path()
-            if path is not None:
-                try:
-                    path.unlink(missing_ok=True)
-                except OSError:
-                    pass
+            if self.persistent:
+                cdir = default_cache_dir()
+                if cdir.is_dir():
+                    for f in cdir.glob("skylang_proof_cache_*.json"):
+                        try:
+                            f.unlink(missing_ok=True)
+                        except OSError:
+                            pass
 
     def __len__(self) -> int:
         with self._lock:
-            self._ensure_loaded()
             return len(self._store)
 
 
