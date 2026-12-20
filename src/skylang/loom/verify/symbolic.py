@@ -804,6 +804,23 @@ def z3_expr(
             raise SymbolicUnsupported("empty match expression")
         return acc
     if isinstance(expr, BinaryExpr):
+        if expr.op in {"&&", "||", "==>"}:
+            left = z3_expr(
+                expr.left, names, fields, enum_values, fresh, type_of, side, forge_sigs, assumptions, deterministic_forge, records, adts, pre_names=pre_names, pre_fields=pre_fields
+            )
+            rhs_side: Optional[List[SideCondition]] = [] if side is not None else None
+            right = z3_expr(
+                expr.right, names, fields, enum_values, fresh, type_of, rhs_side, forge_sigs, assumptions, deterministic_forge, records, adts, pre_names=pre_names, pre_fields=pre_fields
+            )
+            if side is not None:
+                rhs_guard = z3.Not(left) if expr.op == "||" else left
+                for sc in rhs_side or []:
+                    side.append(SideCondition(sc.kind, z3.Implies(rhs_guard, sc.formula), sc.detail, sc.entity))
+            if expr.op == "&&":
+                return z3.And(left, right)
+            if expr.op == "||":
+                return z3.Or(left, right)
+            return z3.Implies(left, right)
         left = z3_expr(
             expr.left, names, fields, enum_values, fresh, type_of, side, forge_sigs, assumptions, deterministic_forge, records, adts, pre_names=pre_names, pre_fields=pre_fields
         )

@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Assume pre-state pairwise and partial-unique induction hypotheses on updates, short-circuit `&&`/`||`/`==>` RHS side-condition checks in symbolic execution, and propagate pre-state `relations_by_entity` onto `Db.where` and pairwise sibling witnesses in Z3 verification (#57).
 - Sort same-table top-level row locks by deduplicated runtime key order in the emitted TypeScript runtime to prevent PostgreSQL `40P01` deadlocks under bidirectional concurrent updates (#35).
 - Propagate `Enum(...)` `type_args` domain axioms across Z3 verification, world enumeration, and refinement checking; bind `actor` and `row` types inside update-policy scopes; and print failed obligations and counterexamples in `skylang check` output (#29).
 - Emitted `requirePrincipalMiddleware` in `auth.ts` now falls back to RFC 7519 `claims.sub` when a Loom `principal` declares `id`, the JWT omits `id`, and no explicit `sub` field is declared; explicit invalid `id` claims still fail closed with `401` (#40).
@@ -19,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - R2 core audit: standalone server imports no longer require migration files; scoped update policies agree across compiler/checkers; Contract IR v1.5 versions Loom v1.4 scopes and ensures; browser runtime uses pre-state snapshots and scoped policies/invariants.
 
 ### Added
+- `AllocVerify` non-ledger 4-arm benchmark (`benchmarks/allocverify/`, Python, TypeScript, Dafny 4.11, and SkyLang) covering GPU cluster capacity/power invariants, multi-cluster rebalancing, bounded-quantifier batch admission, pairwise non-overlapping reservations, partial unique active workload keys, verified `ClusterHeadroom` query, live PG16 concurrency races, 400-step fuzzer, and zero-spend Stage-0 suite (`tests/test_allocverify_stage0.py`, #57).
 - Verified read `query` postconditions (`query Name(...) -> Type ensures expr { ... }` in Core and Pythonic Loom) with definite-return lowering checks, symbolic return-value folding via `ite_sym`, Z3 verification of `ensures` over `result` and `on read` policies, and direct branching `return` emission in TypeScript (#53).
 - Pairwise entity invariants (`invariant Name pairwise (a, b): expr`) with Z3 sibling-row + `Db.where` completeness premises, intra-transaction co-write checks, PostgreSQL `pg_advisory_xact_lock` transaction serialization, and conditional partial unique indexes (`unique (...) where expr` -> `CREATE UNIQUE INDEX ... WHERE ...`) (#52).
 - Expression-level bounded quantifiers (`forall`, `exists`, `sum`, `count` with `x => expr`) and bounds-checked array indexing (`xs[i]`) across Loom grammar, AST, lowering, Z3 bounded unrolling (with guarded inner side conditions and `sum` overflow checks), and TypeScript emission (#51).

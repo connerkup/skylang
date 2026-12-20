@@ -1,0 +1,97 @@
+system AllocVerify {
+  contract SubmitBatch(
+    request_id: UUID,
+    actor: Operator,
+    batch_id: UUID,
+    cluster_id: UUID,
+    jobs: List<JobSpec, 4>
+  ) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: request_id
+    onExecute {
+      ensure jobs.length >= 1 && jobs.length <= 4 else reject("BAD_JOB_COUNT")
+      ensure forall(jobs, j => j.gpus >= 2 && j.gpus <= 64 && j.gpus % 2 == 0 && j.priority >= 1 && j.priority <= 10 && j.power_kw >= 1 && j.power_kw <= 50) else reject("BAD_JOB")
+      ensure exists(jobs, j => j.priority >= 5) else reject("NO_ANCHOR_JOB")
+      let crit = count(jobs, j => j.priority >= 9)
+      ensure crit <= 1 else reject("TOO_MANY_CRITICAL")
+      let total_gpus = sum(jobs, j => j.gpus)
+      let total_power = sum(jobs, j => j.power_kw)
+      let lead_gpus = jobs[0].gpus
+
+      c = Db.get(Cluster, cluster_id) else reject("NOT_FOUND")
+      ensure c.tenant_id == actor.tenant_id else reject("FORBIDDEN")
+      ensure c.status == Online else reject("NOT_ONLINE")
+      ensure total_power <= c.max_ramp_kw else reject("RAMP_LIMIT")
+      ensure c.allocated_gpus <= 256 - total_gpus else reject("GPU_CEILING")
+      ensure c.power_draw_kw <= 1000 - total_power else reject("POWER_CEILING")
+      let next_alloc = c.allocated_gpus + total_gpus
+      let next_power = c.power_draw_kw + total_power
+      let eff_cap = if c.tier == Dedicated then c.capacity_gpus else c.capacity_gpus / 2
+      ensure next_alloc + c.reserved_gpus <= eff_cap else reject("OVER_CAPACITY")
+      ensure next_power <= c.power_budget_kw else reject("OVER_POWER_BUDGET")
+
+      c.allocated_gpus = next_alloc
+      c.power_draw_kw = next_power
+      b = BatchRun(
+        id: batch_id,
+        tenant_id: actor.tenant_id,
+        cluster_id: cluster_id,
+        initiator_id: actor.id,
+        job_count: jobs.length,
+        total_gpus: total_gpus,
+        total_power_kw: total_power,
+        lead_gpus: lead_gpus,
+        critical_count: crit,
+        status: Running
+      )
+      Db.save(c, b)
+    }
+  }
+
+  contract CompleteBatch(
+    request_id: UUID,
+    actor: Operator,
+    batch_id: UUID
+  ) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: request_id
+    onExecute {
+      b = Db.get(BatchRun, batch_id) else reject("NOT_FOUND")
+      ensure b.tenant_id == actor.tenant_id else reject("FORBIDDEN")
+      ensure b.status == Running else reject("NOT_RUNNING")
+      ensure actor.id == b.initiator_id || actor.role == Lead || actor.role == Admin else reject("FORBIDDEN")
+      c = Db.get(Cluster, b.cluster_id) else reject("NOT_FOUND")
+      ensure c.tenant_id == actor.tenant_id else reject("FORBIDDEN")
+      ensure c.allocated_gpus >= b.total_gpus && c.power_draw_kw >= b.total_power_kw else reject("BACKING_MISMATCH")
+      ensure b.total_power_kw <= c.max_ramp_kw else reject("RAMP_LIMIT")
+      c.allocated_gpus = c.allocated_gpus - b.total_gpus
+      c.power_draw_kw = c.power_draw_kw - b.total_power_kw
+      b.status = Completed
+      Db.save(c, b)
+    }
+  }
+
+  contract PreemptBatch(
+    request_id: UUID,
+    actor: Operator,
+    batch_id: UUID
+  ) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: request_id
+    onExecute {
+      ensure actor.role == Lead || actor.role == Admin else reject("FORBIDDEN")
+      b = Db.get(BatchRun, batch_id) else reject("NOT_FOUND")
+      ensure b.tenant_id == actor.tenant_id else reject("FORBIDDEN")
+      ensure b.status == Running else reject("NOT_RUNNING")
+      ensure actor.id != b.initiator_id else reject("SELF_PREEMPT")
+      c = Db.get(Cluster, b.cluster_id) else reject("NOT_FOUND")
+      ensure c.tenant_id == actor.tenant_id else reject("FORBIDDEN")
+      ensure c.allocated_gpus >= b.total_gpus && c.power_draw_kw >= b.total_power_kw else reject("BACKING_MISMATCH")
+      ensure b.total_power_kw <= c.max_ramp_kw else reject("RAMP_LIMIT")
+      c.allocated_gpus = c.allocated_gpus - b.total_gpus
+      c.power_draw_kw = c.power_draw_kw - b.total_power_kw
+      b.status = Preempted
+      Db.save(c, b)
+    }
+  }
+}

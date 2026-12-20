@@ -113,3 +113,54 @@ def test_modulo_and_unary_neg_fail_closed_when_unsafe():
     r_neg = compile_source(bad_neg, run_surfaces=False, use_cache=False)
     assert r_neg.halted is True
     assert any(o.invariant == "overflow" and o.status == "sat" for o in r_neg.verify.obligations)
+
+
+def test_short_circuit_side_conditions_for_and_or_implies():
+    good = """system ShortCircuitDemo {
+  entity E {
+    id: UUID
+    x: Int
+    invariant EvenNonNeg: x >= 0 && x <= 100 && x % 2 == 0
+    invariant DivGuard: x > 0 ==> 100 / x >= 0
+  }
+  store Db: Relational<E>
+
+  contract SetEven(id: UUID, v: Int) {
+    guarantee: Atomic
+    onExecute {
+      ensure v >= 0 && v <= 100 && v % 2 == 0 else reject("BAD_V")
+      ensure v == 0 || 100 / v >= 1 else reject("BAD_DIV")
+      e = Db.get(E, id) else reject("NF")
+      e.x = v
+      Db.save(e)
+    }
+  }
+}
+"""
+    res = compile_source(good, run_surfaces=False, use_cache=False)
+    assert not res.halted, (
+        res.diagnostics,
+        [(o.contract, o.entity, o.invariant, o.status, o.counterexample) for o in res.verify.obligations if o.status != "unsat"],
+    )
+
+    unguarded = """system UnguardedMod {
+  entity E {
+    id: UUID
+    x: Int
+    invariant Bad: x % 2 == 0
+  }
+  store Db: Relational<E>
+  contract C(id: UUID, v: Int) {
+    guarantee: Atomic
+    onExecute {
+      ensure v % 2 == 0 else reject("ODD")
+      e = Db.get(E, id) else reject("NF")
+      e.x = v
+      Db.save(e)
+    }
+  }
+}
+"""
+    r_bad = compile_source(unguarded, run_surfaces=False, use_cache=False)
+    assert r_bad.halted is True
+    assert any(o.invariant == "division_sign" and o.status == "sat" for o in r_bad.verify.obligations)

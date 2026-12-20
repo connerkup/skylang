@@ -1,0 +1,146 @@
+system AllocVerify {
+  contract BookSlot(
+    request_id: UUID,
+    actor: Operator,
+    reservation_id: UUID,
+    cluster_id: UUID,
+    workload_key: String,
+    start_slot: Int,
+    end_slot: Int,
+    gpus: Int
+  ) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: request_id
+    onExecute {
+      ensure start_slot >= 0 && start_slot <= 996 && end_slot >= 4 && end_slot <= 1000 && end_slot > start_slot && end_slot - start_slot <= 128 && start_slot % 4 == 0 && end_slot % 4 == 0 else reject("BAD_WINDOW")
+      ensure gpus >= 2 && gpus <= 128 && gpus % 2 == 0 else reject("BAD_GPUS")
+      ensure str.len(workload_key) >= 1 && str.len(workload_key) <= 64 else reject("BAD_WORKLOAD_KEY")
+      c = Db.get(Cluster, cluster_id) else reject("NOT_FOUND")
+      ensure c.tenant_id == actor.tenant_id else reject("FORBIDDEN")
+      ensure c.status == Online else reject("NOT_ONLINE")
+      ensure c.reserved_gpus <= 256 - gpus else reject("RESERVED_CEILING")
+      let eff_cap = if c.tier == Dedicated then c.capacity_gpus else c.capacity_gpus / 2
+      ensure c.allocated_gpus + c.reserved_gpus + gpus <= eff_cap else reject("OVER_CAPACITY")
+      conflicts = Db.where(Reservation, r => r.cluster_id == cluster_id && r.status == Active && r.start_slot < end_slot && start_slot < r.end_slot, limit: 4)
+      ensure conflicts.length == 0 else reject("OVERLAP")
+      dups = Db.where(Reservation, r => r.tenant_id == actor.tenant_id && r.workload_key == workload_key && r.status == Active, limit: 4)
+      ensure dups.length == 0 else reject("DUPLICATE_WORKLOAD")
+      c.reserved_gpus = c.reserved_gpus + gpus
+      res = Reservation(
+        id: reservation_id,
+        tenant_id: actor.tenant_id,
+        cluster_id: cluster_id,
+        owner_id: actor.id,
+        workload_key: workload_key,
+        start_slot: start_slot,
+        end_slot: end_slot,
+        gpus: gpus,
+        status: Active
+      )
+      Db.save(c, res)
+    }
+  }
+
+  contract RescheduleSlot(
+    request_id: UUID,
+    actor: Operator,
+    reservation_id: UUID,
+    new_start_slot: Int,
+    new_end_slot: Int
+  ) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: request_id
+    onExecute {
+      ensure new_start_slot >= 0 && new_start_slot <= 996 && new_end_slot >= 4 && new_end_slot <= 1000 && new_end_slot > new_start_slot && new_end_slot - new_start_slot <= 128 && new_start_slot % 4 == 0 && new_end_slot % 4 == 0 else reject("BAD_WINDOW")
+      res = Db.get(Reservation, reservation_id) else reject("NOT_FOUND")
+      ensure res.tenant_id == actor.tenant_id else reject("FORBIDDEN")
+      ensure res.status == Active else reject("NOT_ACTIVE")
+      ensure actor.id == res.owner_id || actor.role == Lead || actor.role == Admin else reject("FORBIDDEN")
+      c = Db.get(Cluster, res.cluster_id) else reject("NOT_FOUND")
+      ensure c.tenant_id == actor.tenant_id else reject("FORBIDDEN")
+      conflicts = Db.where(Reservation, r => r.id != reservation_id && r.cluster_id == res.cluster_id && r.status == Active && r.start_slot < new_end_slot && new_start_slot < r.end_slot, limit: 4)
+      ensure conflicts.length == 0 else reject("OVERLAP")
+      res.start_slot = new_start_slot
+      res.end_slot = new_end_slot
+      Db.save(res)
+    }
+  }
+
+  contract ReleaseSlot(
+    request_id: UUID,
+    actor: Operator,
+    reservation_id: UUID
+  ) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: request_id
+    onExecute {
+      res = Db.get(Reservation, reservation_id) else reject("NOT_FOUND")
+      ensure res.tenant_id == actor.tenant_id else reject("FORBIDDEN")
+      ensure res.status == Active else reject("NOT_ACTIVE")
+      ensure actor.id == res.owner_id || actor.role == Lead || actor.role == Admin else reject("FORBIDDEN")
+      c = Db.get(Cluster, res.cluster_id) else reject("NOT_FOUND")
+      ensure c.tenant_id == actor.tenant_id else reject("FORBIDDEN")
+      ensure c.reserved_gpus >= res.gpus else reject("BACKING_MISMATCH")
+      c.reserved_gpus = c.reserved_gpus - res.gpus
+      res.status = Released
+      Db.save(c, res)
+    }
+  }
+
+  contract CancelSlot(
+    request_id: UUID,
+    actor: Operator,
+    reservation_id: UUID
+  ) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: request_id
+    onExecute {
+      res = Db.get(Reservation, reservation_id) else reject("NOT_FOUND")
+      ensure res.tenant_id == actor.tenant_id else reject("FORBIDDEN")
+      ensure res.status == Active else reject("NOT_ACTIVE")
+      ensure actor.id == res.owner_id || actor.role == Lead || actor.role == Admin else reject("FORBIDDEN")
+      c = Db.get(Cluster, res.cluster_id) else reject("NOT_FOUND")
+      ensure c.tenant_id == actor.tenant_id else reject("FORBIDDEN")
+      ensure c.reserved_gpus >= res.gpus else reject("BACKING_MISMATCH")
+      c.reserved_gpus = c.reserved_gpus - res.gpus
+      res.status = Cancelled
+      Db.save(c, res)
+    }
+  }
+
+  contract MigrateSlot(
+    request_id: UUID,
+    actor: Operator,
+    reservation_id: UUID,
+    target_cluster_id: UUID,
+    new_start_slot: Int,
+    new_end_slot: Int
+  ) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: request_id
+    onExecute {
+      ensure new_start_slot >= 0 && new_start_slot <= 996 && new_end_slot >= 4 && new_end_slot <= 1000 && new_end_slot > new_start_slot && new_end_slot - new_start_slot <= 128 && new_start_slot % 4 == 0 && new_end_slot % 4 == 0 else reject("BAD_WINDOW")
+      res = Db.get(Reservation, reservation_id) else reject("NOT_FOUND")
+      ensure res.tenant_id == actor.tenant_id else reject("FORBIDDEN")
+      ensure res.status == Active else reject("NOT_ACTIVE")
+      ensure actor.id == res.owner_id || actor.role == Lead || actor.role == Admin else reject("FORBIDDEN")
+      ensure distinct(res.cluster_id, target_cluster_id) else reject("SAME_CLUSTER")
+      src = Db.get(Cluster, res.cluster_id) else reject("NOT_FOUND")
+      dst = Db.get(Cluster, target_cluster_id) else reject("NOT_FOUND")
+      ensure src.tenant_id == actor.tenant_id && dst.tenant_id == actor.tenant_id else reject("FORBIDDEN")
+      ensure dst.status == Online else reject("NOT_ONLINE")
+      ensure src.reserved_gpus >= res.gpus else reject("BACKING_MISMATCH")
+      ensure dst.reserved_gpus <= 256 - res.gpus else reject("RESERVED_CEILING")
+      let dst_eff = if dst.tier == Dedicated then dst.capacity_gpus else dst.capacity_gpus / 2
+      ensure dst.allocated_gpus + dst.reserved_gpus + res.gpus <= dst_eff else reject("OVER_CAPACITY")
+      conflicts = Db.where(Reservation, r => r.id != reservation_id && r.cluster_id == target_cluster_id && r.status == Active && r.start_slot < new_end_slot && new_start_slot < r.end_slot, limit: 4)
+      ensure conflicts.length == 0 else reject("OVERLAP")
+      src.reserved_gpus = src.reserved_gpus - res.gpus
+      dst.reserved_gpus = dst.reserved_gpus + res.gpus
+      res.cluster_id = target_cluster_id
+      res.start_slot = new_start_slot
+      res.end_slot = new_end_slot
+      Db.save(src, dst, res)
+    }
+  }
+}

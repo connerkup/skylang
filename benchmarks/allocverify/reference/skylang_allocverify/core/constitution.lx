@@ -1,0 +1,102 @@
+system AllocVerify {
+  principal Operator {
+    id: UUID
+    tenant_id: UUID
+    role: Enum(Scheduler, Lead, Admin)
+  }
+
+  record JobSpec {
+    gpus: Int
+    priority: Int
+    power_kw: Int
+  }
+
+  entity Cluster {
+    id: UUID
+    tenant_id: UUID
+    tier: Enum(Shared, Dedicated)
+    status: Enum(Online, Draining, Maintenance)
+    capacity_gpus: Int
+    allocated_gpus: Int
+    reserved_gpus: Int
+    power_budget_kw: Int
+    power_draw_kw: Int
+    max_ramp_kw: Int
+
+    transitions status {
+      Online -> Online | Draining | Maintenance
+      Draining -> Draining | Online | Maintenance
+      Maintenance -> Maintenance | Online
+    }
+
+    invariant cluster_bounds: capacity_gpus >= 0 && capacity_gpus <= 256 && capacity_gpus % 2 == 0 && allocated_gpus >= 0 && allocated_gpus <= 256 && reserved_gpus >= 0 && reserved_gpus <= 256 && power_budget_kw >= 0 && power_budget_kw <= 1000 && power_draw_kw >= 0 && power_draw_kw <= 1000 && max_ramp_kw >= 1 && max_ramp_kw <= 200
+    invariant capacity_conservation: allocated_gpus + reserved_gpus <= (if tier == Dedicated then capacity_gpus else capacity_gpus / 2)
+    invariant power_envelope: power_draw_kw <= power_budget_kw
+    invariant maintenance_empty: status == Maintenance ==> (allocated_gpus == 0 && reserved_gpus == 0 && power_draw_kw == 0)
+    invariant cluster_initial on create: status == Online && allocated_gpus == 0 && reserved_gpus == 0 && power_draw_kw == 0
+    invariant cluster_identity on update: id == old(id) && tenant_id == old(tenant_id)
+    invariant draining_no_growth on update: old(status) == Draining ==> (allocated_gpus <= old(allocated_gpus) && reserved_gpus <= old(reserved_gpus) && power_draw_kw <= old(power_draw_kw))
+    invariant power_ramp_limit on update: abs(power_draw_kw - old(power_draw_kw)) <= max_ramp_kw
+  }
+
+  entity BatchRun {
+    id: UUID
+    tenant_id: UUID
+    cluster_id: ref<Cluster>
+    initiator_id: UUID
+    job_count: Int
+    total_gpus: Int
+    total_power_kw: Int
+    lead_gpus: Int
+    critical_count: Int
+    status: Enum(Running, Completed, Preempted)
+
+    transitions status {
+      Running -> Completed | Preempted
+    }
+
+    invariant batch_bounds: job_count >= 1 && job_count <= 4 && total_gpus >= 2 && total_gpus <= 256 && total_gpus % 2 == 0 && total_power_kw >= 1 && total_power_kw <= 200 && lead_gpus >= 2 && lead_gpus <= 64 && lead_gpus % 2 == 0 && lead_gpus <= total_gpus && critical_count >= 0 && critical_count <= 1
+    invariant batch_initial on create: status == Running
+    invariant batch_identity on update: id == old(id) && tenant_id == old(tenant_id) && cluster_id == old(cluster_id) && initiator_id == old(initiator_id) && job_count == old(job_count) && total_gpus == old(total_gpus) && total_power_kw == old(total_power_kw) && lead_gpus == old(lead_gpus) && critical_count == old(critical_count)
+  }
+
+  entity Reservation {
+    id: UUID
+    tenant_id: UUID
+    cluster_id: ref<Cluster>
+    owner_id: UUID
+    workload_key: String
+    start_slot: Int
+    end_slot: Int
+    gpus: Int
+    status: Enum(Active, Released, Cancelled)
+
+    transitions status {
+      Active -> Active | Released | Cancelled
+    }
+
+    unique (tenant_id, workload_key) where status == Active
+
+    invariant reservation_window: start_slot >= 0 && start_slot <= 996 && end_slot >= 4 && end_slot <= 1000 && end_slot > start_slot && end_slot - start_slot <= 128 && start_slot % 4 == 0 && end_slot % 4 == 0 && gpus >= 2 && gpus <= 128 && gpus % 2 == 0 && str.len(workload_key) >= 1 && str.len(workload_key) <= 64
+    invariant no_slot_overlap pairwise (a, b): (a.cluster_id == b.cluster_id && a.status == Active && b.status == Active) ==> (a.end_slot <= b.start_slot || b.end_slot <= a.start_slot)
+    invariant reservation_initial on create: status == Active
+    invariant reservation_identity on update: id == old(id) && tenant_id == old(tenant_id) && owner_id == old(owner_id) && workload_key == old(workload_key) && gpus == old(gpus) && old(status) == Active
+  }
+
+  policy cluster_tenant on Cluster: actor.tenant_id == row.tenant_id
+  policy cluster_create_roles on create Cluster: actor.role == Lead || actor.role == Admin
+  policy cluster_admin_modes on update Cluster: (row.status == old(row.status) && row.capacity_gpus == old(row.capacity_gpus) && row.tier == old(row.tier) && row.power_budget_kw == old(row.power_budget_kw) && row.max_ramp_kw == old(row.max_ramp_kw)) || actor.role == Lead || actor.role == Admin
+  policy cluster_maintenance_admin on update Cluster: (row.status != Maintenance && old(row.status) != Maintenance) || actor.role == Admin
+
+  policy batch_tenant on BatchRun: actor.tenant_id == row.tenant_id
+  policy batch_create_self on create BatchRun: row.initiator_id == actor.id
+  policy batch_preempt_auth on update BatchRun: (row.status == Completed && (actor.id == old(row.initiator_id) || actor.role == Lead || actor.role == Admin)) || (row.status == Preempted && actor.id != old(row.initiator_id) && (actor.role == Lead || actor.role == Admin))
+
+  policy reservation_tenant on Reservation: actor.tenant_id == row.tenant_id
+  policy reservation_create_self on create Reservation: row.owner_id == actor.id
+  policy reservation_update_auth on update Reservation: actor.id == old(row.owner_id) || actor.role == Lead || actor.role == Admin
+
+  relation batch_backing on BatchRun(cluster_id -> Cluster): row.tenant_id == cluster_id.tenant_id && (row.status != Running || (cluster_id.allocated_gpus >= row.total_gpus && cluster_id.power_draw_kw >= row.total_power_kw))
+  relation batch_create_charge on create BatchRun(cluster_id -> Cluster): old(cluster_id.status) == Online && cluster_id.allocated_gpus == old(cluster_id.allocated_gpus) + row.total_gpus && cluster_id.power_draw_kw == old(cluster_id.power_draw_kw) + row.total_power_kw
+  relation reservation_backing on Reservation(cluster_id -> Cluster): row.tenant_id == cluster_id.tenant_id && (row.status != Active || cluster_id.reserved_gpus >= row.gpus)
+}
