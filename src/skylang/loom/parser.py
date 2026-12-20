@@ -21,6 +21,7 @@ from lark.exceptions import (
 
 from skylang.loom.ast.nodes import (
     AbstractContractDecl,
+    ArrayAccess,
     AssignmentStatement,
     BinaryExpr,
     CallExpr,
@@ -39,6 +40,7 @@ from skylang.loom.ast.nodes import (
     ForgeFnSig,
     ForgeJointDecl,
     ForStatement,
+    IfExpr,
     IfStatement,
     IndexConstraint,
     Invariant,
@@ -51,6 +53,7 @@ from skylang.loom.ast.nodes import (
     PolicyDecl,
     PrincipalDecl,
     Program,
+    QuantifierExpr,
     QueryDecl,
     RecordDecl,
     RefinementDecl,
@@ -1352,13 +1355,45 @@ class LanguageXTransformer(Transformer):
     def unaryop(self, meta, items):
         return UnaryExpr(str(items[0]), items[1], span=_meta_span(meta))
 
+    def if_expr(self, meta, items):
+        return IfExpr(
+            condition=items[0],
+            then_expr=items[1],
+            else_expr=items[2],
+            span=_meta_span(meta),
+        )
+
     def field_access(self, meta, items):
         return FieldExpr(items[0], str(items[1]), span=_meta_span(meta))
 
+    def array_access(self, meta, items):
+        return ArrayAccess(array=items[0], index=items[1], span=_meta_span(meta))
+
+    def lambda_arg(self, meta, items):
+        return ("__lambda__", str(items[0]), items[1])
+
     def call(self, meta, items):
-        return CallExpr(
-            _call_function(items[0]), list(items[1:]), span=_meta_span(meta)
-        )
+        fn_name = _call_function(items[0])
+        args = list(items[1:])
+        if any(isinstance(a, tuple) and a and a[0] == "__lambda__" for a in args):
+            if (
+                fn_name not in {"forall", "exists", "sum", "count"}
+                or len(args) != 2
+                or isinstance(args[0], tuple)
+                or not (isinstance(args[1], tuple) and args[1][0] == "__lambda__")
+            ):
+                raise ParseError(
+                    "lambda argument 'x => ...' is only valid as the second argument of "
+                    "forall/exists/sum/count(list, x => expr)"
+                )
+            return QuantifierExpr(
+                kind=fn_name,
+                collection=args[0],
+                var_name=args[1][1],
+                body=args[1][2],
+                span=_meta_span(meta),
+            )
+        return CallExpr(fn_name, args, span=_meta_span(meta))
 
     def number(self, meta, items):
         text = str(items[0])

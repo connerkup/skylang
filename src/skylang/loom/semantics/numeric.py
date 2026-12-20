@@ -122,11 +122,12 @@ def arithmetic_result(op: str, left: str, right: str) -> str:
         raise NumericDomainError(
             "Currency * Currency is not a Currency; multiply money by a count"
         )
-    if op == "/":
+    if op in {"/", "%"}:
         if left in COUNT_TYPES and right in COUNT_TYPES:
             return "Quantity" if "Quantity" in operands else "Int"
+        verb = "divide" if op == "/" else "take modulo of"
         raise NumericDomainError(
-            f"cannot divide {left} by {right}: dividing Currency requires an "
+            f"cannot {verb} {left} by {right}: dividing Currency requires an "
             "explicit rounding mode, which Language X does not yet express"
         )
     raise NumericDomainError(f"unsupported arithmetic operator {op!r}")

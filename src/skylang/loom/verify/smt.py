@@ -96,6 +96,7 @@ from skylang.loom.verify.symbolic import (
     SymbolicUnsupported,
     Z3List,
     Z3Optional,
+    _sym_equal,
     coerce_optional,
     invariant_expr,
     ite_sym,
@@ -1499,6 +1500,29 @@ def _verify_program_impl(
                     premises.append(inv_f)
                     tracked_premises.append((f"pre_invariant:{entity.name}.{invariant.name}", inv_f))
 
+            # PK -> Row functional congruence: two lookups of the same entity with equal primary
+            # keys must observe identical pre-state field values.
+            for i in range(len(read_lookups)):
+                b1, e1 = read_lookups[i]
+                if "id" not in pre_fields.get(b1, {}):
+                    continue
+                for j in range(i + 1, len(read_lookups)):
+                    b2, e2 = read_lookups[j]
+                    if e1 != e2 or "id" not in pre_fields.get(b2, {}):
+                        continue
+                    eq_fields = [
+                        _sym_equal(pre_fields[b1][fname], pre_fields[b2][fname])
+                        for fname in pre_fields[b1]
+                        if fname != "id" and fname in pre_fields[b2]
+                    ]
+                    if eq_fields:
+                        cong_f = z3.Implies(
+                            pre_fields[b1]["id"] == pre_fields[b2]["id"],
+                            z3.And(*eq_fields),
+                        )
+                        premises.append(cong_f)
+                        tracked_premises.append((f"pk_congruence:{b1}={b2}", cong_f))
+
             for read_b, read_ent_name in read_lookups:
                 for rel in relations_by_entity.get(read_ent_name, []):
                     if getattr(rel, "scope", None) is not None:
@@ -1539,6 +1563,25 @@ def _verify_program_impl(
                         premises.append(z3.Implies(z3.And(*id_matches, *opt_guards), rel_pre_z3))
 
             exec_smt_block(transition.operations, names, live_types, fields, None)
+
+            # Universal co-mutation non-aliasing premise: matches the emitted runtime's
+            # HTTP 409 ALIASED_ROW_MUTATION check across all same-entity lookup bindings.
+            for i in range(len(read_lookups)):
+                b1, e1 = read_lookups[i]
+                if b1 not in changed or "id" not in pre_fields.get(b1, {}):
+                    continue
+                for j in range(i + 1, len(read_lookups)):
+                    b2, e2 = read_lookups[j]
+                    if e1 != e2 or b2 not in changed or "id" not in pre_fields.get(b2, {}):
+                        continue
+                    w1 = z3.Or(*write_guards.get(b1, [z3.BoolVal(True)]))
+                    w2 = z3.Or(*write_guards.get(b2, [z3.BoolVal(True)]))
+                    distinct_f = z3.Implies(
+                        z3.And(w1, w2),
+                        pre_fields[b1]["id"] != pre_fields[b2]["id"],
+                    )
+                    premises.append(distinct_f)
+                    tracked_premises.append((f"distinct_mut:{b1}!={b2}", distinct_f))
 
             read_or_create = [(b, e, "read", None) for b, e in read_lookups]
             read_or_create.extend(
