@@ -22,13 +22,13 @@ from benchmarks.agent_invariants.pg_harness import EphemeralPostgres
 from benchmarks.agent_invariants.toolchain import host_command, host_environment, prepare_host_tools
 from benchmarks.agent_invariants.workspace import IsolationError, outside_repo
 from benchmarks.brutal_suite.vaultcore18.oracle import run_full_oracle
+from benchmarks.drift.clearledger10.run_drift import _invoke_agent
 
 ROOT = Path(__file__).resolve().parent
 REPO_ROOT = ROOT.parents[2]
 DOCS_DIR = ROOT / "docs"
 BASE_DIR = ROOT / "base"
 PROMPTS_DIR = ROOT.parents[1] / "agent_invariants" / "prompts"
-TSCHECK_NM = REPO_ROOT / "tooling" / "tscheck" / "node_modules"
 JWT_SECRET = "vaultcore18-hidden-secret"
 ARMS = ("python", "typescript", "skylang")
 DEFAULT_DRIVERS = ("codex", "claude")
@@ -53,11 +53,9 @@ def _resolve_node_modules(tools: dict[str, str]) -> Path | None:
     for key in ("NODE_PATH", "node_modules"):
         val = tools.get(key)
         if val:
-            p = Path(val)
+            p = outside_repo(Path(val))
             if p.is_dir():
                 return p
-    if TSCHECK_NM.is_dir():
-        return TSCHECK_NM
     return None
 
 
@@ -104,55 +102,6 @@ def _build_prompt(arm: str) -> str:
         f"{verify_hint}\n"
         "Do not ask questions; make all necessary edits directly and verify cleanly."
     )
-
-
-def _invoke_agent(
-    *,
-    driver: str,
-    workspace: Path,
-    tools: dict[str, str],
-    prompt: str,
-    model: str | None,
-    timeout: float,
-) -> tuple[dict[str, Any], float]:
-    ws = outside_repo(workspace)
-    env = host_environment(tools, cli=True)
-    temp_root = outside_repo(Path(gettempdir()))
-    if temp_root.is_relative_to(ws):
-        raise IsolationError("CLI metadata must be outside the agent workspace")
-    t0 = time.monotonic()
-    with TemporaryDirectory(prefix="vc18-cli-", dir=temp_root) as tmpdir:
-        temporary = outside_repo(Path(tmpdir))
-        args, stdin = _driver_args(driver, ws, temporary, model, (), prompt)
-        command = host_command([driver], env["PATH"])
-        try:
-            proc = subprocess.run(
-                [*command, *args],
-                cwd=ws,
-                env=env,
-                input=stdin.encode("utf-8"),
-                capture_output=True,
-                timeout=timeout,
-            )
-            out = proc.stdout.decode("utf-8", errors="replace")
-            serr = proc.stderr.decode("utf-8", errors="replace")
-            timed_out = False
-            rc = proc.returncode
-        except subprocess.TimeoutExpired as err:
-            out = (err.stdout or b"").decode("utf-8", errors="replace") if isinstance(err.stdout, bytes) else (err.stdout or "")
-            serr = (err.stderr or b"").decode("utf-8", errors="replace") if isinstance(err.stderr, bytes) else (err.stderr or "")
-            timed_out = True
-            rc = -1
-        res = _parse(driver, out, serr, temporary)
-        wall = time.monotonic() - t0
-        return {
-            "returncode": rc,
-            "timed_out": timed_out,
-            "input_tokens": res.input_tokens,
-            "output_tokens": res.output_tokens,
-            "cost_usd": res.cost_usd,
-            "error": res.error or ("timeout" if timed_out else None),
-        }, wall
 
 
 def _free_port() -> int:
@@ -285,9 +234,11 @@ def run_trial(out_root: Path, driver: str, arm: str, timeout: float, model: str 
     agent_info, wall_s = _invoke_agent(
         driver=driver,
         workspace=ws,
+        pr_dir=trial_dir,
         tools=tools,
         prompt=prompt,
         model=model,
+        effort=None,
         timeout=timeout,
     )
 

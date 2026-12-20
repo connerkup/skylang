@@ -205,7 +205,10 @@ def symbolic_alloc(
         is_some = z3.Bool(f"{name}$is_some")
         val = symbol_for(f"{name}$val", opt_inner, refinements=refinements)
         opt = Z3Optional(is_some=is_some, value=val, inner_type=opt_inner)
-        return opt, [is_some, val], range_premises(opt, type_name, refinements=refinements)
+        prems = range_premises(opt, type_name, refinements=refinements)
+        if opt_inner == "Enum" and type_args:
+            prems.append(z3.Implies(is_some, z3.Or([val == z3.StringVal(v) for v in type_args])))
+        return opt, [is_some, val], prems
     list_info = _unwrap_list(type_name)
     if list_info is not None:
         elem_type, bound = list_info
@@ -890,7 +893,13 @@ def encode_contract_world(
     names: Dict[str, Any] = {}
     for param, type_name in transition.params.items():
         symbol, free_syms, prems = symbolic_alloc(
-            f"param_{param}", type_name, records=records, principals=principals, entities=entities, refinements=refinements
+            f"param_{param}",
+            type_name,
+            records=records,
+            principals=principals,
+            entities=entities,
+            refinements=refinements,
+            type_args=getattr(transition, "param_type_args", {}).get(param),
         )
         names[param] = symbol
         encoding.free_vars.extend(free_syms)

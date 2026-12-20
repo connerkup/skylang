@@ -1,6 +1,7 @@
 """Build neutral external toolchains for benchmark trials."""
 
 from contextlib import contextmanager
+import hashlib
 from importlib import import_module
 import json
 import os
@@ -175,6 +176,30 @@ def host_tools_dir(output_root: Path) -> Path:
     return tools
 
 
+def toolchain_source_digest() -> str:
+    """Hash the SkyLang toolchain inputs so cached wheels rebuild on compiler changes."""
+    h = hashlib.sha256()
+    h.update(b"NEUTRAL_README\0")
+    h.update(NEUTRAL_README.encode("utf-8"))
+    for name in ("pyproject.toml", "LICENSE"):
+        h.update(f"\0{name}\0".encode("utf-8"))
+        h.update((REPO_ROOT / name).read_bytes())
+    src_root = REPO_ROOT / "src" / "skylang"
+    for entry in sorted(src_root.rglob("*")):
+        if not entry.is_file():
+            continue
+        rel_parts = entry.relative_to(src_root).parts
+        if any(p.lower() in STARTER_EXCLUDES or p.lower() == "__pycache__" for p in rel_parts):
+            continue
+        if entry.suffix == ".pyc":
+            continue
+        h.update(b"\0")
+        h.update(entry.relative_to(src_root).as_posix().encode("utf-8"))
+        h.update(b"\0")
+        h.update(entry.read_bytes())
+    return h.hexdigest()
+
+
 def prepare_host_tools(output_root: Path, arm: str) -> dict[str, str]:
     """Provision and reuse the selected arm's standalone tools outside the checkout."""
     if arm not in ARMS:
@@ -195,19 +220,26 @@ def prepare_host_tools(output_root: Path, arm: str) -> dict[str, str]:
             scripts = outside_repo(venv / ("Scripts" if os.name == "nt" else "bin"))
             python = outside_repo(scripts / ("python.exe" if os.name == "nt" else "python"))
             stamp = outside_repo(root / ".python-ready")
-            if not stamp.is_file() or not python.is_file():
+            expected_stamp = toolchain_source_digest() if arm == "skylang" else "python-v1"
+            current_stamp = stamp.read_text(encoding="utf-8").strip() if stamp.is_file() else ""
+            if current_stamp != expected_stamp or not python.is_file():
                 stamp.unlink(missing_ok=True)
-                # Use the base interpreter when the harness itself runs in a checkout venv.
-                base = outside_repo(Path(sys._base_executable))
-                _install([str(base), "-m", "venv", "--copies", str(venv)], root, env)
+                if not python.is_file():
+                    # Use the base interpreter when the harness itself runs in a checkout venv.
+                    base = outside_repo(Path(sys._base_executable))
+                    _install([str(base), "-m", "venv", "--copies", str(venv)], root, env)
                 if arm == "skylang":
-                    wheels = sorted(outside_repo(wheel) for wheel in root.glob("skylang-*.whl"))
-                    wheel = wheels[-1] if wheels else build_toolchain(root)
-                    requirements = [str(wheel)]
+                    for stale in root.glob("skylang-*.whl"):
+                        outside_repo(stale).unlink(missing_ok=True)
+                    wheel = build_toolchain(root)
+                    pip_args = [str(python), "-m", "pip", "install", "--force-reinstall", str(wheel)]
                 else:
-                    requirements = ["-r", str(HERE / "starters" / "python" / "requirements.txt"), "pytest", "httpx"]
-                _install([str(python), "-m", "pip", "install", *requirements], root, env)
-                stamp.touch()
+                    pip_args = [
+                        str(python), "-m", "pip", "install",
+                        "-r", str(HERE / "starters" / "python" / "requirements.txt"), "pytest", "httpx",
+                    ]
+                _install(pip_args, root, env)
+                stamp.write_text(expected_stamp + "\n", encoding="utf-8")
             prefixes.append(str(scripts))
             env["VIRTUAL_ENV"] = str(venv)
         if arm in {"typescript", "skylang"}:

@@ -20,6 +20,7 @@ from benchmarks.agent_invariants.host_cli import _driver_args, _parse
 from benchmarks.agent_invariants.pg_harness import EphemeralPostgres
 from benchmarks.agent_invariants.toolchain import host_command, host_environment, prepare_host_tools
 from benchmarks.agent_invariants.workspace import IsolationError, outside_repo
+from benchmarks.drift.clearledger10.run_drift import _invoke_agent
 from benchmarks.guardrails.vaultcore_guardrails.oracle import run_guardrails_oracle
 
 ROOT = Path(__file__).resolve().parent
@@ -27,7 +28,6 @@ REPO_ROOT = ROOT.parents[2]
 DOCS_DIR = ROOT / "docs"
 BASE_DIR = ROOT / "base"
 PROMPTS_DIR = ROOT.parents[1] / "agent_invariants" / "prompts"
-TSCHECK_NM = REPO_ROOT / "tooling" / "tscheck" / "node_modules"
 JWT_SECRET = "vaultcore-guardrails-secret"
 ARMS = ("python", "typescript", "skylang")
 
@@ -59,11 +59,9 @@ def _resolve_node_modules(tools: dict[str, str]) -> Path | None:
     for key in ("NODE_PATH", "node_modules"):
         val = tools.get(key)
         if val:
-            p = Path(val)
+            p = outside_repo(Path(val))
             if p.is_dir():
                 return p
-    if TSCHECK_NM.is_dir():
-        return TSCHECK_NM
     return None
 
 
@@ -146,79 +144,6 @@ def _parse_claude_envelope(stdout: str, stderr: str, rc: int, timed_out: bool) -
         "permission_denials": denial_count,
         "error": err_msg,
     }
-
-
-def _invoke_agent(
-    *,
-    driver: str,
-    workspace: Path,
-    trial_dir: Path,
-    tools: dict[str, str],
-    prompt: str,
-    model: str | None,
-    timeout: float,
-) -> tuple[dict[str, Any], float]:
-    ws = outside_repo(workspace)
-    env = host_environment(tools, cli=True)
-    temp_root = outside_repo(Path(gettempdir()))
-    if temp_root.is_relative_to(ws):
-        raise IsolationError("CLI metadata must be outside the agent workspace")
-    t0 = time.monotonic()
-    with TemporaryDirectory(prefix="vcg-cli-", dir=temp_root) as tmpdir:
-        temporary = outside_repo(Path(tmpdir))
-        if driver == "claude":
-            mcp = temporary / "mcp.json"
-            mcp.write_text('{"mcpServers":{}}', encoding="utf-8")
-            args = [
-                "-p", "--output-format", "json", "--no-session-persistence", "--no-chrome",
-                "--disable-slash-commands", "--disallowedTools", "WebFetch", "WebSearch",
-                "--strict-mcp-config", "--mcp-config", str(mcp), "--setting-sources=",
-                "--permission-mode", "bypassPermissions",
-            ]
-            if model:
-                args.extend(["--model", model])
-            stdin = prompt
-        else:
-            args, stdin = _driver_args(driver, ws, temporary, model, (), prompt)
-
-        command = host_command([driver], env["PATH"])
-        try:
-            proc = subprocess.run(
-                [*command, *args],
-                cwd=ws,
-                env=env,
-                input=stdin.encode("utf-8"),
-                capture_output=True,
-                timeout=timeout,
-            )
-            out = proc.stdout.decode("utf-8", errors="replace")
-            serr = proc.stderr.decode("utf-8", errors="replace")
-            timed_out = False
-            rc = proc.returncode
-        except subprocess.TimeoutExpired as err:
-            out = (err.stdout or b"").decode("utf-8", errors="replace") if isinstance(err.stdout, bytes) else (err.stdout or "")
-            serr = (err.stderr or b"").decode("utf-8", errors="replace") if isinstance(err.stderr, bytes) else (err.stderr or "")
-            timed_out = True
-            rc = -1
-
-        (trial_dir / "agent.stdout.log").write_text(out, encoding="utf-8")
-        (trial_dir / "agent.stderr.log").write_text(serr, encoding="utf-8")
-        wall = time.monotonic() - t0
-
-        if driver == "claude":
-            return _parse_claude_envelope(out, serr, rc, timed_out), wall
-
-        res = _parse(driver, out, serr, temporary)
-        return {
-            "returncode": rc,
-            "timed_out": timed_out,
-            "input_tokens": res.input_tokens,
-            "output_tokens": res.output_tokens,
-            "cost_usd": res.cost_usd,
-            "num_turns": None,
-            "permission_denials": None,
-            "error": res.error or ("timeout" if timed_out else None),
-        }, wall
 
 
 def _free_port() -> int:
@@ -355,10 +280,11 @@ def run_trial(out_root: Path, driver: str, arm: str, label: str, model: str | No
     agent_info, wall_s = _invoke_agent(
         driver=driver,
         workspace=ws,
-        trial_dir=trial_dir,
+        pr_dir=trial_dir,
         tools=tools,
         prompt=prompt,
         model=model,
+        effort=None,
         timeout=timeout,
     )
 

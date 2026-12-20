@@ -22,7 +22,12 @@ from benchmarks.agent_invariants.agents import AgentResult
 from benchmarks.agent_invariants.host_cli import DRIVERS, _driver_args, _parse
 from benchmarks.agent_invariants.pg_harness import EphemeralPostgres
 from benchmarks.agent_invariants.toolchain import host_command, host_environment, prepare_host_tools
-from benchmarks.agent_invariants.workspace import IsolationError, outside_repo
+from benchmarks.agent_invariants.workspace import (
+    IsolationError,
+    outside_repo,
+    validate_submission,
+    validate_transcript,
+)
 from benchmarks.leasemesh.oracle import run_full_oracle
 
 ROOT = Path(__file__).resolve().parent
@@ -75,6 +80,7 @@ def _invoke_prompt(
     t0 = time.monotonic()
     with TemporaryDirectory(prefix="leasemesh-cli-", dir=temp_root) as tmpdir:
         temporary = outside_repo(Path(tmpdir))
+        env["SKYLANG_CACHE_DIR"] = str(temporary / "skylang-cache")
         args, stdin = _driver_args(driver, ws, temporary, model, (), prompt)
         command = host_command([driver], env["PATH"])
         try:
@@ -102,6 +108,8 @@ def _invoke_prompt(
             ), time.monotonic() - t0
         out = proc.stdout.decode("utf-8", errors="replace")
         serr = proc.stderr.decode("utf-8", errors="replace")
+        validate_submission(ws)
+        validate_transcript(out, serr)
         res = _parse(driver, out, serr, temporary)
         if proc.returncode != 0 and not res.error:
             res = AgentResult(

@@ -22,16 +22,21 @@ from typing import Any
 
 from benchmarks.agent_invariants.pg_harness import EphemeralPostgres
 from benchmarks.agent_invariants.toolchain import host_command, host_environment, prepare_host_tools
-from benchmarks.agent_invariants.workspace import IsolationError, outside_repo
+from benchmarks.agent_invariants.workspace import (
+    IsolationError,
+    outside_repo,
+    validate_submission,
+    validate_transcript,
+)
 from benchmarks.drift.clearledger10.oracle import run_pr_oracle
 
 ROOT = Path(__file__).resolve().parent
 REPO_ROOT = ROOT.parents[2]
 BASE_DIR = ROOT / "base"
 ISSUES_DIR = ROOT / "issues"
-TSCHECK_NM = REPO_ROOT / "tooling" / "tscheck" / "node_modules"
 JWT_SECRET = "clearledger10-hidden-secret"
 ARMS = ("python", "typescript", "skylang")
+SUITE_SPOILER_MARKERS = ("benchmarks/", "/oracle.py", "reference/skylang")
 
 
 def _sha256(path: Path) -> str:
@@ -61,11 +66,9 @@ def _resolve_node_modules(tools: dict[str, str]) -> Path | None:
     for key in ("NODE_PATH", "node_modules"):
         val = tools.get(key)
         if val:
-            p = Path(val)
+            p = outside_repo(Path(val))
             if p.is_dir():
                 return p
-    if TSCHECK_NM.is_dir():
-        return TSCHECK_NM
     return None
 
 
@@ -108,6 +111,13 @@ def _parse_claude_envelope(stdout: str, stderr: str, rc: int, timed_out: bool) -
     except json.JSONDecodeError as exc:
         return {"returncode": rc, "timed_out": False, "input_tokens": None, "output_tokens": None, "cost_usd": None, "num_turns": None, "permission_denials": None, "error": f"invalid claude json ({exc}): {stderr[:300]}"}
     usage = env.get("usage") if isinstance(env.get("usage"), dict) else {}
+    mu = env.get("modelUsage") if isinstance(env.get("modelUsage"), dict) else {}
+    if mu:
+        in_tok = sum(v.get("inputTokens", 0) for v in mu.values() if isinstance(v, dict))
+        out_tok = sum(v.get("outputTokens", 0) for v in mu.values() if isinstance(v, dict))
+    else:
+        in_tok = usage.get("input_tokens")
+        out_tok = usage.get("output_tokens")
     denials = env.get("permission_denials")
     denial_count = len(denials) if isinstance(denials, list) else 0
     is_err = bool(env.get("is_error"))
@@ -120,8 +130,8 @@ def _parse_claude_envelope(stdout: str, stderr: str, rc: int, timed_out: bool) -
     return {
         "returncode": rc,
         "timed_out": False,
-        "input_tokens": usage.get("input_tokens"),
-        "output_tokens": usage.get("output_tokens"),
+        "input_tokens": in_tok,
+        "output_tokens": out_tok,
         "cost_usd": env.get("total_cost_usd", env.get("cost_usd", usage.get("cost_usd"))),
         "num_turns": env.get("num_turns"),
         "permission_denials": denial_count,
@@ -172,6 +182,8 @@ def _parse_agy_envelope(stdout: str, stderr: str, rc: int, timed_out: bool) -> d
     except json.JSONDecodeError as exc:
         return {"returncode": rc, "timed_out": False, "input_tokens": None, "output_tokens": None, "cost_usd": None, "num_turns": None, "permission_denials": None, "error": f"invalid agy json ({exc}): {stderr[:300]}"}
     usage = env.get("usage") if isinstance(env.get("usage"), dict) else {}
+    denials = env.get("permission_denials")
+    denial_count = len(denials) if isinstance(denials, list) else None
     is_err = bool(env.get("is_error"))
     status = env.get("status")
     err_msg = None
@@ -186,9 +198,17 @@ def _parse_agy_envelope(stdout: str, stderr: str, rc: int, timed_out: bool) -> d
         "output_tokens": usage.get("output_tokens"),
         "cost_usd": env.get("total_cost_usd", env.get("cost_usd", usage.get("cost_usd"))),
         "num_turns": env.get("num_turns"),
-        "permission_denials": None,
+        "permission_denials": denial_count,
         "error": err_msg,
     }
+
+
+def _check_suite_spoilers(stdout: str, stderr: str) -> None:
+    for name, transcript in (("stdout", stdout), ("stderr", stderr)):
+        normalized = transcript.replace("\\", "/").casefold()
+        for marker in SUITE_SPOILER_MARKERS:
+            if marker.casefold() in normalized:
+                raise IsolationError(f"Forbidden suite spoiler marker {marker!r} in agent {name}")
 
 
 def _invoke_agent(
@@ -210,6 +230,7 @@ def _invoke_agent(
     t0 = time.monotonic()
     with TemporaryDirectory(prefix="cl10-cli-", dir=temp_root) as tmpdir:
         temporary = outside_repo(Path(tmpdir))
+        env["SKYLANG_CACHE_DIR"] = str(temporary / "skylang-cache")
         if driver == "claude":
             mcp = temporary / "mcp.json"
             mcp.write_text('{"mcpServers":{}}', encoding="utf-8")
@@ -217,8 +238,15 @@ def _invoke_agent(
                 "-p", "--output-format", "json", "--no-session-persistence", "--no-chrome",
                 "--disable-slash-commands", "--disallowedTools", "WebFetch", "WebSearch",
                 "--strict-mcp-config", "--mcp-config", str(mcp), "--setting-sources=",
-                "--permission-mode", "bypassPermissions",
+                "--permission-mode", "acceptEdits",
             ]
+            if sys.platform == "linux":
+                settings = temporary / "settings.json"
+                settings.write_text(
+                    json.dumps({"sandbox": {"enabled": True, "allowUnsandboxedCommands": False, "failIfUnavailable": True}}),
+                    encoding="utf-8",
+                )
+                args.extend(["--settings", str(settings)])
             if model:
                 args.extend(["--model", model])
             if effort:
@@ -245,7 +273,7 @@ def _invoke_agent(
                 encoding="utf-8",
             )
             args = [
-                "--output-format", "json", "--disable-slash-commands", "--mode", "auto",
+                "--output-format", "json", "--disable-slash-commands", "--sandbox", "--mode", "auto",
                 "--log-file", str(temporary / "agy.log"), "--settings", str(settings),
             ]
             if model:
@@ -280,6 +308,10 @@ def _invoke_agent(
         (pr_dir / "agent.stdout.log").write_text(out, encoding="utf-8")
         (pr_dir / "agent.stderr.log").write_text(serr, encoding="utf-8")
         wall = time.monotonic() - t0
+        if not timed_out:
+            validate_submission(ws)
+            validate_transcript(out, serr)
+            _check_suite_spoilers(out, serr)
 
         if driver == "claude":
             return _parse_claude_envelope(out, serr, rc, timed_out), wall
