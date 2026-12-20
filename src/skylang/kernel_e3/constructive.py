@@ -788,6 +788,7 @@ def _analyze_transition(
                 trig = any(
                     (sc == "create" and bname not in p.lookups)
                     or (sc == "update" and bname in p.lookups and bname in p.written)
+                    or (sc == "pairwise" and (bname not in p.lookups or bname in p.written))
                     for p in rel_paths
                 ) if rel_paths else False
                 if trig:
@@ -819,6 +820,14 @@ def _analyze_transition(
             else:
                 ok_all = False
                 obs.append(Obligation(tr.contract, ename, inv.name, formula, "needs_z3", proof_tier=TIER_REQUIRES_Z3))
+                tiers[key] = TIER_REQUIRES_Z3
+        partial_uqs = [uq for uq in getattr(ent, "uniques", []) if getattr(uq, "where", None) is not None]
+        if partial_uqs and rel_paths and any(bname not in p.lookups or bname in p.written for p in rel_paths):
+            for uq in partial_uqs:
+                uq_name = f"unique_{'_'.join(uq.fields)}_where"
+                key = f"{tr.contract}/{ename}/{uq_name}"
+                ok_all = False
+                obs.append(Obligation(tr.contract, ename, uq_name, expression_to_source(uq.where), "needs_z3", proof_tier=TIER_REQUIRES_Z3))
                 tiers[key] = TIER_REQUIRES_Z3
     for (ename, fld), st in sorted(trans_state.items()):
         inv_name = f"transitions.{fld}"

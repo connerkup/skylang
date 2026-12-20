@@ -5,6 +5,7 @@ from decimal import Decimal
 from typing import Any, Dict, List, Optional, Tuple
 
 from skylang.loom.ast.nodes import (
+    ArrayAccess,
     AssignmentStatement,
     BinaryExpr,
     CallExpr,
@@ -14,6 +15,7 @@ from skylang.loom.ast.nodes import (
     Expression,
     FieldExpr,
     ForStatement,
+    IfExpr,
     IfStatement,
     LetStatement,
     LiteralExpr,
@@ -25,6 +27,7 @@ from skylang.loom.ast.nodes import (
     PrincipalDecl,
     WhileStatement,
     Program,
+    QuantifierExpr,
     QueryDecl,
     RecordDecl,
     RefinementDecl,
@@ -74,6 +77,19 @@ def expression_to_source(expr: Expression) -> str:
     if isinstance(expr, CallExpr):
         args = ", ".join(expression_to_source(arg) for arg in expr.args)
         return f"{expr.function}({args})"
+    if isinstance(expr, ArrayAccess):
+        return f"{expression_to_source(expr.array)}[{expression_to_source(expr.index)}]"
+    if isinstance(expr, QuantifierExpr):
+        return (
+            f"{expr.kind}({expression_to_source(expr.collection)}, "
+            f"{expr.var_name} => {expression_to_source(expr.body)})"
+        )
+    if isinstance(expr, IfExpr):
+        return (
+            f"(if {expression_to_source(expr.condition)} then "
+            f"{expression_to_source(expr.then_expr)} else "
+            f"{expression_to_source(expr.else_expr)})"
+        )
     if isinstance(expr, MatchExpr):
         arms_src = ", ".join(f"... => {expression_to_source(a.body)}" for a in expr.arms)
         return f"match {expression_to_source(expr.expr)} {{ {arms_src} }}"
@@ -201,6 +217,28 @@ def _subst_expr(expr: Expression, env: Dict[str, Expression]) -> Expression:
             args=[_subst_expr(a, env) for a in expr.args],
             span=expr.span,
         )
+    if isinstance(expr, ArrayAccess):
+        return ArrayAccess(
+            array=_subst_expr(expr.array, env),
+            index=_subst_expr(expr.index, env),
+            span=expr.span,
+        )
+    if isinstance(expr, QuantifierExpr):
+        inner_env = {k: v for k, v in env.items() if k != expr.var_name}
+        return QuantifierExpr(
+            kind=expr.kind,
+            collection=_subst_expr(expr.collection, env),
+            var_name=expr.var_name,
+            body=_subst_expr(expr.body, inner_env),
+            span=expr.span,
+        )
+    if isinstance(expr, IfExpr):
+        return IfExpr(
+            condition=_subst_expr(expr.condition, env),
+            then_expr=_subst_expr(expr.then_expr, env),
+            else_expr=_subst_expr(expr.else_expr, env),
+            span=expr.span,
+        )
     if isinstance(expr, MatchExpr):
         return MatchExpr(
             expr=_subst_expr(expr.expr, env),
@@ -237,6 +275,27 @@ def inline_defs_in_program(program: Program) -> None:
                     left=_rewrite_expr(expr.left, depth),
                     op=expr.op,
                     right=_rewrite_expr(expr.right, depth),
+                    span=expr.span,
+                )
+            if isinstance(expr, ArrayAccess):
+                return ArrayAccess(
+                    array=_rewrite_expr(expr.array, depth),
+                    index=_rewrite_expr(expr.index, depth),
+                    span=expr.span,
+                )
+            if isinstance(expr, QuantifierExpr):
+                return QuantifierExpr(
+                    kind=expr.kind,
+                    collection=_rewrite_expr(expr.collection, depth),
+                    var_name=expr.var_name,
+                    body=_rewrite_expr(expr.body, depth),
+                    span=expr.span,
+                )
+            if isinstance(expr, IfExpr):
+                return IfExpr(
+                    condition=_rewrite_expr(expr.condition, depth),
+                    then_expr=_rewrite_expr(expr.then_expr, depth),
+                    else_expr=_rewrite_expr(expr.else_expr, depth),
                     span=expr.span,
                 )
             if isinstance(expr, MatchExpr):
@@ -305,6 +364,15 @@ def inline_defs_in_program(program: Program) -> None:
         for ent in sys_item.entities:
             for inv in ent.invariants:
                 inv.expression = _rewrite_expr(inv.expression)
+            for uq in getattr(ent, "uniques", []):
+                if getattr(uq, "where", None) is not None:
+                    uq.where = _rewrite_expr(uq.where)
+        for ref in getattr(sys_item, "refinements", []):
+            if ref.predicate is not None:
+                ref.predicate = _rewrite_expr(ref.predicate)
+        for ac in getattr(sys_item, "abstract_contracts", []):
+            ac.requires = [_rewrite_expr(e) for e in getattr(ac, "requires", [])]
+            ac.ensures = [_rewrite_expr(e) for e in getattr(ac, "ensures", [])]
         for pol in getattr(sys_item, "policies", []):
             pol.expression = _rewrite_expr(pol.expression)
         for rel in getattr(sys_item, "relations", []):
@@ -371,6 +439,13 @@ def _expression_type(
                     f"logical '!' requires Bool operand, got {operand_t}"
                 )
             return "Bool"
+        if expr.op == "-":
+            op_base = _resolve_base_type(operand_t, refinements)
+            if op_base not in NUMERIC_TYPES:
+                raise TransitionLoweringError(
+                    f"unary '-' requires numeric operand, got {operand_t}"
+                )
+            return op_base
         raise TransitionLoweringError(f"unsupported unary operator {expr.op!r}")
     if isinstance(expr, FieldExpr):
         if isinstance(expr.target, NameExpr) and expr.target.name in bindings:
@@ -458,6 +533,73 @@ def _expression_type(
             return "Bool"
         if expr.function in {"Duration.seconds", "Duration.minutes", "Duration.hours", "Duration.days"} and len(expr.args) == 1:
             return "Int"
+        if expr.function == "abs" and len(expr.args) == 1:
+            arg_t = _resolve_base_type(
+                _expression_type(
+                    expr.args[0], params, bindings, entities, enum_values, records, forge_sigs, principals, refinements, adts, allow_old=allow_old
+                ),
+                refinements,
+            )
+            if arg_t not in NUMERIC_TYPES:
+                raise TransitionLoweringError(f"abs() requires numeric operand, got {arg_t}")
+            return arg_t
+        if expr.function in {"min", "max"} and len(expr.args) == 2:
+            lt = _resolve_base_type(
+                _expression_type(
+                    expr.args[0], params, bindings, entities, enum_values, records, forge_sigs, principals, refinements, adts, allow_old=allow_old
+                ),
+                refinements,
+            )
+            rt = _resolve_base_type(
+                _expression_type(
+                    expr.args[1], params, bindings, entities, enum_values, records, forge_sigs, principals, refinements, adts, allow_old=allow_old
+                ),
+                refinements,
+            )
+            lt = _widen_zero(expr.args[0], lt, rt)
+            rt = _widen_zero(expr.args[1], rt, lt)
+            try:
+                comparison_operands(lt, rt)
+            except NumericDomainError as exc:
+                raise TransitionLoweringError(f"{expr.function}(): {exc}") from exc
+            if lt == rt:
+                return lt
+            return "Quantity" if "Quantity" in {lt, rt} else lt
+        if expr.function == "distinct":
+            if len(expr.args) < 2:
+                raise TransitionLoweringError("distinct() requires at least 2 arguments")
+            arg_types = [
+                _resolve_base_type(
+                    _expression_type(
+                        a, params, bindings, entities, enum_values, records, forge_sigs, principals, refinements, adts, allow_old=allow_old
+                    ),
+                    refinements,
+                )
+                for a in expr.args
+            ]
+            for i in range(len(arg_types)):
+                for j in range(i + 1, len(arg_types)):
+                    lt = _widen_zero(expr.args[i], arg_types[i], arg_types[j])
+                    rt = _widen_zero(expr.args[j], arg_types[j], arg_types[i])
+                    if {lt, rt} <= NUMERIC_TYPES:
+                        try:
+                            comparison_operands(lt, rt)
+                        except NumericDomainError as exc:
+                            raise TransitionLoweringError(
+                                f"distinct(): {exc}"
+                            ) from exc
+                    elif (
+                        (_unwrap_ref(lt) is not None and rt == "UUID")
+                        or (_unwrap_ref(rt) is not None and lt == "UUID")
+                        or (_unwrap_ref(lt) is not None and _unwrap_ref(rt) is not None and lt == rt)
+                        or (_unwrap_optional(lt) is not None and _unwrap_optional(rt) is not None and (lt == rt or "Optional<None>" in {lt, rt}))
+                    ):
+                        pass
+                    elif lt != rt:
+                        raise TransitionLoweringError(
+                            f"distinct(): cannot compare {lt} and {rt}"
+                        )
+            return "Bool"
         if adts:
             for adt in adts.values():
                 for v in adt.variants:
@@ -510,6 +652,76 @@ def _expression_type(
         if expr.function.endswith((".is_none", ".is_some", ".unwrap", ".unwrap_or", ".len", ".length")):
             hint = "; hint: use Loom property access (.isNone, .isSome, .unwrap, .length), unwrapOr(opt, default), or str.len(s)"
         raise TransitionLoweringError(f"unsupported expression call {expr.function}{hint}")
+    if isinstance(expr, ArrayAccess):
+        arr_t = _expression_type(
+            expr.array, params, bindings, entities, enum_values, records, forge_sigs, principals, refinements, adts, allow_old=allow_old
+        )
+        list_info = _unwrap_list(arr_t)
+        if list_info is None:
+            raise TransitionLoweringError(f"cannot index non-List type {arr_t}")
+        idx_t = _resolve_base_type(
+            _expression_type(
+                expr.index, params, bindings, entities, enum_values, records, forge_sigs, principals, refinements, adts, allow_old=allow_old
+            ),
+            refinements,
+        )
+        if idx_t not in {"Int", "Quantity"}:
+            raise TransitionLoweringError(f"list index must be Int or Quantity, got {idx_t}")
+        return list_info[0]
+    if isinstance(expr, QuantifierExpr):
+        coll_t = _expression_type(
+            expr.collection, params, bindings, entities, enum_values, records, forge_sigs, principals, refinements, adts, allow_old=allow_old
+        )
+        list_info = _unwrap_list(coll_t)
+        if list_info is None:
+            raise TransitionLoweringError(f"{expr.kind}() requires a bounded List<T, N>, got {coll_t}")
+        elem_t = list_info[0]
+        sub_params = {**params, expr.var_name: elem_t}
+        sub_bindings = {**bindings, expr.var_name: elem_t} if elem_t in entities else dict(bindings)
+        body_t = _resolve_base_type(
+            _expression_type(
+                expr.body, sub_params, sub_bindings, entities, enum_values, records, forge_sigs, principals, refinements, adts, allow_old=allow_old
+            ),
+            refinements,
+        )
+        if expr.kind in {"forall", "exists"}:
+            if body_t != "Bool":
+                raise TransitionLoweringError(f"{expr.kind}() body must be Bool, got {body_t}")
+            return "Bool"
+        if expr.kind == "count":
+            if body_t != "Bool":
+                raise TransitionLoweringError(f"count() body must be Bool, got {body_t}")
+            return "Int"
+        if expr.kind == "sum":
+            if body_t not in {"Int", "Quantity", "Currency"}:
+                raise TransitionLoweringError(f"sum() body must be numeric, got {body_t}")
+            return body_t
+        raise TransitionLoweringError(f"unsupported quantifier {expr.kind!r}")
+    if isinstance(expr, IfExpr):
+        cond_t = _expression_type(
+            expr.condition, params, bindings, entities, enum_values, records, forge_sigs, principals, refinements, adts, allow_old=allow_old
+        )
+        if cond_t != "Bool":
+            raise TransitionLoweringError(f"if-expression condition must be Bool, got {cond_t}")
+        then_t = _expression_type(
+            expr.then_expr, params, bindings, entities, enum_values, records, forge_sigs, principals, refinements, adts, allow_old=allow_old
+        )
+        else_t = _expression_type(
+            expr.else_expr, params, bindings, entities, enum_values, records, forge_sigs, principals, refinements, adts, allow_old=allow_old
+        )
+        then_w = _widen_zero(expr.then_expr, _resolve_base_type(then_t, refinements), _resolve_base_type(else_t, refinements))
+        else_w = _widen_zero(expr.else_expr, _resolve_base_type(else_t, refinements), _resolve_base_type(then_t, refinements))
+        if then_w == "Optional<None>" and _unwrap_optional(else_w) is not None:
+            return else_w
+        if else_w == "Optional<None>" and _unwrap_optional(then_w) is not None:
+            return then_w
+        if {then_w, else_w} <= {"Int", "Quantity"}:
+            return "Quantity" if "Quantity" in {then_w, else_w} else "Int"
+        if then_w != else_w:
+            raise TransitionLoweringError(
+                f"if-expression branches have incompatible types: {then_t} vs {else_t}"
+            )
+        return then_w
     if isinstance(expr, MatchExpr):
         if not expr.arms:
             raise TransitionLoweringError("empty match expression")
@@ -541,7 +753,7 @@ def _expression_type(
         right = _expression_type(
             expr.right, params, bindings, entities, enum_values, records, forge_sigs, principals, refinements, allow_old=allow_old
         )
-        if expr.op in {"&&", "||"}:
+        if expr.op in {"&&", "||", "==>"}:
             if left != "Bool" or right != "Bool":
                 raise TransitionLoweringError(
                     f"operator {expr.op!r} requires Bool operands, got {left} and {right}"
@@ -576,7 +788,7 @@ def _expression_type(
                         f"cannot compare {left} and {right}"
                     )
                 return "Bool"
-            if expr.op in {"+", "-", "*", "/"}:
+            if expr.op in {"+", "-", "*", "/", "%"}:
                 return arithmetic_result(expr.op, left, right)
         except NumericDomainError as exc:
             raise TransitionLoweringError(
@@ -747,6 +959,16 @@ def _collect_expr_names(expr: Expression) -> set[str]:
         return _collect_expr_names(expr.target)
     if isinstance(expr, BinaryExpr):
         return _collect_expr_names(expr.left) | _collect_expr_names(expr.right)
+    if isinstance(expr, ArrayAccess):
+        return _collect_expr_names(expr.array) | _collect_expr_names(expr.index)
+    if isinstance(expr, QuantifierExpr):
+        return _collect_expr_names(expr.collection) | (_collect_expr_names(expr.body) - {expr.var_name})
+    if isinstance(expr, IfExpr):
+        return (
+            _collect_expr_names(expr.condition)
+            | _collect_expr_names(expr.then_expr)
+            | _collect_expr_names(expr.else_expr)
+        )
     if isinstance(expr, CallExpr):
         out: set[str] = set()
         for a in expr.args:

@@ -96,6 +96,7 @@ from skylang.loom.verify.symbolic import (
     SymbolicUnsupported,
     Z3List,
     Z3Optional,
+    _sym_equal,
     coerce_optional,
     invariant_expr,
     ite_sym,
@@ -645,6 +646,7 @@ def _verify_program_impl(
         construct_guards: Dict[str, List[Any]] = {}
         constructed: set[str] = set()
         ret_state: Dict[str, Any] = {"has_returned": z3.BoolVal(False), "value": None}
+        executed_wheres: List[Tuple[WhereStatement, Any, Optional[z3.BoolRef], Dict[str, Any], Dict[str, str], Dict[str, Dict[str, Any]]]] = []
         # Side conditions are discharged against the premises in force where the
         # expression appears, so a later guard cannot retroactively justify
         # arithmetic that already happened.
@@ -1413,6 +1415,16 @@ def _verify_program_impl(
                                         scope,
                                     )
                                 )
+                    executed_wheres.append(
+                        (
+                            operation,
+                            w_val,
+                            guard,
+                            dict(cur_names),
+                            dict(cur_types),
+                            {k: dict(v) for k, v in cur_fields.items()},
+                        )
+                    )
                 elif isinstance(operation, LookupStatement):
                     key_val = collect(
                         operation.key,
@@ -1537,6 +1549,29 @@ def _verify_program_impl(
                     premises.append(inv_f)
                     tracked_premises.append((f"pre_invariant:{entity.name}.{invariant.name}", inv_f))
 
+            # PK -> Row functional congruence: two lookups of the same entity with equal primary
+            # keys must observe identical pre-state field values.
+            for i in range(len(read_lookups)):
+                b1, e1 = read_lookups[i]
+                if "id" not in pre_fields.get(b1, {}):
+                    continue
+                for j in range(i + 1, len(read_lookups)):
+                    b2, e2 = read_lookups[j]
+                    if e1 != e2 or "id" not in pre_fields.get(b2, {}):
+                        continue
+                    eq_fields = [
+                        _sym_equal(pre_fields[b1][fname], pre_fields[b2][fname])
+                        for fname in pre_fields[b1]
+                        if fname != "id" and fname in pre_fields[b2]
+                    ]
+                    if eq_fields:
+                        cong_f = z3.Implies(
+                            pre_fields[b1]["id"] == pre_fields[b2]["id"],
+                            z3.And(*eq_fields),
+                        )
+                        premises.append(cong_f)
+                        tracked_premises.append((f"pk_congruence:{b1}={b2}", cong_f))
+
             for read_b, read_ent_name in read_lookups:
                 for rel in relations_by_entity.get(read_ent_name, []):
                     if getattr(rel, "scope", None) is not None:
@@ -1582,6 +1617,25 @@ def _verify_program_impl(
                 live_types["result"] = transition.return_type
                 if isinstance(ret_state["value"], dict):
                     fields["result"] = ret_state["value"]
+
+            # Universal co-mutation non-aliasing premise: matches the emitted runtime's
+            # HTTP 409 ALIASED_ROW_MUTATION check across all same-entity lookup bindings.
+            for i in range(len(read_lookups)):
+                b1, e1 = read_lookups[i]
+                if b1 not in changed or "id" not in pre_fields.get(b1, {}):
+                    continue
+                for j in range(i + 1, len(read_lookups)):
+                    b2, e2 = read_lookups[j]
+                    if e1 != e2 or b2 not in changed or "id" not in pre_fields.get(b2, {}):
+                        continue
+                    w1 = z3.Or(*write_guards.get(b1, [z3.BoolVal(True)]))
+                    w2 = z3.Or(*write_guards.get(b2, [z3.BoolVal(True)]))
+                    distinct_f = z3.Implies(
+                        z3.And(w1, w2),
+                        pre_fields[b1]["id"] != pre_fields[b2]["id"],
+                    )
+                    premises.append(distinct_f)
+                    tracked_premises.append((f"distinct_mut:{b1}!={b2}", distinct_f))
 
             read_or_create = [(b, e, "read", None) for b, e in read_lookups]
             read_or_create.extend(
@@ -1768,6 +1822,8 @@ def _verify_program_impl(
             entity = entities[transition.bindings[binding]]
             for invariant in entity.invariants:
                 sc = getattr(invariant, "scope", None)
+                if sc == "pairwise":
+                    continue
                 if sc == "create" and binding not in constructed:
                     continue
                 if sc == "update" and (binding not in changed or binding not in pre_fields):
@@ -1818,6 +1874,221 @@ def _verify_program_impl(
                         )
                     )
                     report.passed = False
+
+        # --- Pairwise Entity Invariants & Partial Unique Indexes -------------
+        def _pw_sym_eq(a: Any, b: Any) -> z3.BoolRef:
+            if isinstance(a, Z3Optional) and isinstance(b, Z3Optional):
+                return z3.And(a.is_some == b.is_some, z3.Implies(a.is_some, _pw_sym_eq(a.value, b.value)))
+            if isinstance(a, dict) and isinstance(b, dict):
+                common = set(a.keys()) & set(b.keys())
+                return z3.And(*[_pw_sym_eq(a[k], b[k]) for k in sorted(common)]) if common else z3.BoolVal(True)
+            if isinstance(a, Z3List) and isinstance(b, Z3List):
+                n = min(len(a.elements), len(b.elements))
+                return z3.And(
+                    a.length == b.length,
+                    *[z3.Implies(k < a.length, _pw_sym_eq(a.elements[k], b.elements[k])) for k in range(n)],
+                )
+            return a == b
+
+        def _pw_eval_inv(inv_expr: Any, va: str, vb: str, row_a: Dict[str, Any], row_b: Dict[str, Any]) -> z3.BoolRef:
+            p_names = dict(names)
+            p_names[va] = row_a
+            p_names[vb] = row_b
+            p_fields = dict(fields)
+            p_fields[va] = row_a
+            p_fields[vb] = row_b
+            return z3_expr(
+                inv_expr,
+                p_names,
+                p_fields,
+                enum_values,
+                fresh,
+                side=None,
+                forge_sigs=forge_sigs,
+                records=records,
+                adts=adts,
+            )
+
+        def _pw_eval_uq(uq_fields: List[str], uq_where: Any, row_a: Dict[str, Any], row_b: Dict[str, Any]) -> z3.BoolRef:
+            wa_names = {**names, **row_a, "row": row_a}
+            wb_names = {**names, **row_b, "row": row_b}
+            where_a = z3_expr(uq_where, wa_names, {**fields, "row": row_a}, enum_values, fresh, side=None, forge_sigs=forge_sigs, records=records, adts=adts)
+            where_b = z3_expr(uq_where, wb_names, {**fields, "row": row_b}, enum_values, fresh, side=None, forge_sigs=forge_sigs, records=records, adts=adts)
+            cols_eq = z3.And(*[_pw_sym_eq(row_a[fn], row_b[fn]) for fn in uq_fields])
+            return z3.Implies(z3.And(where_a, where_b), z3.Not(cols_eq))
+
+        for binding in sorted(changed | constructed):
+            entity = entities[transition.bindings[binding]]
+            pw_invs = [
+                inv
+                for inv in entity.invariants
+                if getattr(inv, "scope", None) == "pairwise" and getattr(inv, "pairwise_vars", None)
+            ]
+            partial_uqs = [
+                uq for uq in getattr(entity, "uniques", []) if getattr(uq, "where", None) is not None
+            ]
+            if not pw_invs and not partial_uqs:
+                continue
+            try:
+                sib_map: Dict[str, Any] = {}
+                sib_prems: List[z3.BoolRef] = []
+                for fld in entity.fields:
+                    sym, _fr, fprems = symbolic_alloc(
+                        f"sib_{binding}_{fld.name}",
+                        fld.type_name,
+                        records=records,
+                        principals=principals,
+                        entities=entities,
+                        refinements=refinements,
+                        adts=adts,
+                        type_args=fld.type_args,
+                    )
+                    sib_map[fld.name] = sym
+                    sib_prems.extend(fprems)
+                for inv in entity.invariants:
+                    if getattr(inv, "scope", None) is not None:
+                        continue
+                    sib_inv = z3_expr(
+                        inv.expression,
+                        {**names, **sib_map, "row": sib_map},
+                        {**fields, "row": sib_map},
+                        enum_values,
+                        fresh,
+                        side=None,
+                        forge_sigs=forge_sigs,
+                        records=records,
+                        adts=adts,
+                    )
+                    sib_prems.append(sib_inv)
+                if "id" in sib_map:
+                    if binding in pre_fields and "id" in pre_fields[binding]:
+                        sib_prems.append(sib_map["id"] != pre_fields[binding]["id"])
+                    if "id" in fields[binding]:
+                        sib_prems.append(sib_map["id"] != fields[binding]["id"])
+                    for other_b, other_ent in read_lookups:
+                        if other_b == binding or other_ent != entity.name:
+                            continue
+                        if other_b in changed:
+                            sib_prems.append(sib_map["id"] != pre_fields[other_b]["id"])
+                        else:
+                            eq_fields = [_pw_sym_eq(sib_map[fn], pre_fields[other_b][fn]) for fn in sib_map if fn in pre_fields[other_b]]
+                            if eq_fields:
+                                sib_prems.append(z3.Implies(sib_map["id"] == pre_fields[other_b]["id"], z3.And(*eq_fields)))
+                for w_op, w_val, w_guard, w_names, _w_types, w_fields in executed_wheres:
+                    if w_op.entity != entity.name:
+                        continue
+                    pw_w_names = dict(w_names)
+                    pw_w_names[w_op.row_var] = sib_map
+                    pw_w_fields = dict(w_fields)
+                    pw_w_fields[w_op.row_var] = sib_map
+                    pred_on_sib = z3_expr(
+                        w_op.predicate,
+                        pw_w_names,
+                        pw_w_fields,
+                        enum_values,
+                        fresh,
+                        side=None,
+                        forge_sigs=forge_sigs,
+                        records=records,
+                        adts=adts,
+                    )
+                    elem_matches = [
+                        z3.And(
+                            k < w_val.length,
+                            *[_pw_sym_eq(sib_map[fn], w_val.elements[k][fn]) for fn in sib_map if isinstance(w_val.elements[k], dict) and fn in w_val.elements[k]],
+                        )
+                        for k in range(w_val.bound)
+                    ]
+                    in_returned = z3.Or(*elem_matches) if elem_matches else z3.BoolVal(False)
+                    guard_clause = w_guard if w_guard is not None else z3.BoolVal(True)
+                    sib_prems.append(
+                        z3.Implies(
+                            z3.And(guard_clause, w_val.length < w_op.limit, pred_on_sib),
+                            in_returned,
+                        )
+                    )
+                co_writes = [
+                    b2
+                    for b2 in sorted(changed | constructed)
+                    if b2 != binding and transition.bindings.get(b2) == entity.name
+                ]
+                all_prems = premises + sib_prems
+                for inv in pw_invs:
+                    va, vb = inv.pairwise_vars
+                    conj = [
+                        _pw_eval_inv(inv.expression, va, vb, fields[binding], sib_map),
+                        _pw_eval_inv(inv.expression, va, vb, sib_map, fields[binding]),
+                    ]
+                    for b2 in co_writes:
+                        cow_f = _pw_eval_inv(inv.expression, va, vb, fields[binding], fields[b2])
+                        if "id" in fields[binding] and "id" in fields[b2]:
+                            conj.append(z3.Implies(fields[binding]["id"] != fields[b2]["id"], cow_f))
+                        else:
+                            conj.append(cow_f)
+                    status, counterexample = _discharge(all_prems, z3.And(*conj))
+                    if status != "unsat":
+                        report.passed = False
+                    report.obligations.append(
+                        Obligation(
+                            contract=transition.contract,
+                            entity=entity.name,
+                            invariant=inv.name,
+                            formula=f"pairwise ({va}, {vb}): {expression_to_source(inv.expression)}",
+                            status=status,
+                            counterexample=counterexample,
+                            proof_tier=TIER_Z3_ORACLE,
+                        )
+                    )
+                for uq in partial_uqs:
+                    uq_name = f"unique_{'_'.join(uq.fields)}_where"
+                    conj = [_pw_eval_uq(uq.fields, uq.where, fields[binding], sib_map)]
+                    for b2 in co_writes:
+                        cow_f = _pw_eval_uq(uq.fields, uq.where, fields[binding], fields[b2])
+                        if "id" in fields[binding] and "id" in fields[b2]:
+                            conj.append(z3.Implies(fields[binding]["id"] != fields[b2]["id"], cow_f))
+                        else:
+                            conj.append(cow_f)
+                    status, counterexample = _discharge(all_prems, z3.And(*conj))
+                    if status != "unsat":
+                        report.passed = False
+                    report.obligations.append(
+                        Obligation(
+                            contract=transition.contract,
+                            entity=entity.name,
+                            invariant=uq_name,
+                            formula=f"unique ({', '.join(uq.fields)}) where {expression_to_source(uq.where)}",
+                            status=status,
+                            counterexample=counterexample,
+                            proof_tier=TIER_Z3_ORACLE,
+                        )
+                    )
+            except (
+                SymbolicUnsupported,
+                ValueError,
+                TypeError,
+                z3.Z3Exception,
+            ) as exc:
+                for inv in pw_invs:
+                    report.obligations.append(
+                        Obligation(
+                            contract=transition.contract,
+                            entity=entity.name,
+                            invariant=inv.name,
+                            formula=str(exc),
+                            status="unsupported",
+                        )
+                    )
+                for uq in partial_uqs:
+                    report.obligations.append(
+                        Obligation(
+                            contract=transition.contract,
+                            entity=entity.name,
+                            invariant=f"unique_{'_'.join(uq.fields)}_where",
+                            formula=str(exc),
+                            status="unsupported",
+                        )
+                    )
+                report.passed = False
 
         # --- Lifecycle Enum Transitions Proofs -------------------------------
         for binding in sorted(changed):

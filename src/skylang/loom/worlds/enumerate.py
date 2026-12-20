@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Optional
 import z3
 
 from skylang.loom.ast.nodes import Program, System
-from skylang.loom.ir.transition import lower_program
+from skylang.loom.ir.transition import inline_defs_in_program, lower_program
 from skylang.loom.verify.smt import _Z3_LOCK
 from skylang.loom.verify.symbolic import (
     SymbolicUnsupported,
@@ -135,6 +135,10 @@ def _enumerate_system_worlds_impl(
     system_name: Optional[str] = None,
     max_worlds: int = 8,
 ) -> WorldEnumerationReport:
+    import copy
+
+    program = copy.deepcopy(program)
+    inline_defs_in_program(program)
     sys0: System = (
         next((s for s in program.systems if s.name == system_name), program.systems[0])
         if system_name
@@ -165,6 +169,8 @@ def _enumerate_system_worlds_impl(
                 esyms[f.name] = sym
                 prems.extend(fprems)
             for inv in ent.invariants:
+                if getattr(inv, "scope", None) == "pairwise":
+                    continue
                 prems.append(invariant_expr(inv.expression, ent.name, {}, {ent.name: esyms}, all_enums, {}))
             tracked: Dict[str, z3.ExprRef] = {}
             for fn, sv in esyms.items():
