@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Sort same-table top-level row locks by deduplicated runtime key order in the emitted TypeScript runtime to prevent PostgreSQL `40P01` deadlocks under bidirectional concurrent updates (#35).
 - Propagate `Enum(...)` `type_args` domain axioms across Z3 verification, world enumeration, and refinement checking; bind `actor` and `row` types inside update-policy scopes; and print failed obligations and counterexamples in `skylang check` output (#29).
+- Emitted `requirePrincipalMiddleware` in `auth.ts` now falls back to RFC 7519 `claims.sub` when a Loom `principal` declares `id`, the JWT omits `id`, and no explicit `sub` field is declared; explicit invalid `id` claims still fail closed with `401` (#40).
 - Stage 1 trials accept standard dependency and build artifacts in agent workspaces, preserve partial timeout transcripts, and record the Phase 1 database seed as setup metadata. The neutral SkyLang primer covers the Loom syntax and generated service runtime used by both phases.
 - Require Loom contracts to finalize constructed and looked-up rows before saving and reject repeat saves of a binding. The Rust frontend checks every binding in a multi-argument save, and the browser runtime persists each one.
 - Check Loom creation policies against final row values before commit, and apply state-machine transitions only to looked-up rows.
