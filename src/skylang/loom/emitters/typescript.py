@@ -157,6 +157,17 @@ def _ts_expr(
         if expr.function in {"Duration.seconds", "Duration.minutes", "Duration.hours", "Duration.days"} and len(expr.args) == 1:
             mult = {"Duration.seconds": 1000, "Duration.minutes": 60000, "Duration.hours": 3600000, "Duration.days": 86400000}[expr.function]
             return f"(({_ts_expr(expr.args[0], bindings, enums, name_map, fabric_names, adts)}) * {mult})"
+        if expr.function == "distinct" and len(expr.args) >= 2:
+            rendered = [_ts_expr(a, bindings, enums, name_map, fabric_names, adts) for a in expr.args]
+            if len(rendered) == 2:
+                return f"({rendered[0]} !== {rendered[1]})"
+            params_d = ", ".join(f"_d{i}: any" for i in range(len(rendered)))
+            checks_d = " && ".join(
+                f"(_d{i} !== _d{j})"
+                for i in range(len(rendered))
+                for j in range(i + 1, len(rendered))
+            )
+            return f"(({params_d}) => ({checks_d}))({', '.join(rendered)})"
         if expr.function == "some" and len(expr.args) == 1:
             return _ts_expr(expr.args[0], bindings, enums, name_map, fabric_names, adts)
         if expr.function == "unwrapOr" and len(expr.args) == 2:
@@ -767,6 +778,18 @@ def _emit_router_body(
     mutated_bindings = {w.binding for w in selected.writes}
     emitted_early_lookups: set[str] = set()
     early_lock_lines: list[str] = []
+    # Track mutated lookup bindings per table across ALL lookups (early + dependent) so
+    # dependent lookups like `b = Db.get(Account, a.peerId)` also fail closed with
+    # HTTP 409 ALIASED_ROW_MUTATION when both bindings resolve to the same primary key.
+    all_mutated_by_table: dict[str, list[str]] = {}
+    if not is_query:
+        for r_acc in selected.reads:
+            if r_acc.field == "__where__" or r_acc.binding not in mutated_bindings:
+                continue
+            t_name = _table(r_acc.entity)
+            if r_acc.binding not in all_mutated_by_table.setdefault(t_name, []):
+                all_mutated_by_table[t_name].append(r_acc.binding)
+    early_checked_tables: set[str] = set()
     if not is_query and len(selected.lock_order) > 1:
         lock_summary = ", ".join(f"{t}({b})" for t, b, _k in selected.lock_order)
         early_lock_lines.append(f"    // Canonical lock order: [{lock_summary}]")
@@ -825,6 +848,8 @@ def _emit_router_body(
                     early_lock_lines.append(
                         f'    if ({nk0} === {nk1}) throw new HttpError(409, "ALIASED_ROW_MUTATION");'
                     )
+                    if len(all_mutated_by_table.get(tbl_name, [])) == len(group_mutated):
+                        early_checked_tables.add(tbl_name)
                 early_lock_lines.extend(
                     [
                         f"    let {op0.binding}: any;",
@@ -865,6 +890,8 @@ def _emit_router_body(
                             "    }",
                         ]
                     )
+                    if len(all_mutated_by_table.get(tbl_name, [])) == len(mut_norm_vars):
+                        early_checked_tables.add(tbl_name)
                 orig_var = f"_origKeys_{tbl_name}"
                 map_var = f"_lockedRows_{tbl_name}"
                 early_lock_lines.append(f"    const {orig_var} = new Map<any, any>();")
@@ -902,6 +929,24 @@ def _emit_router_body(
                             f"    {fn_name}({op.binding}, {_ts_columns(cols)});"
                         )
 
+    universal_alias_tables: set[str] = {
+        tbl
+        for tbl, bnames in all_mutated_by_table.items()
+        if len(bnames) >= 2 and tbl not in early_checked_tables
+    }
+    def _pk_norm_for_entity(entity_name: str, id_js: str) -> str:
+        ent_obj = entities_map.get(entity_name)
+        id_field = next((f for f in ent_obj.fields if f.name == "id"), None) if ent_obj else None
+        id_type = id_field.type_name if id_field else "String"
+        if id_type == "UUID" or (id_type.startswith("Ref<") and id_type.endswith(">")):
+            return f"String({id_js}).toLowerCase()"
+        if id_type in {"Int", "Quantity", "Currency", "Timestamp"}:
+            return f"Number({id_js})"
+        return f"String({id_js})"
+
+    for _utbl in sorted(universal_alias_tables):
+        operation_lines.append(f"    const _seenMutPk_{_utbl} = new Set<any>();")
+
     early_locks_flushed = False
 
     def emit_ops(ops: list[Statement], indent: int = 4) -> None:
@@ -912,6 +957,16 @@ def _emit_router_body(
                 if operation.binding in emitted_early_lookups:
                     if not early_locks_flushed:
                         operation_lines.extend(early_lock_lines)
+                        for _eb in sorted(emitted_early_lookups):
+                            if _eb in mutated_bindings:
+                                _e_ent = selected.bindings.get(_eb, "")
+                                _e_tbl = _table(_e_ent)
+                                if _e_tbl in universal_alias_tables:
+                                    _epk = _pk_norm_for_entity(_e_ent, f"{_eb}.id")
+                                    operation_lines.append(
+                                        f'    if (_seenMutPk_{_e_tbl}.has({_epk})) throw new HttpError(409, "ALIASED_ROW_MUTATION");'
+                                    )
+                                    operation_lines.append(f"    _seenMutPk_{_e_tbl}.add({_epk});")
                         early_locks_flushed = True
                     continue
                 lock_suffix = "" if is_query else ".forUpdate()"
@@ -932,6 +987,13 @@ def _emit_router_body(
                         operation_lines.append(
                             f"{pad}{fn_name}({operation.binding}, {_ts_columns(cols)});"
                         )
+                _ltbl = _table(operation.entity)
+                if not is_query and operation.binding in mutated_bindings and _ltbl in universal_alias_tables:
+                    _lpk = _pk_norm_for_entity(operation.entity, f"{operation.binding}.id")
+                    operation_lines.append(
+                        f'{pad}if (_seenMutPk_{_ltbl}.has({_lpk})) throw new HttpError(409, "ALIASED_ROW_MUTATION");'
+                    )
+                    operation_lines.append(f"{pad}_seenMutPk_{_ltbl}.add({_lpk});")
             elif isinstance(operation, WhereStatement):
                 filters = "".join(
                     _emit_where_filters(
@@ -1272,6 +1334,17 @@ def _ts_seam_expr(
     if isinstance(expr, CallExpr):
         if expr.function == "UUID.generate":
             return "randomUUID()"
+        if expr.function == "distinct" and len(expr.args) >= 2:
+            rendered = [_ts_seam_expr(a, member_vars, locals_set, fabric_names, adts) for a in expr.args]
+            if len(rendered) == 2:
+                return f"({rendered[0]} !== {rendered[1]})"
+            params_d = ", ".join(f"_d{i}: any" for i in range(len(rendered)))
+            checks_d = " && ".join(
+                f"(_d{i} !== _d{j})"
+                for i in range(len(rendered))
+                for j in range(i + 1, len(rendered))
+            )
+            return f"(({params_d}) => ({checks_d}))({', '.join(rendered)})"
         if adts:
             for adt in adts.values():
                 vdef = next((v for v in adt.variants if v.name == expr.function), None)
