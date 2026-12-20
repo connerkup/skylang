@@ -1963,6 +1963,12 @@ def _verify_program_impl(
                 if "id" in sib_map:
                     if binding in pre_fields and "id" in pre_fields[binding]:
                         sib_prems.append(sib_map["id"] != pre_fields[binding]["id"])
+                        for inv in pw_invs:
+                            va, vb = inv.pairwise_vars
+                            sib_prems.append(_pw_eval_inv(inv.expression, va, vb, pre_fields[binding], sib_map))
+                            sib_prems.append(_pw_eval_inv(inv.expression, va, vb, sib_map, pre_fields[binding]))
+                        for uq in partial_uqs:
+                            sib_prems.append(_pw_eval_uq(uq.fields, uq.where, pre_fields[binding], sib_map))
                     if "id" in fields[binding]:
                         sib_prems.append(sib_map["id"] != fields[binding]["id"])
                     for other_b, other_ent in read_lookups:

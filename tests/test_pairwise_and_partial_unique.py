@@ -235,3 +235,60 @@ main().catch((e) => { console.error(e); process.exit(1); });
         assert json.loads(proc.stdout.strip().splitlines()[-1]) == {"ok": True}
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
+
+
+def test_pairwise_update_uses_prestate_induction_for_unchanged_partial_unique():
+    spec = """system InductiveDemo {
+  entity Reservation {
+    id: UUID
+    tenantId: UUID
+    workloadKey: String
+    startSlot: Int
+    endSlot: Int
+    status: Enum(Active, Inactive)
+    unique (tenantId, workloadKey) where status == Active
+    invariant ValidWindow: startSlot >= 0 && endSlot > startSlot && endSlot <= 1000
+    invariant NoOverlap pairwise (a, b): (a.tenantId == b.tenantId && a.status == Active && b.status == Active) ==> (a.endSlot <= b.startSlot || b.endSlot <= a.startSlot)
+  }
+  store Db: Relational<Reservation>
+
+  contract Reschedule(reservationId: UUID, newStart: Int, newEnd: Int) {
+    guarantee: Atomic
+    onExecute {
+      res = Db.get(Reservation, reservationId) else reject("NF")
+      ensure res.status == Active else reject("NOT_ACTIVE")
+      ensure newStart >= 0 && newEnd > newStart && newEnd <= 1000 else reject("BAD_WINDOW")
+      conflicts = Db.where(Reservation, r => r.id != reservationId && r.tenantId == res.tenantId && r.status == Active && r.startSlot < newEnd && newStart < r.endSlot, limit: 4)
+      ensure conflicts.length == 0 else reject("OVERLAP")
+      res.startSlot = newStart
+      res.endSlot = newEnd
+      Db.save(res)
+    }
+  }
+}
+"""
+    res = compile_source(spec, run_surfaces=False, use_cache=False)
+    assert not res.halted, (
+        res.diagnostics,
+        [(o.contract, o.entity, o.invariant, o.status, o.counterexample) for o in res.verify.obligations if o.status != "unsat"],
+    )
+    assert any(o.contract == "Reschedule" and o.invariant == "unique_tenantId_workloadKey_where" and o.status == "unsat" for o in res.verify.obligations)
+    assert any(o.contract == "Reschedule" and o.invariant == "NoOverlap" and o.status == "unsat" for o in res.verify.obligations)
+
+    # Activating an Inactive row without a Db.where uniqueness check MUST still fail closed!
+    activate_spec = spec.rstrip()[:-1] + """
+  contract Activate(reservationId: UUID) {
+    guarantee: Atomic
+    onExecute {
+      res = Db.get(Reservation, reservationId) else reject("NF")
+      conflicts = Db.where(Reservation, r => r.id != reservationId && r.tenantId == res.tenantId && r.status == Active && r.startSlot < res.endSlot && res.startSlot < r.endSlot, limit: 4)
+      ensure conflicts.length == 0 else reject("OVERLAP")
+      res.status = Active
+      Db.save(res)
+    }
+  }
+}
+"""
+    r_bad = compile_source(activate_spec, run_surfaces=False, use_cache=False)
+    assert r_bad.halted is True
+    assert any(o.contract == "Activate" and o.invariant == "unique_tenantId_workloadKey_where" and o.status == "sat" for o in r_bad.verify.obligations)
