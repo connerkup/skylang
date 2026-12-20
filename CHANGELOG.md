@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - R2 core audit: standalone server imports no longer require migration files; scoped update policies agree across compiler/checkers; Contract IR v1.5 versions Loom v1.4 scopes and ensures; browser runtime uses pre-state snapshots and scoped policies/invariants.
 
 ### Added
+- Standardized `skylang.repair.v1` JSON repair payloads (`"repair"` key across `check --json`, `compile --json`, `build --json`, `collapse --json`, and `merge`) with exact Core/Pythonic source spans, extracted hints, Z3 counterexamples, and parsed `unsat_core` arrays, plus zero-dependency stdlib MCP guardrail server `skylang mcp` (`docs/AGENT_REPAIR_AND_MCP.md`, #10).
 - Frontier multi-module evolution, semantic merge, synthetic scale generator, and concurrency benchmark suites (ClearLedger-Amend, ClearLedger-Merge, ScaleGen, ClearLedger-Trapdoor, and ClearLedger-Crucible) (#31).
 - Multi-arm sequential drift and adversarial Stage 0 benchmark suites (ClearLedger-10, VaultCore-18, VaultCore-Guardrails, and LeaseMesh) (#30).
 - Stage 1 subscription CLI pilots for Codex, Claude Code, and Antigravity, with external per-arm toolchains, transcript contamination checks, and separate isolation-tier reports (#26).

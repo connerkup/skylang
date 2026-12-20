@@ -25,7 +25,11 @@ def _cmd_compile(args: argparse.Namespace) -> int:
     )
     write_artifacts(result, args.out)
     if args.json:
-        print(json.dumps(result.as_dict(), indent=2))
+        from skylang.repair import build_check_repair
+
+        payload = result.as_dict()
+        payload["repair"] = build_check_repair(result, target=args.source)
+        print(json.dumps(payload, indent=2))
     else:
         hints = result.dof
         print(
@@ -161,7 +165,11 @@ def _cmd_merge(args: argparse.Namespace) -> int:
             "theirs": _sha256(args.theirs),
         },
     )
-    print(json.dumps(document.to_dict(), indent=2))
+    from skylang.repair import build_merge_repair
+
+    payload = document.to_dict()
+    payload["repair"] = build_merge_repair(result)
+    print(json.dumps(payload, indent=2))
     if result.verdict == MergeVerdict.NON_ADJUDICABLE:
         return 2
     if result.verdict == MergeVerdict.EXCLUSIVE:
@@ -191,11 +199,20 @@ def _cmd_check(args: argparse.Namespace) -> int:
         ref_rep = verify_refinement(spec_prog, loaded.program)
 
     if args.json:
+        from skylang.repair import build_check_repair
+
         payload = res.as_dict()
         if rep is not None:
             payload["lock_diff"] = rep.as_dict()
         if ref_rep is not None:
             payload["refinement"] = ref_rep.as_dict()
+        payload["repair"] = build_check_repair(
+            res,
+            loaded=loaded,
+            target=args.target,
+            refinement=ref_rep,
+            lock_diff=rep,
+        )
         print(json.dumps(payload, indent=2))
     else:
         v = res.verify
@@ -240,7 +257,11 @@ def _cmd_collapse(args: argparse.Namespace) -> int:
     if args.plan:
         plan = build_collapse_plan(prog, max_worlds=args.max_worlds)
         if args.json:
-            print(json.dumps(plan.as_dict(), indent=2))
+            from skylang.repair import build_collapse_plan_repair
+
+            payload = plan.as_dict()
+            payload["repair"] = build_collapse_plan_repair(plan, target=args.target)
+            print(json.dumps(payload, indent=2))
         else:
             print(f"spec={plan.spec_system} dof={plan.dof_spec} has_empty={plan.has_empty} open_scopes={len(plan.open_scopes)}")
         return 2 if plan.has_empty else 0
@@ -255,7 +276,11 @@ def _cmd_collapse(args: argparse.Namespace) -> int:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(res.source_lx, encoding="utf-8")
     if args.json:
-        print(json.dumps(res.as_dict(), indent=2))
+        from skylang.repair import build_collapse_result_repair
+
+        payload = res.as_dict()
+        payload["repair"] = build_collapse_result_repair(res, target=args.target)
+        print(json.dumps(payload, indent=2))
     else:
         print(f"ok={res.ok} spec={res.spec_system} impl={res.impl_system} refinement_passed={res.refinement_passed}")
         for fail in res.refinement_failures:
@@ -412,6 +437,15 @@ def _cmd_lsp(args: argparse.Namespace) -> int:
     from skylang.lsp.server import run_stdio_server
 
     return run_stdio_server(use_z3=not getattr(args, "no_z3", False))
+
+
+def _cmd_mcp(args: argparse.Namespace) -> int:
+    from skylang.mcp.server import run_stdio_server
+
+    return run_stdio_server(
+        workspace_root=args.root,
+        default_no_z3=bool(getattr(args, "no_z3", False)),
+    )
 
 
 def _cmd_studio(args: argparse.Namespace) -> int:
@@ -608,6 +642,11 @@ def main(argv: list[str] | None = None) -> int:
     lsp_parser.add_argument("--native", action="store_true", help="Delegate to the zero-dependency Rust skylang-native LSP server")
     lsp_parser.set_defaults(func=_cmd_lsp)
 
+    mcp_parser = sub.add_parser("mcp", help="Run zero-dependency stdlib MCP guardrail server over stdio")
+    mcp_parser.add_argument("--root", type=Path, default=None, help="Confine tool file paths to this workspace directory")
+    mcp_parser.add_argument("--no-z3", action="store_true", help="Default skylang_check to E3 constructive kernel only")
+    mcp_parser.set_defaults(func=_cmd_mcp)
+
     init_parser = sub.add_parser("init", help="Scaffold a verified SkyLang starter project")
     init_parser.add_argument("dir", type=Path, nargs="?", default=Path("."), help="Target directory (default: current directory)")
     init_parser.add_argument("--name", default=None, help="System identifier (default: PascalCase directory name)")
@@ -638,6 +677,7 @@ def main(argv: list[str] | None = None) -> int:
         "studio",
         "build",
         "lsp",
+        "mcp",
         "init",
         "doctor",
         "-h",
