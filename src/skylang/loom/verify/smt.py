@@ -41,6 +41,8 @@ from skylang.forge.verify import (
 from skylang.loom.verify.cache import (
     DEFAULT_PROOF_CACHE,
     ProofCache,
+    _MISSING as _WITNESS_MISSING,
+    canonical_hash,
     compute_forge_key,
     compute_system_context_digest,
     compute_transition_key,
@@ -138,7 +140,8 @@ _WITNESS_CACHE: Dict[Tuple[str, str, str, str], Dict[str, Any]] = {}
 
 def _farkas_multipliers(rows: List[Tuple[Dict[str, int], int, Optional[str]]]) -> Optional[List[int]]:
     """Non-negative integer multipliers refuting `rows`, preferring rows no callee contract produced."""
-    for allow_callees in (False, True):
+    passes = (False, True) if any(callee for _c, _r, callee in rows) else (False,)
+    for allow_callees in passes:
         solver = z3.Solver()
         solver.set("timeout", 2000)
         lams = [z3.Int(f"__fl_{i}") for i in range(len(rows))]
@@ -158,22 +161,67 @@ def _farkas_multipliers(rows: List[Tuple[Dict[str, int], int, Optional[str]]]) -
     return None
 
 
-def _ir_farkas_witness(ir: Dict[str, Any], contract: str, entity: str, invariant: str) -> Optional[Tuple[Dict[str, Any], List[str]]]:
+def _ir_farkas_witness(
+    ir: Dict[str, Any],
+    contract: str,
+    entity: str,
+    invariant: str,
+    *,
+    ir_digest: Optional[str] = None,
+    use_cache: bool = True,
+    cache: Optional[ProofCache] = None,
+) -> Optional[Tuple[Dict[str, Any], List[str]]]:
     """Search (with Z3) for an `ir_farkas` witness over the rows the E3 checker derives from the IR."""
+    active_cache = cache or DEFAULT_PROOF_CACHE
+    wkey = None
+    if use_cache:
+        wkey = canonical_hash(
+            {
+                "kind": "ir_farkas",
+                "ir": ir_digest if ir_digest is not None else canonical_hash(ir),
+                "contract": contract,
+                "entity": entity,
+                "invariant": invariant,
+            }
+        )
+        cached = active_cache.get_witness(wkey)
+        if cached is not _WITNESS_MISSING:
+            if cached is None:
+                return None
+            cand_witness, _cand_used = cached
+            check_entry = {
+                "contract": contract,
+                "entity": entity,
+                "invariant": invariant,
+                "witness": cand_witness,
+            }
+            try:
+                ok, _reason, used = check_ir_farkas(ir, check_entry)
+            except (KeyError, IndexError, TypeError, AttributeError, ValueError, StopIteration):
+                ok, used = False, []
+            if ok:
+                return (cand_witness, used)
     try:
         cases = derive_cases(ir, contract, entity, invariant)
     except (KeyError, IndexError, TypeError, AttributeError, ValueError, StopIteration):
+        if wkey is not None:
+            active_cache.put_witness(wkey, None)
         return None
     lams = []
     for rows in cases:
         lam = _farkas_multipliers(rows)
         if lam is None:
+            if wkey is not None:
+                active_cache.put_witness(wkey, None)
             return None
         lams.append(lam)
     witness = {"kind": "ir_farkas", "cases": lams}
     entry = {"contract": contract, "entity": entity, "invariant": invariant, "witness": witness}
     ok, _reason, used = check_ir_farkas(ir, entry)
-    return (witness, used) if ok else None
+    result = (witness, used) if ok else None
+    if wkey is not None:
+        active_cache.put_witness(wkey, result)
+    return result
 
 
 def _check_satisfiable_tracked(
@@ -2255,6 +2303,7 @@ def _verify_program_impl(
     # Only obligations the checker can derive from the contract IR may carry a non-oracle
     # witness (E3 v2 source binding); the rest are reported as Z3 oracle proofs.
     bindable = derive_obligations(ir)[1] if ir is not None else set()
+    ir_digest = canonical_hash(ir) if ir is not None else None
     overflow_cache: Dict[str, Optional[Tuple[Dict[str, Any], List[str]]]] = {}
 
     def _ir_sec_ok(ob: Obligation, is_policy: bool) -> bool:
@@ -2287,7 +2336,10 @@ def _verify_program_impl(
                 witness = w_cand
             elif ob.entity == "arithmetic" and ob.invariant == "overflow":
                 if ob.contract not in overflow_cache:
-                    overflow_cache[ob.contract] = _ir_farkas_witness(ir, ob.contract, "arithmetic", "overflow")
+                    overflow_cache[ob.contract] = _ir_farkas_witness(
+                        ir, ob.contract, "arithmetic", "overflow",
+                        ir_digest=ir_digest, use_cache=use_cache, cache=cache,
+                    )
                 bound = overflow_cache[ob.contract]
                 if bound is not None:
                     ob.proof_tier = TIER_CERTIFICATE
@@ -2295,7 +2347,11 @@ def _verify_program_impl(
                 else:
                     ob.proof_tier = TIER_Z3_ORACLE
                     witness = {"kind": "z3_oracle"}
-            elif ob.entity != "arithmetic" and (bound := _ir_farkas_witness(ir, *ckey)) is not None:
+            elif ob.entity != "arithmetic" and (
+                bound := _ir_farkas_witness(
+                    ir, *ckey, ir_digest=ir_digest, use_cache=use_cache, cache=cache,
+                )
+            ) is not None:
                 ob.proof_tier = TIER_CERTIFICATE
                 witness, assumes = bound
             else:

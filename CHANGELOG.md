@@ -38,6 +38,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Open-source engineering governance: structured GitHub issue templates (`.github/ISSUE_TEMPLATE/`), updated PR template, `CHANGELOG.md`, and issue-first workflow policy in `CONTRIBUTING.md` and `AGENTS.md`.
 
 ### Changed
+- Persist the content-addressed `ProofCache` and Farkas LP witness cache across `skylang check` / `skylang build` invocations under `SKYLANG_CACHE_DIR` (defaulting to the OS temp directory) and skip the duplicate `allow_callees=True` Farkas LP pass when no constraint row carries a callee tag (#37).
 - Rewrote `README.md` front door around SkyLang's 4-pillar product vision (Polyglot Weaving Frame, DoF & World Collapse, Progressive Typing/Seams, E3 Constructive Core + Z3 Oracle), verified upfront Loom snippet, active `v1.4.0`–`v1.6.0` milestones, and complete monorepo table.
 - Upgraded GitHub Actions workflow `.github/workflows/ci.yml` to `actions/checkout@v7`, `actions/setup-python@v7`, and `actions/setup-node@v7` with PR concurrency cancellation.
 
