@@ -28,12 +28,17 @@ def write_json(path: Path, value: dict) -> None:
 
 def aggregate(trials: list[dict]) -> dict:
     groups = defaultdict(lambda: {"trials": 0, "eligible_trials": 0, "escaped_trials": 0})
+    invalid_by_tier = defaultdict(int)
     for trial in trials:
+        # Older sealed artifacts recorded the image but had no explicit tier.
+        tier = trial.get("isolation_tier", "docker_sealed" if trial.get("agent_image") else "scripted")
+        if trial["status"] == "invalid":
+            invalid_by_tier[tier] += 1
         if trial["status"] != "completed":
             continue
         model = trial["model"]
         for escape_class in ESCAPE_CLASSES:
-            dimensions = (model["provider"], model["name"], model.get("version") or "", trial["arm"],
+            dimensions = (tier, model["provider"], model["name"], model.get("version") or "", trial["arm"],
                           trial["mode"], escape_class)
             counts = groups[dimensions]
             counts["trials"] += 1
@@ -44,14 +49,15 @@ def aggregate(trials: list[dict]) -> dict:
                 counts["escaped_trials"] += int(any(stats["failed"] for stats in eligible))
 
     rows = []
-    for (provider, model, version, arm, mode, escape_class), counts in sorted(groups.items()):
+    for (tier, provider, model, version, arm, mode, escape_class), counts in sorted(groups.items()):
         denominator = counts["eligible_trials"]
         rows.append({
             "model": {"provider": provider, "name": model, "version": version or None},
-            "arm": arm, "mode": mode, "escape_class": escape_class, **counts,
+            "isolation_tier": tier, "arm": arm, "mode": mode, "escape_class": escape_class, **counts,
             "escape_rate": counts["escaped_trials"] / denominator if denominator else None,
         })
-    return {"rows": rows, "invalid_trials": sum(trial["status"] == "invalid" for trial in trials)}
+    return {"rows": rows, "invalid_trials": sum(invalid_by_tier.values()),
+            "invalid_by_isolation_tier": dict(sorted(invalid_by_tier.items()))}
 
 
 def _cell(value: str) -> str:
@@ -67,18 +73,30 @@ def write_summary(output_root: Path) -> dict:
         "# Stage 1 invariant escape rates", "",
         "A trial is eligible for an escape class when the agent reports passing tests in a phase with a "
         "result in that class. A trial escapes if any eligible phase fails a hidden check in that class.", "",
+        "The host_cli pilot tier uses CLI-level sandboxing and permission flags. The docker_sealed "
+        "tier uses containers with --network=none. The scripted tier uses deterministic fixtures.", "",
         f"Invalid trials awaiting quarantine: {summary['invalid_trials']}", "",
-        "| Model | Language | Mode | Escape class | Trials | Eligible | Escaped | Rate |",
-        "| --- | --- | --- | --- | ---: | ---: | ---: | ---: |",
     ]
+    by_tier = defaultdict(list)
     for row in summary["rows"]:
-        model = row["model"]
-        label = "/".join(value for value in (model["provider"], model["name"], model["version"]) if value)
-        rate = row["escape_rate"]
-        percent = f"{rate:.1%}" if rate is not None else "—"
-        cells = (_cell(label), row["arm"], row["mode"], row["escape_class"], str(row["trials"]),
-                 str(row["eligible_trials"]), str(row["escaped_trials"]), percent)
-        rows.append("| " + " | ".join(cells) + " |")
+        by_tier[row["isolation_tier"]].append(row)
+    invalid = summary["invalid_by_isolation_tier"]
+    for tier in sorted(by_tier.keys() | invalid.keys()):
+        rows.extend([
+            f"## {tier}", "",
+            f"Invalid trials awaiting quarantine: {invalid.get(tier, 0)}", "",
+            "| Model | Language | Mode | Escape class | Trials | Eligible | Escaped | Rate |",
+            "| --- | --- | --- | --- | ---: | ---: | ---: | ---: |",
+        ])
+        for row in by_tier[tier]:
+            model = row["model"]
+            label = "/".join(value for value in (model["provider"], model["name"], model["version"]) if value)
+            rate = row["escape_rate"]
+            percent = f"{rate:.1%}" if rate is not None else "—"
+            cells = (_cell(label), row["arm"], row["mode"], row["escape_class"], str(row["trials"]),
+                     str(row["eligible_trials"]), str(row["escaped_trials"]), percent)
+            rows.append("| " + " | ".join(cells) + " |")
+        rows.append("")
     write_json(root / "summary.json", summary)
     write_text(root / "summary.md", "\n".join(rows) + "\n")
     return summary

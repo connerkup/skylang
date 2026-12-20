@@ -14,6 +14,7 @@ from urllib.request import ProxyHandler, build_opener
 from uuid import uuid4
 
 from .agents import DockerSandbox
+from .toolchain import host_command, host_environment
 from .workspace import HERE, outside_repo, snapshot_submission
 
 HTTP = build_opener(ProxyHandler({}))
@@ -51,9 +52,13 @@ def _stop(proc: subprocess.Popen) -> None:
 
 
 class Service:
-    def __init__(self, sandbox: DockerSandbox | None = None, *, ready_timeout: float = 60) -> None:
+    def __init__(self, sandbox: DockerSandbox | None = None, *, ready_timeout: float = 60,
+                 host_tools: dict[str, str] | None = None) -> None:
+        if sandbox is not None and host_tools is not None:
+            raise ValueError("Choose a Docker sandbox or a host toolchain")
         self.sandbox = sandbox
         self.ready_timeout = ready_timeout
+        self.host_tools = host_tools
 
     def evaluate(self, workspace: Path, start_command: tuple[str, ...], database: str, check) -> dict:
         """Run a hidden check in a disposable snapshot of the agent's submission."""
@@ -66,10 +71,12 @@ class Service:
             command = list(start_command)
             name = None
             if self.sandbox is None:
-                # Only trusted fixture commands execute directly on the host.
-                from .verify_stage0 import _node_env
+                if self.host_tools is not None:
+                    env = {**host_environment(self.host_tools), **env}
+                else:
+                    from .verify_stage0 import _node_env
 
-                env = _node_env(env)
+                    env = _node_env(env)
                 base_url = f"http://127.0.0.1:{env['PORT']}"
             else:
                 from .transport import relay
@@ -98,10 +105,12 @@ class Service:
             proc = None
             try:
                 try:
+                    if self.host_tools is not None:
+                        command = host_command(command, env["PATH"], cwd=snapshot)
                     proc = subprocess.Popen(command, cwd=snapshot, env=env, stdin=subprocess.DEVNULL,
                                             stdout=stdout, stderr=stderr)
                     _wait_ready(base_url, proc, self.ready_timeout)
-                except (OSError, RuntimeError) as error:
+                except (OSError, RuntimeError, ValueError) as error:
                     report["startup_error"] = str(error)
                 else:
                     report["result"] = check(base_url, secret)

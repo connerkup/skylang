@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - R2 core audit: standalone server imports no longer require migration files; scoped update policies agree across compiler/checkers; Contract IR v1.5 versions Loom v1.4 scopes and ensures; browser runtime uses pre-state snapshots and scoped policies/invariants.
 
 ### Added
+- Stage 1 subscription CLI pilots for Codex, Claude Code, and Antigravity, with external per-arm toolchains, transcript contamination checks, and separate isolation-tier reports (#26).
 - Actionable `; hint: ...` remediation guidance on common `LXS001` control-flow/binding lowering errors (`Db.save`, `Db.where`, entity construction, `emit`, `set`) and `LXP001` syntax errors (chained `.is_none()`/`.is_some()`/`.unwrap()`/`.len()` calls and bare local assignments missing `let`/`set`) (#39).
 - Deterministic LedgerGuard Stage 1 trial runner with a neutral Loom and Forge primer, isolated headless sessions, hidden PostgreSQL 16 checks, and escape-rate reports (#24).
 - **Public landing site for `https://skylang.dev` (`site/`, `#8`):**

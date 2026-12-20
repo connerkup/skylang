@@ -107,3 +107,67 @@ python -m benchmarks.agent_invariants.run_stage1 run --output-root "$STAGE1_RESU
   --agent-image stage1-skylang --agent-command '["headless-adapter"]' \
   --model-socket "$MODEL_GATEWAY_SOCKET"
 ```
+
+### Local subscription CLI pilots
+
+The `host_cli` tier uses the installed CLI's sandbox and permission flags. The submitted service runs
+as a normal host process in a disposable copy of the workspace. The `docker_sealed` tier uses
+`--network=none` for both the agent and the service. The `scripted` tier uses deterministic fixtures.
+Markdown and JSON report these tiers separately. Use host runs as pilot evidence. A host process can
+reach resources available to the local account. The harness invalidates transcripts that mention the
+checkout or hidden benchmark paths and preserves them for review and quarantine.
+
+Install Python, PostgreSQL 16 **server and client** tools, Node.js with npm for SkyLang or TypeScript,
+and Rust for the Rust arm. Run as a regular user so PostgreSQL can initialize a private cluster.
+Sign in using your chosen CLI's own interactive flow before running the benchmark. The runner launches
+that CLI directly. It starts a fresh session per phase and keeps adapter files outside the workspace.
+The PostgreSQL 16 tools are available on the agent's PATH for self-tests subject to the CLI's sandbox
+and loopback permissions. The hidden oracle uses its own password-protected cluster.
+
+The examples run one scaffolded Python trial and one scaffolded SkyLang trial. Set the CLI variable to
+`codex`, `claude`, or `agy`. Each run uses that CLI's default model unless you add `--model`.
+Preparation is optional and runs automatically on first use. A cold cache may download standard
+dependencies. A warmed cache reuses the installed runtimes and SkyLang wheel. Choose a fresh results
+root when you want to rebuild the wheel from a different checkout.
+
+**Windows PowerShell** (from the repository root)
+
+```powershell
+$env:Path = "C:\Program Files\PostgreSQL\16\bin;$env:Path"
+$results = Join-Path $env:TEMP "ledgerguard-stage1-pilot"
+$cli = "codex" # or "claude" or "agy"
+foreach ($arm in @("python", "skylang")) {
+    python -m benchmarks.agent_invariants.run_stage1 prepare-tools --output-root "$results" --arm $arm
+    if ($LASTEXITCODE -ne 0) { break }
+    python -m benchmarks.agent_invariants.run_stage1 run --output-root "$results" --arm $arm --mode scaffolded --host-cli $cli
+    if ($LASTEXITCODE -ne 0) { break }
+}
+```
+
+**Linux Bash** (from the repository root)
+
+```bash
+export PATH="/usr/lib/postgresql/16/bin:$PATH"
+results="${TMPDIR:-/tmp}/ledgerguard-stage1-pilot"
+cli=codex # or claude or agy
+for arm in python skylang; do
+  python -m benchmarks.agent_invariants.run_stage1 prepare-tools --output-root "$results" --arm "$arm" || break
+  python -m benchmarks.agent_invariants.run_stage1 run --output-root "$results" --arm "$arm" --mode scaffolded --host-cli "$cli" || break
+done
+```
+
+For Claude on Linux, install its Bash sandbox prerequisites (`bubblewrap` and `socat`). On native
+Windows, Claude uses its permission mode, and Codex runs with `-c windows.sandbox="unelevated"`
+under `--ignore-user-config` (PostgreSQL `initdb` prints a restricted-token warning before
+initializing and starting PG16 cleanly). `prepare-tools` caches runtimes in a sibling
+`stage1-tools-<results-name>` directory outside `--output-root` so agents cannot see `trials/` or
+`quarantine/`. Run the Linux instructions in WSL2 for Claude's Bash sandbox. Use an Antigravity CLI
+version and account that support sandboxed `auto` mode. See the [Codex CLI reference](https://learn.chatgpt.com/docs/cli/reference),
+[Claude sandbox setup](https://code.claude.com/docs/en/sandboxing), and
+[Antigravity CLI reference](https://antigravity.google/docs/cli/reference/).
+
+Set `--mode from-scratch` to omit the starter files. Use `--agent-timeout` for the per-phase timeout
+in seconds. The optional `--cli-extra-arg` accepts reasoning effort, for example
+`--cli-extra-arg=--config=model_reasoning_effort=high` for Codex or
+`--cli-extra-arg=--effort=high` for Claude or Antigravity. CI refuses installed subscription CLIs
+and exercises the same runner with a deterministic Python shim.
