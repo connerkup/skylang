@@ -1082,10 +1082,15 @@ def _emit_router_body(
                 value_names.add(operation.binding)
                 entity_list_types[operation.binding] = operation.entity
             elif isinstance(operation, ReturnStatement):
-                result_binding = f"_ret_{contract.name}"
-                operation_lines.append(
-                    f"{pad}const {result_binding} = {_ts_expr(operation.value, entity_bindings, enum_names, fabric_names=fabric_names, adts=adts, entity_list_vars=set(entity_list_types))};"
-                )
+                if is_query:
+                    operation_lines.append(
+                        f"{pad}return {{ status: 200, body: {_ts_expr(operation.value, entity_bindings, enum_names, fabric_names=fabric_names, adts=adts, entity_list_vars=set(entity_list_types))} }};"
+                    )
+                else:
+                    result_binding = f"_ret_{contract.name}"
+                    operation_lines.append(
+                        f"{pad}const {result_binding} = {_ts_expr(operation.value, entity_bindings, enum_names, fabric_names=fabric_names, adts=adts, entity_list_vars=set(entity_list_types))};"
+                    )
             elif isinstance(operation, EnsureStatement):
                 operation_lines.append(
                     f'{pad}if (!({_ts_expr(operation.condition, entity_bindings, enum_names, fabric_names=fabric_names, adts=adts, entity_list_vars=set(entity_list_types))})) throw new HttpError(400, "{operation.reject_code}");'
@@ -1244,9 +1249,19 @@ def _emit_router_body(
 '''
         hash_line = f'  const requestHash = createHash("sha256").update(canonical({{ {params} }})).digest("hex");\n'
     else:
-        operation_lines.append(
-            f"    return {{ status: 200, body: {body_expr} }};"
-        )
+        def _ts_def_returns(ops) -> bool:
+            for op in ops:
+                if isinstance(op, ReturnStatement):
+                    return True
+                if isinstance(op, IfStatement) and op.else_body:
+                    if _ts_def_returns(op.then_body) and _ts_def_returns(op.else_body):
+                        return True
+            return False
+
+        if not (is_query and _ts_def_returns(selected.operations)):
+            operation_lines.append(
+                f"    return {{ status: 200, body: {body_expr} }};"
+            )
         claim_block = ""
         hash_line = ""
 

@@ -381,6 +381,8 @@ def z3_expr(
     if isinstance(expr, NameExpr):
         if expr.name in names:
             return names[expr.name]
+        if expr.name in fields:
+            return fields[expr.name]
         if expr.name in enum_values:
             return z3.StringVal(expr.name)
         raise SymbolicUnsupported(f"unknown symbolic name {expr.name!r}")

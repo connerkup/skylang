@@ -82,7 +82,8 @@ principal_decl: "principal" IDENT "{" field_decl* "}"
 policy_decl: "policy" IDENT (ON_POLICY_ACTION | "on") IDENT ["." IDENT] ":" expression
 relation_decl: "relation" IDENT (ON_SCOPE | "on") IDENT "(" relation_binding ("," relation_binding)* ")" ":" expression
 relation_binding: IDENT "->" IDENT
-query_decl: "query" IDENT "(" [param ("," param)*] ")" "->" type_ref "{" statement* "}"
+query_decl: "query" IDENT "(" [param ("," param)*] ")" "->" type_ref query_meta* "{" statement* "}"
+query_meta: "ensures" expression -> query_ensures
 
 forge_joint_decl: "forge" IDENT "from" STRING "{" forge_fn_sig* "}"
 fabric_decl: "fabric" IDENT "(" IDENT ")" "from" STRING fabric_opt* "{" forge_fn_sig* "}"

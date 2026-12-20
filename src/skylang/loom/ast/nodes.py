@@ -700,6 +700,7 @@ class QueryDecl:
     name: str
     params: List[Param] = field(default_factory=list)
     return_type: str = "Int"
+    ensures: List["Expression"] = field(default_factory=list)
     body: List[Statement] = field(default_factory=list)
     span: Optional[SourceSpan] = _span_field()
 

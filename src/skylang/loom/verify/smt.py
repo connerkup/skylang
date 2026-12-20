@@ -645,6 +645,7 @@ def _verify_program_impl(
         write_guards: Dict[str, List[Any]] = {}
         construct_guards: Dict[str, List[Any]] = {}
         constructed: set[str] = set()
+        ret_state: Dict[str, Any] = {"has_returned": z3.BoolVal(False), "value": None}
         executed_wheres: List[Tuple[WhereStatement, Any, Optional[z3.BoolRef], Dict[str, Any], Dict[str, str], Dict[str, Dict[str, Any]]]] = []
         # Side conditions are discharged against the premises in force where the
         # expression appears, so a later guard cannot retroactively justify
@@ -738,6 +739,13 @@ def _verify_program_impl(
                 return z3.Implies(guard, cond_f) if guard is not None else cond_f
 
             for operation in ops:
+                hr = ret_state["has_returned"]
+                if transition.is_query and not z3.is_false(hr):
+                    eff_guard: Optional[z3.BoolRef] = (
+                        z3.Not(hr) if guard is None else z3.And(guard, z3.Not(hr))
+                    )
+                else:
+                    eff_guard = guard
                 if isinstance(operation, AssignmentStatement):
                     if not isinstance(operation.target.target, NameExpr):
                         raise SymbolicUnsupported(
@@ -1432,22 +1440,63 @@ def _verify_program_impl(
                 elif isinstance(operation, OutcomeStatement):
                     continue
                 elif isinstance(operation, ReturnStatement):
-                    _ = collect(
+                    val = collect(
                         operation.value,
-                        guard=guard,
+                        guard=eff_guard,
                         active_names=cur_names,
                         active_types=cur_types,
                         active_fields=cur_fields,
                     )
+                    opt_inner = _unwrap_optional(transition.return_type) if transition.is_query else None
+                    if opt_inner is not None:
+                        val = coerce_optional(val, opt_inner)
+                    if transition.is_query and transition.return_type:
+                        require_range(
+                            val,
+                            transition.return_type,
+                            f"return value stays inside {transition.return_type}",
+                            guard=eff_guard,
+                        )
+                        if (
+                            transition.return_type in refinements
+                            and refinements[transition.return_type].predicate is not None
+                        ):
+                            ref = refinements[transition.return_type]
+                            ref_z3 = z3_expr(ref.predicate, {"self": val}, {}, set(), {})
+                            pending.append(
+                                (
+                                    SideCondition(
+                                        "refinement",
+                                        ref_z3,
+                                        f"return value satisfies refinement {ref.name}",
+                                    ),
+                                    list(premises) + ([eff_guard] if eff_guard is not None else []),
+                                )
+                            )
+                        ret_cond = eff_guard if eff_guard is not None else z3.BoolVal(True)
+                        ret_state["value"] = (
+                            val
+                            if ret_state["value"] is None
+                            else ite_sym(ret_cond, val, ret_state["value"])
+                        )
+                        ret_state["has_returned"] = (
+                            z3.BoolVal(True)
+                            if eff_guard is None
+                            else z3.Or(ret_state["has_returned"], eff_guard)
+                        )
                 elif isinstance(operation, EnsureStatement):
                     cond_val = collect(
                         operation.condition,
-                        guard=guard,
+                        guard=eff_guard,
                         active_names=cur_names,
                         active_types=cur_types,
                         active_fields=cur_fields,
                     )
-                    gf = guard_f(cond_val)
+                    gf = (
+                        z3.Implies(eff_guard, cond_val)
+                        if eff_guard is not None
+                        else cond_val
+                    )
                     premises.append(gf)
                     tracked_premises.append((f"ensure:{operation.reject_code}", gf))
 
@@ -1563,6 +1612,11 @@ def _verify_program_impl(
                         premises.append(z3.Implies(z3.And(*id_matches, *opt_guards), rel_pre_z3))
 
             exec_smt_block(transition.operations, names, live_types, fields, None)
+            if transition.is_query and ret_state["value"] is not None:
+                names["result"] = ret_state["value"]
+                live_types["result"] = transition.return_type
+                if isinstance(ret_state["value"], dict):
+                    fields["result"] = ret_state["value"]
 
             # Universal co-mutation non-aliasing premise: matches the emitted runtime's
             # HTTP 409 ALIASED_ROW_MUTATION check across all same-entity lookup bindings.
