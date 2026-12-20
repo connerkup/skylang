@@ -19,6 +19,7 @@ from skylang.loom.ast.nodes import (
     Expression,
     FieldExpr,
     ForStatement,
+    IfExpr,
     IfStatement,
     LetStatement,
     LiteralExpr,
@@ -370,6 +371,26 @@ def z3_expr(
         )
         if expr.op == "!":
             return z3.Not(operand)
+        if expr.op == "-":
+            value = -operand
+            if side is not None and type_of is not None:
+                try:
+                    result_type = type_of(expr)
+                except Exception as exc:  # noqa: BLE001
+                    raise SymbolicUnsupported(
+                        f"cannot type {expression_to_source(expr)} for its overflow obligation: {exc}"
+                    ) from exc
+                bound = bounds(result_type)
+                if bound is not None:
+                    low, high = bound
+                    side.append(
+                        SideCondition(
+                            kind="overflow",
+                            formula=z3.And(value >= low, value <= high),
+                            detail=f"{expression_to_source(expr)} stays inside {result_type}",
+                        )
+                    )
+            return value
         raise SymbolicUnsupported(f"unsupported proof unary operator {expr.op!r}")
     if isinstance(expr, FieldExpr):
         if isinstance(expr.target, NameExpr) and expr.target.name in fields:
@@ -448,6 +469,31 @@ def z3_expr(
             n_val = z3_expr(expr.args[0], names, fields, enum_values, fresh, type_of, side, forge_sigs, assumptions, deterministic_forge, records, adts, pre_names=pre_names, pre_fields=pre_fields)
             mult = {"Duration.seconds": 1000, "Duration.minutes": 60000, "Duration.hours": 3600000, "Duration.days": 86400000}[expr.function]
             return n_val * mult
+        if expr.function == "abs" and len(expr.args) == 1:
+            v = z3_expr(expr.args[0], names, fields, enum_values, fresh, type_of, side, forge_sigs, assumptions, deterministic_forge, records, adts, pre_names=pre_names, pre_fields=pre_fields)
+            res_abs = z3.If(v >= 0, v, -v)
+            if side is not None and type_of is not None:
+                try:
+                    result_type = type_of(expr)
+                except Exception as exc:  # noqa: BLE001
+                    raise SymbolicUnsupported(
+                        f"cannot type {expression_to_source(expr)} for its overflow obligation: {exc}"
+                    ) from exc
+                bound = bounds(result_type)
+                if bound is not None:
+                    low, high = bound
+                    side.append(
+                        SideCondition(
+                            kind="overflow",
+                            formula=z3.And(res_abs >= low, res_abs <= high),
+                            detail=f"{expression_to_source(expr)} stays inside {result_type}",
+                        )
+                    )
+            return res_abs
+        if expr.function in {"min", "max"} and len(expr.args) == 2:
+            a = z3_expr(expr.args[0], names, fields, enum_values, fresh, type_of, side, forge_sigs, assumptions, deterministic_forge, records, adts, pre_names=pre_names, pre_fields=pre_fields)
+            b = z3_expr(expr.args[1], names, fields, enum_values, fresh, type_of, side, forge_sigs, assumptions, deterministic_forge, records, adts, pre_names=pre_names, pre_fields=pre_fields)
+            return z3.If(a <= b, a, b) if expr.function == "min" else z3.If(a >= b, a, b)
         if adts:
             for adt in adts.values():
                 for v in adt.variants:
@@ -564,6 +610,24 @@ def z3_expr(
                     assumptions.append(ens_z3)
             return ret_sym
         raise SymbolicUnsupported(f"unsupported proof call {expr.function}")
+    if isinstance(expr, IfExpr):
+        cond_val = z3_expr(
+            expr.condition, names, fields, enum_values, fresh, type_of, side, forge_sigs, assumptions, deterministic_forge, records, adts, pre_names=pre_names, pre_fields=pre_fields
+        )
+        then_side: Optional[List[SideCondition]] = [] if side is not None else None
+        else_side: Optional[List[SideCondition]] = [] if side is not None else None
+        then_val = z3_expr(
+            expr.then_expr, names, fields, enum_values, fresh, type_of, then_side, forge_sigs, assumptions, deterministic_forge, records, adts, pre_names=pre_names, pre_fields=pre_fields
+        )
+        else_val = z3_expr(
+            expr.else_expr, names, fields, enum_values, fresh, type_of, else_side, forge_sigs, assumptions, deterministic_forge, records, adts, pre_names=pre_names, pre_fields=pre_fields
+        )
+        if side is not None:
+            for sc in then_side or []:
+                side.append(SideCondition(sc.kind, z3.Implies(cond_val, sc.formula), sc.detail, sc.entity))
+            for sc in else_side or []:
+                side.append(SideCondition(sc.kind, z3.Implies(z3.Not(cond_val), sc.formula), sc.detail, sc.entity))
+        return ite_sym(cond_val, then_val, else_val)
     if isinstance(expr, MatchExpr):
         subj = z3_expr(expr.expr, names, fields, enum_values, fresh, type_of, side, forge_sigs, assumptions, deterministic_forge, records, adts, pre_names=pre_names, pre_fields=pre_fields)
         if not isinstance(subj, Z3ADT):
@@ -623,6 +687,7 @@ def z3_expr(
             "-": lambda: left - right,
             "*": lambda: left * right,
             "/": lambda: left / right,
+            "%": lambda: left % right,
             ">=": lambda: left >= right,
             "<=": lambda: left <= right,
             ">": lambda: left > right,
@@ -631,11 +696,12 @@ def z3_expr(
             "!=": lambda: left != right,
             "&&": lambda: z3.And(left, right),
             "||": lambda: z3.Or(left, right),
+            "==>": lambda: z3.Implies(left, right),
         }
         if expr.op not in operations:
             raise SymbolicUnsupported(f"unsupported proof operator {expr.op!r}")
         value = operations[expr.op]()
-        if expr.op in {"+", "-", "*", "/"} and side is not None:
+        if expr.op in {"+", "-", "*", "/", "%"} and side is not None:
             _arithmetic_side_conditions(expr, left, right, value, type_of, side)
         return value
     raise SymbolicUnsupported(f"unsupported proof expression {type(expr).__name__}")
@@ -650,8 +716,8 @@ def _arithmetic_side_conditions(
     side: List[SideCondition],
 ) -> None:
     source = expression_to_source(expr)
-    if expr.op == "/":
-        # Z3 floors integer division while Postgres and Math.trunc truncate
+    if expr.op in {"/", "%"}:
+        # Z3 floors integer division/modulo while Postgres and JS truncate
         # toward zero. Restricting both operands to the non-negative quadrant is
         # the region where all three agree, so anything else fails closed.
         side.append(
@@ -667,7 +733,7 @@ def _arithmetic_side_conditions(
                 formula=left >= 0,
                 detail=(
                     f"dividend of {source} is non-negative, so truncating and "
-                    "flooring division agree"
+                    "flooring division/modulo agree"
                 ),
             )
         )

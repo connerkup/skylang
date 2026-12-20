@@ -39,6 +39,7 @@ from skylang.loom.ast.nodes import (
     ForgeFnSig,
     ForgeJointDecl,
     ForStatement,
+    IfExpr,
     IfStatement,
     IndexConstraint,
     Invariant,
@@ -1330,6 +1331,14 @@ class LanguageXTransformer(Transformer):
 
     def unaryop(self, meta, items):
         return UnaryExpr(str(items[0]), items[1], span=_meta_span(meta))
+
+    def if_expr(self, meta, items):
+        return IfExpr(
+            condition=items[0],
+            then_expr=items[1],
+            else_expr=items[2],
+            span=_meta_span(meta),
+        )
 
     def field_access(self, meta, items):
         return FieldExpr(items[0], str(items[1]), span=_meta_span(meta))
