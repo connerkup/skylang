@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from skylang.loom.compile import compile_source
-from skylang.loom.parser import ParseError, parse_source
+from skylang.loom.parser import ParseError, parse_clay, parse_source
 
 BASE_HEADER = """system Hints {
   entity Item {
@@ -154,7 +154,70 @@ def test_lxp001_chained_field_access_after_call_hint():
 """
     with pytest.raises(ParseError) as exc_info:
         parse_source(bad)
-    assert "hint: bind intermediate expressions with 'let tmp = ...' before accessing '.field'" in str(exc_info.value)
+    assert "hint: field mutation requires a named entity binding ('row.field = ...')" in str(exc_info.value)
+
+
+def test_lxp001_list_indexing_hint():
+    bad = """system S {
+  entity E {
+    id: UUID
+  }
+  contract C(items: List<Int, 4>) {
+    guarantee: Atomic
+    onExecute {
+      let first = items[0].amount
+    }
+  }
+}
+"""
+    with pytest.raises(ParseError) as exc_info:
+        parse_source(bad)
+    assert "Loom List values do not support '[]' indexing" in str(exc_info.value)
+
+
+def test_lxp001_suppresses_set_hint_in_clay_seam_and_patch():
+    with pytest.raises(ParseError) as exc_clay:
+        parse_clay("fn f(x: Int) -> Int {\n  y = x +\n  return y\n}\n")
+    assert "reassign locals with 'set x = ...'" not in str(exc_clay.value)
+
+    bad_seam = """system S {
+  seam Loop(a: Int) {
+    onRun {
+      x = a +
+    }
+  }
+}
+"""
+    with pytest.raises(ParseError) as exc_seam:
+        parse_source(bad_seam)
+    assert "reassign locals with 'set x = ...'" not in str(exc_seam.value)
+
+    bad_patch = """system S {
+  contract C() {
+    guarantee: Atomic
+    onExecute {
+      p = patch {
+        js "broken"
+    }
+  }
+}
+"""
+    with pytest.raises(ParseError) as exc_patch:
+        parse_source(bad_patch)
+    assert "reassign locals with 'set x = ...'" not in str(exc_patch.value)
+
+
+def test_lxp001_ignores_dot_method_inside_string_literal_and_comment():
+    bad = """system S {
+  entity E {
+    id: UUID
+    invariant ok: id == "foo.is_none()" + // bar.unwrap()
+  }
+}
+"""
+    with pytest.raises(ParseError) as exc_info:
+        parse_source(bad)
+    assert "hint: use Loom property access" not in str(exc_info.value)
 
 
 def test_lxp001_bare_local_reassignment_hint():
