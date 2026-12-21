@@ -523,3 +523,45 @@ system MultiApp:
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=5)
+
+
+def test_native_lxe303_boundaries_and_allocverify_parse() -> None:
+    native_bin = _ensure_rust_native()
+    allowed_prefixes = ("query `", "relation `", "migration `transition ", "seam `")
+    for path in sorted((ROOT / "examples").rglob("*.lx")):
+        proc = subprocess.run(
+            [str(native_bin), "check", str(path), "--json"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=30,
+        )
+        data = json.loads(proc.stdout)
+        for diag in data.get("diagnostics", []):
+            if diag.get("code") != "LXE303":
+                continue
+            msg = diag.get("message", "")
+            assert not any(tok in msg for tok in ("`stream`", "`fabrics`", "`stitch`")), (path, msg)
+            assert msg.startswith(allowed_prefixes), f"Unexpected LXE303 in {path}: {msg}"
+
+    av_main = ROOT / "benchmarks" / "allocverify" / "reference" / "skylang_allocverify" / "main.lx"
+    if av_main.is_file():
+        parsed = subprocess.run(
+            [str(native_bin), "parse", str(av_main), "--project", "--json"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=30,
+        )
+        assert parsed.returncode == 0, parsed.stderr + parsed.stdout
+        pdata = json.loads(parsed.stdout)
+        assert "error" not in pdata, pdata
+        checked = subprocess.run(
+            [str(native_bin), "check", str(av_main), "--json"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=30,
+        )
+        cdata = json.loads(checked.stdout)
+        assert cdata["passed"] is False and cdata["halted"] is True
