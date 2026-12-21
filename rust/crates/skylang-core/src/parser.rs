@@ -1,9 +1,9 @@
 //! Zero-dependency Loom parser supporting both brace (`{ }`) and Pythonic indentation (`:`) syntax.
 
 use crate::ast::{
-    Contract, Entity, Expr, Field, Invariant, Param, Principal, Program, Span, Stmt, Store, System,
-    Unsupported, Adt, Def, FnSig, Policy, Record, Refinement, Relation, StateTransitions,
-    INVALID_SAVE_ARGUMENTS,
+    Contract, Entity, Expr, Field, Invariant, Param, Principal, Program, Span, Stmt, Store, Stream,
+    Stitch, Seam, System, Unsupported, Adt, Def, FnSig, Policy, Record, Refinement, Relation,
+    StateTransitions, INVALID_SAVE_ARGUMENTS,
 };
 
 #[derive(Debug, Clone)]
@@ -164,6 +164,16 @@ fn tokenize(source: &str) -> Result<Vec<Token>, ParseError> {
                     line: line_no,
                     col,
                 });
+                continue;
+            }
+            // Three-character operator (`==>`) must be checked before two-character ops.
+            if i + 2 < bytes.len() && &bytes[i..i + 3] == b"==>" {
+                tokens.push(Token {
+                    kind: TokKind::Sym("==>".to_string()),
+                    line: line_no,
+                    col,
+                });
+                i += 3;
                 continue;
             }
             // Two-character operators
@@ -407,7 +417,44 @@ impl Cursor {
     }
 
     fn parse_expr(&mut self) -> Result<Expr, ParseError> {
-        self.parse_or()
+        if self.eat_ident("if") {
+            let condition = self.parse_implies()?;
+            if !self.eat_ident("then") {
+                let t = self.peek();
+                return Err(ParseError {
+                    code: "LXP001".to_string(),
+                    message: format!("expected `then` in if-expression, got {:?}", t.kind),
+                    line: t.line,
+                    col: t.col,
+                });
+            }
+            let then_expr = self.parse_expr()?;
+            if !self.eat_ident("else") {
+                let t = self.peek();
+                return Err(ParseError {
+                    code: "LXP001".to_string(),
+                    message: format!("expected `else` in if-expression, got {:?}", t.kind),
+                    line: t.line,
+                    col: t.col,
+                });
+            }
+            let else_expr = self.parse_expr()?;
+            return Ok(Expr::IfExpr {
+                condition: Box::new(condition),
+                then_expr: Box::new(then_expr),
+                else_expr: Box::new(else_expr),
+            });
+        }
+        self.parse_implies()
+    }
+
+    fn parse_implies(&mut self) -> Result<Expr, ParseError> {
+        let left = self.parse_or()?;
+        if self.eat_sym("==>") {
+            let right = self.parse_implies()?;
+            return Ok(Expr::Binary(Box::new(left), "==>".to_string(), Box::new(right)));
+        }
+        Ok(left)
     }
 
     fn parse_or(&mut self) -> Result<Expr, ParseError> {
@@ -472,7 +519,7 @@ impl Cursor {
 
     fn parse_mul(&mut self) -> Result<Expr, ParseError> {
         let mut left = self.parse_unary()?;
-        while self.at_sym("*") || self.at_sym("/") {
+        while self.at_sym("*") || self.at_sym("/") || self.at_sym("%") {
             let op = match self.next().kind {
                 TokKind::Sym(s) => s,
                 _ => unreachable!(),
@@ -496,20 +543,78 @@ impl Cursor {
         self.parse_postfix()
     }
 
+    fn parse_call_or_quantifier(&mut self, fname: String) -> Result<Expr, ParseError> {
+        if matches!(fname.as_str(), "sum" | "count") && !self.at_sym(")") {
+            let save_pos = self.pos;
+            let save_names = self.last_arg_names.clone();
+            if let Ok(first_expr) = self.parse_expr() {
+                if self.eat_ident("for") {
+                    let (var, _) = self.expect_ident()?;
+                    if !self.eat_ident("in") {
+                        let t = self.peek();
+                        return Err(ParseError {
+                            code: "LXP001".to_string(),
+                            message: format!("expected `in` in comprehension, got {:?}", t.kind),
+                            line: t.line,
+                            col: t.col,
+                        });
+                    }
+                    let collection = self.parse_expr()?;
+                    let filter = if self.eat_ident("if") {
+                        Some(Box::new(self.parse_expr()?))
+                    } else {
+                        None
+                    };
+                    self.expect_sym(")")?;
+                    self.last_arg_names = vec![None];
+                    return Ok(Expr::Comprehension {
+                        kind: fname,
+                        expr: Box::new(first_expr),
+                        var,
+                        collection: Box::new(collection),
+                        filter,
+                    });
+                }
+            }
+            self.pos = save_pos;
+            self.last_arg_names = save_names;
+        }
+        let (args, lambdas) = self.parse_call_args_ext()?;
+        if matches!(fname.as_str(), "forall" | "exists" | "sum" | "count")
+            && args.len() == 2
+            && lambdas.len() == 2
+            && lambdas[0].is_none()
+        {
+            if let Some((var, body)) = &lambdas[1] {
+                return Ok(Expr::Quantifier {
+                    kind: fname,
+                    collection: Box::new(args[0].clone()),
+                    var: var.clone(),
+                    body: Box::new(body.clone()),
+                });
+            }
+        }
+        Ok(Expr::Call(fname, args))
+    }
+
     fn parse_postfix(&mut self) -> Result<Expr, ParseError> {
         let mut expr = self.parse_primary()?;
         loop {
             if self.eat_sym(".") {
                 let (fld, _) = self.expect_ident()?;
                 if self.eat_sym("(") {
-                    let args = self.parse_call_args()?;
-                    expr = Expr::Call(format!("{}.{fld}", expr.to_source()), args);
+                    let fname = format!("{}.{fld}", expr.to_source());
+                    expr = self.parse_call_or_quantifier(fname)?;
                 } else {
                     expr = Expr::Field(Box::new(expr), fld);
                 }
+            } else if self.eat_sym("[") {
+                let idx = self.parse_expr()?;
+                self.expect_sym("]")?;
+                expr = Expr::Index(Box::new(expr), Box::new(idx));
             } else if self.eat_sym("(") {
-                let args = self.parse_call_args()?;
-                expr = Expr::Call(expr.to_source(), args);
+                let fname = expr.to_source();
+                expr = self.parse_call_or_quantifier(fname)?;
             } else {
                 break;
             }
@@ -517,10 +622,26 @@ impl Cursor {
         Ok(expr)
     }
 
-    fn parse_call_args(&mut self) -> Result<Vec<Expr>, ParseError> {
+    fn parse_call_args_ext(&mut self) -> Result<(Vec<Expr>, Vec<Option<(String, Expr)>>), ParseError> {
         let mut args = Vec::new();
         let mut names = Vec::new();
+        let mut lambdas = Vec::new();
         while !self.at_sym(")") && !matches!(self.peek().kind, TokKind::Eof) {
+            // Lambda argument `x => expr` (used by quantifiers and Db.where).
+            if matches!(self.peek().kind, TokKind::Ident(_))
+                && matches!(self.toks.get(self.pos + 1).map(|t| &t.kind), Some(TokKind::Sym(s)) if s == "=>")
+            {
+                let (var, _) = self.expect_ident()?;
+                self.next(); // '=>'
+                let body = self.parse_expr()?;
+                args.push(Expr::Binary(Box::new(Expr::Name(var.clone())), "=>".to_string(), Box::new(body.clone())));
+                names.push(None);
+                lambdas.push(Some((var, body)));
+                if !self.eat_sym(",") {
+                    break;
+                }
+                continue;
+            }
             // Named-arg prefix `name:` (construction fields); kept for Stmt::Construct.
             let mut name = None;
             if matches!(self.peek().kind, TokKind::Ident(_))
@@ -533,13 +654,14 @@ impl Cursor {
             }
             args.push(self.parse_expr()?);
             names.push(name);
+            lambdas.push(None);
             if !self.eat_sym(",") {
                 break;
             }
         }
         self.expect_sym(")")?;
         self.last_arg_names = names;
-        Ok(args)
+        Ok((args, lambdas))
     }
 
     fn parse_primary(&mut self) -> Result<Expr, ParseError> {
@@ -571,6 +693,7 @@ impl Cursor {
     }
 
     fn parse_program(&mut self) -> Result<Program, ParseError> {
+        let mut fabrics = Vec::new();
         let mut imports = Vec::new();
         let mut systems = Vec::new();
         let mut transitions = Vec::new();
@@ -579,7 +702,16 @@ impl Cursor {
             if matches!(self.peek().kind, TokKind::Eof) {
                 break;
             }
-            if self.eat_ident("import") {
+            if self.at_ident("fabrics")
+                && matches!(self.toks.get(self.pos + 1).map(|t| &t.kind), Some(TokKind::Ident(_)))
+            {
+                self.next();
+                fabrics.push(self.expect_ident()?.0);
+                while self.eat_sym(",") {
+                    fabrics.push(self.expect_ident()?.0);
+                }
+                self.skip_line();
+            } else if self.eat_ident("import") {
                 let t = self.next();
                 if let TokKind::Str(path) = t.kind {
                     imports.push((
@@ -616,6 +748,7 @@ impl Cursor {
             }
         }
         Ok(Program {
+            fabrics,
             imports,
             systems,
             transitions,
@@ -645,6 +778,9 @@ impl Cursor {
             defs: Vec::new(),
             queries: Vec::new(),
             stores: Vec::new(),
+            streams: Vec::new(),
+            stitches: Vec::new(),
+            seams: Vec::new(),
             principals: Vec::new(),
             contracts: Vec::new(),
             workflows: Vec::new(),
@@ -704,6 +840,17 @@ impl Cursor {
                 sys.principals.push(self.parse_principal()?);
             } else if self.at_ident("store") {
                 sys.stores.push(self.parse_store()?);
+            } else if self.at_ident("stream") {
+                sys.streams.push(self.parse_stream()?);
+            } else if self.at_ident("stitch") {
+                sys.stitches.push(self.parse_stitch()?);
+            } else if self.at_ident("seam") {
+                let sm = self.parse_seam()?;
+                self.unsupported.push(Unsupported {
+                    construct: format!("seam `{}` is verified only by the Python compiler", sm.name),
+                    span: sm.span,
+                });
+                sys.seams.push(sm);
             } else if self.at_ident("contract") {
                 sys.contracts.push(self.parse_contract()?);
             } else if self.eat_ident("workflow") {
@@ -1194,7 +1341,11 @@ impl Cursor {
                 transitions.push(st);
             } else if self.eat_ident("invariant") {
                 let (iname, ispan) = self.expect_ident()?;
-                let scope = if self.eat_ident("on") {
+                let scope = if self.eat_ident("pairwise") {
+                    let _ = self.parse_ident_list()?;
+                    self.push_unverified(format!("pairwise invariant {name}.{iname}"), &tok);
+                    Some("pairwise".to_string())
+                } else if self.eat_ident("on") {
                     let (sc, sspan) = self.expect_ident()?;
                     if !matches!(sc.as_str(), "create" | "update") {
                         return Err(ParseError {
@@ -1433,6 +1584,127 @@ impl Cursor {
         }
     }
 
+    fn parse_stream(&mut self) -> Result<Stream, ParseError> {
+        let tok = self.next(); // 'stream'
+        let (name, _) = self.expect_ident()?;
+        self.expect_sym(":")?;
+        let tname = self.parse_type_name()?;
+        let (kind, payload) = if let Some((k, rest)) = tname.split_once('<') {
+            (k.to_string(), rest.trim_end_matches('>').trim().to_string())
+        } else {
+            (tname, String::new())
+        };
+        self.skip_line();
+        Ok(Stream {
+            name,
+            kind,
+            payload,
+            span: Self::tok_span(&tok, 6),
+        })
+    }
+
+    fn parse_param_list(&mut self) -> Result<Vec<Param>, ParseError> {
+        self.expect_sym("(")?;
+        let mut params = Vec::new();
+        while !self.at_sym(")") && !matches!(self.peek().kind, TokKind::Eof) {
+            let (pname, _) = self.expect_ident()?;
+            self.expect_sym(":")?;
+            let pt = self.parse_type_name()?;
+            params.push(Param { name: pname, type_name: pt });
+            if !self.eat_sym(",") {
+                break;
+            }
+        }
+        self.expect_sym(")")?;
+        Ok(params)
+    }
+
+    fn parse_stitch(&mut self) -> Result<Stitch, ParseError> {
+        let tok = self.next(); // 'stitch'
+        let (name, _) = self.expect_ident()?;
+        let brace = self.parse_block_start()?;
+        let mut items = Vec::new();
+        while !self.at_block_end(brace) {
+            self.skip_newlines();
+            if self.at_block_end(brace) {
+                break;
+            }
+            let _ = self.eat_sym("|");
+            if !matches!(self.peek().kind, TokKind::Ident(_)) {
+                self.skip_line();
+                continue;
+            }
+            let (iname, _) = self.expect_ident()?;
+            let params = if self.at_sym("(") {
+                self.parse_param_list()?
+            } else {
+                Vec::new()
+            };
+            items.push((iname, params));
+            self.skip_line();
+        }
+        self.eat_block_end(brace)?;
+        Ok(Stitch {
+            name,
+            items,
+            span: Self::tok_span(&tok, 6),
+        })
+    }
+
+    fn parse_seam(&mut self) -> Result<Seam, ParseError> {
+        let tok = self.next(); // 'seam'
+        let (name, _) = self.expect_ident()?;
+        let params = if self.at_sym("(") {
+            self.parse_param_list()?
+        } else {
+            Vec::new()
+        };
+        let binds = if self.eat_ident("binds") {
+            Some(self.expect_ident()?.0)
+        } else {
+            None
+        };
+        let brace = self.parse_block_start()?;
+        let mut guarantees = Vec::new();
+        let mut has_on_stitch = false;
+        let mut has_on_run = false;
+        while !self.at_block_end(brace) {
+            self.skip_newlines();
+            if self.at_block_end(brace) {
+                break;
+            }
+            if self.eat_ident("guarantee") {
+                let _ = self.eat_sym(":");
+                while !matches!(self.peek().kind, TokKind::Newline | TokKind::Dedent | TokKind::Eof) && !self.at_sym("}") {
+                    if let TokKind::Ident(g) = self.next().kind {
+                        guarantees.push(g);
+                    }
+                }
+                self.skip_newlines();
+            } else if self.eat_ident("onRun") {
+                has_on_run = true;
+                self.skip_block_or_line()?;
+            } else if self.at_ident("on")
+                && matches!(self.toks.get(self.pos + 1).map(|t| &t.kind), Some(TokKind::Ident(s)) if s == "stitch")
+            {
+                has_on_stitch = true;
+                self.skip_block_or_line()?;
+            } else {
+                self.skip_block_or_line()?;
+            }
+        }
+        self.eat_block_end(brace)?;
+        Ok(Seam {
+            name,
+            params,
+            binds,
+            guarantees,
+            has_on_stitch,
+            has_on_run,
+            span: Self::tok_span(&tok, 4),
+        })
+    }
+
     fn parse_stmt(&mut self) -> Result<Stmt, ParseError> {
         let t = self.peek().clone();
         let span = Span {
@@ -1481,6 +1753,62 @@ impl Cursor {
         if self.eat_ident("if") {
             return self.parse_if_tail(span);
         }
+        if self.eat_ident("for") {
+            let (var, _) = self.expect_ident()?;
+            if !self.eat_ident("in") {
+                let tk = self.peek();
+                return Err(ParseError {
+                    code: "LXP001".to_string(),
+                    message: format!("expected `in` in for statement, got {:?}", tk.kind),
+                    line: tk.line,
+                    col: tk.col,
+                });
+            }
+            let iterable = self.parse_expr()?;
+            let brace = self.parse_block_start()?;
+            let mut body = Vec::new();
+            while !self.at_block_end(brace) {
+                self.skip_newlines();
+                if self.at_block_end(brace) {
+                    break;
+                }
+                body.push(self.parse_stmt()?);
+            }
+            self.eat_block_end(brace)?;
+            return Ok(Stmt::For { var, iterable, body, span });
+        }
+        if self.eat_ident("while") {
+            let condition = self.parse_expr()?;
+            let mut invariants = Vec::new();
+            let mut decreases = Vec::new();
+            while self.at_ident("invariant") || self.at_ident("decreases") {
+                if self.eat_ident("invariant") {
+                    invariants.push(self.parse_expr()?);
+                } else {
+                    self.next();
+                    decreases.push(self.parse_expr()?);
+                }
+            }
+            let brace = self.parse_block_start()?;
+            let mut body = Vec::new();
+            while !self.at_block_end(brace) {
+                self.skip_newlines();
+                if self.at_block_end(brace) {
+                    break;
+                }
+                if self.eat_ident("invariant") {
+                    invariants.push(self.parse_expr()?);
+                    self.skip_line();
+                } else if self.eat_ident("decreases") {
+                    decreases.push(self.parse_expr()?);
+                    self.skip_line();
+                } else {
+                    body.push(self.parse_stmt()?);
+                }
+            }
+            self.eat_block_end(brace)?;
+            return Ok(Stmt::While { condition, invariants, decreases, body, span });
+        }
         if self.eat_ident("return") {
             let value = self.parse_expr()?;
             self.skip_line();
@@ -1510,7 +1838,13 @@ impl Cursor {
                 if let Expr::Name(ref binding) = expr {
                     let rhs = self.parse_expr()?;
                     if let Expr::Call(ref cname, ref args) = rhs {
-                        if cname.ends_with(".get") && args.len() == 2 {
+                        if cname.ends_with(".where") {
+                            self.skip_line();
+                            return Ok(Stmt::Other {
+                                kind: "WhereStatement".to_string(),
+                                span,
+                            });
+                        } else if cname.ends_with(".get") && args.len() == 2 {
                             if let (Some(Expr::Name(ent_name)), Some(key)) = (args.first(), args.get(1)) {
                                 let reject = self.parse_optional_reject();
                                 self.skip_line();
@@ -1570,6 +1904,14 @@ impl Cursor {
             });
         }
         if let Expr::Call(ref cname, ref args) = expr {
+            if cname.ends_with(".emit") && args.len() == 1 {
+                self.skip_line();
+                return Ok(Stmt::Emit {
+                    stream: cname.trim_end_matches(".emit").to_string(),
+                    value: args[0].clone(),
+                    span,
+                });
+            }
             if cname.ends_with(".save") {
                 let bindings = args
                     .iter()

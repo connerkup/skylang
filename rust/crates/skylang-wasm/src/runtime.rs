@@ -502,6 +502,16 @@ fn eval_expr(
         }
         Expr::Binary(l, op, r) => eval_binary(l, op, r, vars, ctx, in_curr, step_ctr),
         Expr::Call(name, args) => eval_call(name, args, vars, ctx, step_ctr),
+        Expr::IfExpr { condition, then_expr, else_expr } => {
+            match eval_expr(condition, vars, ctx, false, step_ctr)? {
+                Val::Bool(true) => eval_expr(then_expr, vars, ctx, in_curr, step_ctr),
+                Val::Bool(false) => eval_expr(else_expr, vars, ctx, in_curr, step_ctr),
+                other => Err(RtErr::new("type_error", format!("expected Bool in if-expression, got {}", other.summary()))),
+            }
+        }
+        Expr::Index(_, _) => Err(RtErr::new("unsupported", "array indexing is outside the browser live runtime subset")),
+        Expr::Quantifier { kind, .. } => Err(RtErr::new("unsupported", format!("quantifier `{kind}` is outside the browser live runtime subset"))),
+        Expr::Comprehension { kind, .. } => Err(RtErr::new("unsupported", format!("comprehension `{kind}` is outside the browser live runtime subset"))),
     }
 }
 
@@ -530,6 +540,17 @@ fn eval_binary(
         return match lv {
             Val::Bool(true) => Ok(Val::Bool(true)),
             Val::Bool(false) => match eval_expr(r, vars, ctx, false, step_ctr)? {
+                Val::Bool(rb) => Ok(Val::Bool(rb)),
+                other => Err(RtErr::new("type_error", format!("expected Bool, got {}", other.summary()))),
+            },
+            other => Err(RtErr::new("type_error", format!("expected Bool, got {}", other.summary()))),
+        };
+    }
+    if op == "==>" {
+        let lv = eval_expr(l, vars, ctx, false, step_ctr)?;
+        return match lv {
+            Val::Bool(false) => Ok(Val::Bool(true)),
+            Val::Bool(true) => match eval_expr(r, vars, ctx, false, step_ctr)? {
                 Val::Bool(rb) => Ok(Val::Bool(rb)),
                 other => Err(RtErr::new("type_error", format!("expected Bool, got {}", other.summary()))),
             },
@@ -603,6 +624,17 @@ fn eval_binary(
             (a, b) => Err(RtErr::new(
                 "type_error",
                 format!("cannot divide {} by {}", a.summary(), b.summary()),
+            )),
+        },
+        "%" => match (lv, rv) {
+            (Val::Int(_), Val::Int(0)) => Err(RtErr::new("runtime_error", "modulo by zero")),
+            (Val::Int(a), Val::Int(b)) => a
+                .checked_rem(b)
+                .map(Val::Int)
+                .ok_or_else(|| RtErr::new("overflow", "integer modulo overflow")),
+            (a, b) => Err(RtErr::new(
+                "type_error",
+                format!("cannot take modulo of {} by {}", a.summary(), b.summary()),
             )),
         },
         "==" | "!=" => {
@@ -1266,6 +1298,35 @@ impl<'a> ExecEnv<'a> {
                         "ok",
                     );
                     self.exec_stmts(if taken { then_body } else { else_body })?;
+                }
+                Stmt::While { condition, body, span, .. } => {
+                    let mut iters = 0usize;
+                    loop {
+                        let cond = eval_expr(condition, &self.vars, self.ctx, false, &mut self.step_ctr)?;
+                        match cond {
+                            Val::Bool(false) => break,
+                            Val::Bool(true) => {
+                                iters += 1;
+                                self.step_ctr += 1;
+                                if iters > 10_000 || self.step_ctr > 100_000 {
+                                    self.log(span.line, "while", "while", "step budget exceeded".to_string(), "error");
+                                    return Err(RtErr::new("runtime_error", "while loop exceeded browser step budget"));
+                                }
+                                self.exec_stmts(body)?;
+                            }
+                            other => {
+                                return Err(RtErr::new("type_error", format!("expected Bool in while condition, got {}", other.summary())));
+                            }
+                        }
+                    }
+                }
+                Stmt::For { span, .. } => {
+                    self.log(span.line, "unsupported", "for", "for-loop outside browser runtime subset".to_string(), "error");
+                    return Err(RtErr::new("unsupported", "For loop is outside the browser live runtime subset"));
+                }
+                Stmt::Emit { stream, span, .. } => {
+                    self.log(span.line, "unsupported", &format!("{stream}.emit"), "stream emit outside browser runtime subset".to_string(), "error");
+                    return Err(RtErr::new("unsupported", format!("Stream emit `{stream}.emit` is outside the browser live runtime subset")));
                 }
                 Stmt::Save { bindings, span } => {
                     let dirty;

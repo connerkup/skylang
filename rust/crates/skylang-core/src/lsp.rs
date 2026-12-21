@@ -336,6 +336,41 @@ fn hover_at(doc: &DocState, line: usize, ch: usize) -> JsonValue {
                 return markdown_hover(md);
             }
         }
+        for sm in &sys.streams {
+            if sm.name == token {
+                let md = format!(
+                    "**stream `{}`**: `{}<{}>`{}",
+                    sm.name,
+                    sm.kind,
+                    sm.payload,
+                    origin_suffix(doc, "stream", &sm.name)
+                );
+                return markdown_hover(md);
+            }
+        }
+        for sx in &sys.stitches {
+            if sx.name == token {
+                let items: Vec<String> = sx.items.iter().map(|(n, _)| format!("`{n}`")).collect();
+                let md = format!(
+                    "**stitch `{}`**\n- events: {}{}",
+                    sx.name,
+                    if items.is_empty() { "none".to_string() } else { items.join(", ") },
+                    origin_suffix(doc, "stitch", &sx.name)
+                );
+                return markdown_hover(md);
+            }
+        }
+        for se in &sys.seams {
+            if se.name == token {
+                let md = format!(
+                    "**seam `{}`**{}{}",
+                    se.name,
+                    se.binds.as_deref().map(|b| format!(" binds `{b}`")).unwrap_or_default(),
+                    origin_suffix(doc, "seam", &se.name)
+                );
+                return markdown_hover(md);
+            }
+        }
         for con in &sys.contracts {
             if con.name == token {
                 let ps: Vec<String> = con
@@ -398,6 +433,9 @@ fn definition_at(doc: &DocState, line: usize, ch: usize) -> JsonValue {
             "refinement",
             "policy",
             "store",
+            "stream",
+            "stitch",
+            "seam",
             "contract",
             "record",
             "adt",
@@ -447,6 +485,21 @@ fn definition_at(doc: &DocState, line: usize, ch: usize) -> JsonValue {
                 locs.push(location(&doc.uri, st.span));
             }
         }
+        for sm in &sys.streams {
+            if sm.name == token {
+                locs.push(location(&doc.uri, sm.span));
+            }
+        }
+        for sx in &sys.stitches {
+            if sx.name == token {
+                locs.push(location(&doc.uri, sx.span));
+            }
+        }
+        for se in &sys.seams {
+            if se.name == token {
+                locs.push(location(&doc.uri, se.span));
+            }
+        }
         for con in &sys.contracts {
             if con.name == token {
                 locs.push(location(&doc.uri, con.span));
@@ -475,6 +528,15 @@ fn doc_symbols(doc: &DocState) -> JsonValue {
         }
         for st in &sys.stores {
             children.push(symbol_item(&st.name, "store", 13, st.span, Vec::new()));
+        }
+        for sm in &sys.streams {
+            children.push(symbol_item(&sm.name, "stream", 13, sm.span, Vec::new()));
+        }
+        for sx in &sys.stitches {
+            children.push(symbol_item(&sx.name, "stitch", 10, sx.span, Vec::new()));
+        }
+        for se in &sys.seams {
+            children.push(symbol_item(&se.name, "seam", 12, se.span, Vec::new()));
         }
         for con in &sys.contracts {
             children.push(symbol_item(&con.name, "contract", 6, con.span, Vec::new()));

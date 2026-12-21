@@ -39,30 +39,15 @@ EXPECTED = {
     "examples/grid_control_tower/credit_ledger.lx": _PY_HALTS,
     "examples/grid_control_tower/depot_qc.lx": _PY_HALTS,
     "examples/grid_control_tower/fulfillment.lx": _PY_HALTS,
-    # v1.3-5: resolved multi-file project (98/98 modeled obligations agree); only
-    # `e3.external_boundary` (forge joint) is Python-only, and native fails closed via LXE303.
-    "examples/grid_control_tower/main.lx": {
-        "status": "differ",
-        "python_only_keys": ["HeliosGridControlTower/HeliosGridControlTower/e3.external_boundary"],
-    },
+    "examples/grid_control_tower/main.lx": _AGREE,
     "examples/laser_forge/FulfillmentCore.lx": _AGREE,
     "examples/laser_forge/migration.lx": _AGREE,
     "examples/laser_forge/worlddiff/base.lx": _AGREE,
     "examples/laser_forge/worlddiff/ours.lx": _AGREE,
     "examples/laser_forge/worlddiff/theirs.lx": _AGREE,
-    # Native does not model forge joints / workflows yet, so it lacks the
-    # `e3.external_boundary` obligation (the file still fails natively via LXE303).
-    "examples/multi_fabric_showcase/main.lx": {
-        "status": "differ",
-        "python_only_keys": ["MultiFabricShowcase/MultiFabricShowcase/e3.external_boundary"],
-    },
+    "examples/multi_fabric_showcase/main.lx": _AGREE,
     "examples/polyglot_control_plane/ledger.lx": _AGREE,
-    # v1.3-5: resolved multi-file project (4/4 modeled obligations agree); only
-    # `e3.external_boundary` (forge/fabric joint) is Python-only, and native fails closed via LXE303.
-    "examples/polyglot_control_plane/main.lx": {
-        "status": "differ",
-        "python_only_keys": ["HeliosControlPlane/HeliosControlPlane/e3.external_boundary"],
-    },
+    "examples/polyglot_control_plane/main.lx": _AGREE,
     "examples/proof_potent_v1/ProofPotentV1.lx": _AGREE,
     "examples/realworld_app/RealWorldApp.lx": _PY_HALTS,
     "examples/space_defender_game/SpaceDefender.lx": _PY_HALTS,
