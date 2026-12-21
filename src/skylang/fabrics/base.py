@@ -121,12 +121,12 @@ def emit_ts_contract_wrapper(
     ]
     body_parts = (
         pre_checks
-        + [f"  const result = {invoke_expr} as {ret_ts};"]
+        + [f"  const result = (await {invoke_expr}) as {ret_ts};"]
         + ret_guards
         + post_checks
         + ["  return result;"]
     )
-    return f"function {fn_ident}({params_ts}): {ret_ts} {{\n" + "\n".join(body_parts) + "\n}"
+    return f"async function {fn_ident}({params_ts}): Promise<{ret_ts}> {{\n" + "\n".join(body_parts) + "\n}"
 
 
 class FabricValidationError(Exception):

@@ -22,7 +22,7 @@ from skylang.fabrics.base import (
 )
 
 NATIVE_BRIDGE_HELPER = '''
-function _invokeNativeFabric(binPath: string, fnName: string, args: unknown[], timeoutMs: number): any {
+function _invokeNativeFabric(binPath: string, fnName: string, args: unknown[], timeoutMs: number): Promise<any> {
   return _invokeOneShotFabric(binPath, fnName, args, timeoutMs);
 }
 '''

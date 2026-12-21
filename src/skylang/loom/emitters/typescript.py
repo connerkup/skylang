@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+from dataclasses import fields, is_dataclass
 from decimal import Decimal
 import hashlib
 import json
@@ -69,6 +70,25 @@ def _table(entity: str) -> str:
 
 def _router_name(contract_name: str) -> str:
     return contract_name[:1].lower() + contract_name[1:] + "Router"
+
+
+def _has_fabric_call(expr, fabric_names: set[str] | None) -> bool:
+    if not fabric_names:
+        return False
+    if isinstance(expr, CallExpr) and "." in expr.function and expr.function.split(".", 1)[0] in fabric_names:
+        return True
+    if isinstance(expr, (list, tuple)):
+        return any(_has_fabric_call(item, fabric_names) for item in expr)
+    if is_dataclass(expr):
+        return any(_has_fabric_call(getattr(expr, field.name), fabric_names) for field in fields(expr))
+    return False
+
+
+def _ts_foreign_call(function: str, args: str, fabric_names: set[str] | None) -> str:
+    name = function.replace(".", "_")
+    if fabric_names and function.split(".", 1)[0] in fabric_names:
+        return f"(await _fabric_{name}({args}))"
+    return f"_forge_{name}({args})"
 
 
 def _ts_expr(
@@ -155,6 +175,19 @@ def _ts_expr(
             inner_bindings.add(expr.var_name)
         body_js = _ts_expr(expr.body, inner_bindings, enums, name_map, fabric_names, adts, entity_list_vars)
         v = expr.var_name
+        if _has_fabric_call(expr.body, fabric_names):
+            if expr.kind == "forall":
+                update, result = f"if (!({body_js})) return false;", "true"
+            elif expr.kind == "exists":
+                update, result = f"if ({body_js}) return true;", "false"
+            else:
+                term = f"(({body_js}) ? 1 : 0)" if expr.kind == "count" else f"({body_js})"
+                update, result = f"$total += {term};", "$total"
+            init = "let $total = 0; " if result == "$total" else ""
+            return (
+                f"(await (async ($items) => {{ {init}for (const {v} of $items) "
+                f"{{ {update} }} return {result}; }})({arr_js}))"
+            )
         if expr.kind == "forall":
             return f"({arr_js}.every(({v}: any) => ({body_js})))"
         if expr.kind == "exists":
@@ -183,7 +216,10 @@ def _ts_expr(
                             break
                 body_js = _ts_expr(arm.body, bindings, enums, arm_map, fabric_names, adts, entity_list_vars)
                 cases.append(f'case "{vname}": return {body_js};')
-        return f'((_m: any) => {{ switch (_m.tag) {{ {" ".join(cases)} }} }})({subj_js})'
+        switch = f'(_m: any) => {{ switch (_m.tag) {{ {" ".join(cases)} }} }}'
+        if any(_has_fabric_call(arm.body, fabric_names) for arm in expr.arms):
+            return f"(await (async {switch})({subj_js}))"
+        return f"({switch})({subj_js})"
     if isinstance(expr, CallExpr):
         if expr.function == "UUID.generate":
             return "randomUUID()"
@@ -237,13 +273,10 @@ def _ts_expr(
                     ]
                     return f"({{ {', '.join(f_parts)} }})"
         if "." in expr.function:
-            mod_name, _fn_part = expr.function.split(".", 1)
-            prefix = "_fabric_" if (fabric_names and mod_name in fabric_names) else "_forge_"
-            fn_ident = prefix + expr.function.replace(".", "_")
             rendered_args = ", ".join(
                 _ts_expr(a, bindings, enums, name_map, fabric_names, adts, entity_list_vars) for a in expr.args
             )
-            return f"{fn_ident}({rendered_args})"
+            return _ts_foreign_call(expr.function, rendered_args, fabric_names)
     raise ValueError(f"unsupported TypeScript expression {type(expr).__name__}")
 
 
@@ -590,7 +623,13 @@ def _emit_principal_decl(principal: PrincipalDecl, refinements: dict | None = No
     return f"export interface {principal.name} {{ {props}; }}\n"
 
 
-def _emit_where_filters(pred: Expression, row_var: str, entity_bindings: set[str], value_names: set[str]) -> list[str]:
+def _emit_where_filters(
+    pred: Expression,
+    row_var: str,
+    entity_bindings: set[str],
+    value_names: set[str],
+    fabric_names: set[str] | None = None,
+) -> list[str]:
     clauses: list[Expression] = []
 
     def flatten_and(e: Expression) -> None:
@@ -625,7 +664,7 @@ def _emit_where_filters(pred: Expression, row_var: str, entity_bindings: set[str
             )
             if left_is_row and not right_is_row:
                 col = _col(clause.left.field)
-                rhs_js = _constructor_value(clause.right, {}, value_names, entity_bindings)
+                rhs_js = _constructor_value(clause.right, {}, value_names, entity_bindings, fabric_names)
                 if clause.op == "==" and rhs_js == "null":
                     lines.append(f'.whereNull("{col}")')
                     continue
@@ -637,7 +676,7 @@ def _emit_where_filters(pred: Expression, row_var: str, entity_bindings: set[str
                 continue
             if right_is_row and not left_is_row:
                 col = _col(clause.right.field)
-                lhs_js = _constructor_value(clause.left, {}, value_names, entity_bindings)
+                lhs_js = _constructor_value(clause.left, {}, value_names, entity_bindings, fabric_names)
                 if clause.op == "==" and lhs_js == "null":
                     lines.append(f'.whereNull("{col}")')
                     continue
@@ -890,7 +929,7 @@ def _emit_router_body(
                 emitted_early_lookups.add(op.binding)
                 early_lock_lines.extend(
                     [
-                        f'    const {op.binding} = await trx("{tbl_name}").where({{ id: {_ts_expr(op.key, entity_bindings, enum_names)} }}).forUpdate().first();',
+                        f'    const {op.binding} = await trx("{tbl_name}").where({{ id: {_ts_expr(op.key, entity_bindings, enum_names, fabric_names=fabric_names)} }}).forUpdate().first();',
                         f'    if (!{op.binding}) throw new HttpError(404, "{op.reject_code}");',
                     ]
                 )
@@ -898,8 +937,15 @@ def _emit_router_body(
                 op0, op1 = ops_group
                 emitted_early_lookups.add(op0.binding)
                 emitted_early_lookups.add(op1.binding)
-                k0 = _ts_expr(op0.key, entity_bindings, enum_names)
-                k1 = _ts_expr(op1.key, entity_bindings, enum_names)
+                keys = []
+                for op in (op0, op1):
+                    key = _ts_expr(op.key, entity_bindings, enum_names, fabric_names=fabric_names)
+                    if _has_fabric_call(op.key, fabric_names):
+                        kvar = f"_lkKey_{op.binding}"
+                        early_lock_lines.append(f"    const {kvar} = {key};")
+                        key = kvar
+                    keys.append(key)
+                k0, k1 = keys
                 nk0 = _norm_key(k0)
                 nk1 = _norm_key(k1)
                 if len(group_mutated) >= 2:
@@ -933,7 +979,7 @@ def _emit_router_body(
                     kvar = f"_lkKey_{op.binding}"
                     key_vars.append(kvar)
                     early_lock_lines.append(
-                        f"    const {kvar} = {_ts_expr(op.key, entity_bindings, enum_names)};"
+                        f"    const {kvar} = {_ts_expr(op.key, entity_bindings, enum_names, fabric_names=fabric_names)};"
                     )
                     if op.binding in mutated_bindings:
                         mut_norm_vars.append(_norm_key(kvar))
@@ -1030,7 +1076,7 @@ def _emit_router_body(
                 lock_suffix = "" if is_query else ".forUpdate()"
                 operation_lines.extend(
                     [
-                        f'{pad}const {operation.binding} = await trx("{_table(operation.entity)}").where({{ id: {_ts_expr(operation.key, entity_bindings, enum_names)} }}){lock_suffix}.first();',
+                        f'{pad}const {operation.binding} = await trx("{_table(operation.entity)}").where({{ id: {_ts_expr(operation.key, entity_bindings, enum_names, fabric_names=fabric_names)} }}){lock_suffix}.first();',
                         f'{pad}if (!{operation.binding}) throw new HttpError(404, "{operation.reject_code}");',
                     ]
                 )
@@ -1059,6 +1105,7 @@ def _emit_router_body(
                         operation.row_var,
                         entity_bindings,
                         value_names,
+                        fabric_names,
                     )
                 )
                 operation_lines.append(
@@ -1205,7 +1252,7 @@ def _emit_router_body(
 {pad}  contract_name: "{contract.name}",
 {pad}  idempotency_key: {idempotency},
 {pad}  effect_name: "{effect}",
-{pad}  payload: JSON.stringify({{ eventId: stableEventId({idempotency}, "{effect}"), data: {_ts_expr(operation.value, entity_bindings, enum_names)} }})
+{pad}  payload: JSON.stringify({{ eventId: stableEventId({idempotency}, "{effect}"), data: {_ts_expr(operation.value, entity_bindings, enum_names, fabric_names=fabric_names)} }})
 {pad}}});'''
                 )
 
@@ -1468,13 +1515,10 @@ def _ts_seam_expr(
                     ]
                     return f"({{ {', '.join(f_parts)} }})"
         if "." in expr.function:
-            mod_name, _fn_part = expr.function.split(".", 1)
-            prefix = "_fabric_" if (fabric_names and mod_name in fabric_names) else "_forge_"
-            fn_ident = prefix + expr.function.replace(".", "_")
             args_str = ", ".join(
                 _ts_seam_expr(a, member_vars, locals_set, fabric_names, adts) for a in expr.args
             )
-            return f"{fn_ident}({args_str})"
+            return _ts_foreign_call(expr.function, args_str, fabric_names)
     raise ValueError(f"unsupported seam expression {type(expr).__name__}")
 
 
@@ -1555,8 +1599,14 @@ def _ts_seam_stmt(
                 arm_body = "\n".join(arm_body_lines)
                 lines.append(f'{spacing}  case "{vname}": {{\n{arm_body}\n{spacing}    break;\n{spacing}  }}')
         if not has_wildcard:
+            # TypeScript only narrows the whole event to never for a union.
+            exhaustiveness = (
+                f"{spacing}    const _exhaustive: never = {subj_str};\n"
+                if len(stitch_items) != 1
+                else ""
+            )
             lines.append(
-                f'{spacing}  default: {{\n{spacing}    const _exhaustive: never = {subj_str};\n'
+                f'{spacing}  default: {{\n{exhaustiveness}'
                 f'{spacing}    throw new HttpError(400, "UNKNOWN_STITCH_EVENT");\n{spacing}  }}'
             )
         lines.append(f"{spacing}}}")

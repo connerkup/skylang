@@ -64,7 +64,8 @@ def _is_annotation_compatible(
 
 
 PYTHON_BRIDGE_HELPER = '''
-import { spawnSync as _pyProbeSpawnSync } from "node:child_process";
+import { execFile as _pyProbeExecFile } from "node:child_process";
+import { promisify as _pyPromisify } from "node:util";
 
 const _PY_PERSISTENT_WORKER = [
   "import importlib.util, json, sys",
@@ -93,24 +94,27 @@ const _PY_PERSISTENT_WORKER = [
   "    sys.stdout.flush()",
 ].join("\\n");
 
-let _RESOLVED_PY_BIN: string | null = null;
-function _resolvePythonBin(): string {
-  if (_RESOLVED_PY_BIN) return _RESOLVED_PY_BIN;
+const _probePython = _pyPromisify(_pyProbeExecFile);
+let _RESOLVING_PY_BIN: Promise<string> | undefined;
+async function _resolvePythonBin(): Promise<string> {
   const candidates = process.env.SKYLANG_PYTHON_BIN
     ? [process.env.SKYLANG_PYTHON_BIN]
     : (process.platform === "win32" ? ["python", "python3"] : ["python3", "python"]);
   for (const bin of candidates) {
-    const probe = _pyProbeSpawnSync(bin, ["-c", "import sys"], { encoding: "utf8", timeout: 3000, windowsHide: true });
-    if (!probe.error && probe.status === 0) {
-      _RESOLVED_PY_BIN = bin;
+    try {
+      await _probePython(bin, ["-c", "import sys"], { timeout: 3000, windowsHide: true });
       return bin;
-    }
+    } catch {}
   }
   throw new HttpError(502, "FABRIC_RUNTIME_ERROR");
 }
 
-function _invokePythonFabric(modulePath: string, fnName: string, args: unknown[], timeoutMs: number, poolSize = 1, memoryMb = 256): any {
-  const bin = _resolvePythonBin();
+async function _invokePythonFabric(modulePath: string, fnName: string, args: unknown[], timeoutMs: number, poolSize = 1, memoryMb = 256): Promise<any> {
+  _RESOLVING_PY_BIN ??= _resolvePythonBin().catch((error) => {
+    _RESOLVING_PY_BIN = undefined;
+    throw error;
+  });
+  const bin = await _RESOLVING_PY_BIN;
   return _invokePooledFabric(
     "python:" + bin,
     bin,

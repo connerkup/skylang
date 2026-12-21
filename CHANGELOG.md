@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Fabric calls await asynchronous child processes, so slow calls no longer block other requests to the generated Node server.
+
 ## [1.4.0] - 2026-12-20
 
 Re-locked E3 v2 verification kernel, multi-file native/Wasm resolution, five Loom expressiveness waves, `skylang.repair.v1` + `skylang mcp`, `skylang git-merge`, release automation, and the 36-trial 2-domain benchmark report (`ClearLedger-Crucible` + `AllocVerify`). Full release notes: [`docs/V1_4_RELEASE_NOTES.md`](docs/V1_4_RELEASE_NOTES.md). Benchmarks: [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
