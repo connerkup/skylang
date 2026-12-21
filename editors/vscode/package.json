@@ -2,7 +2,7 @@
   "name": "skylang-vscode",
   "displayName": "SkyLang (Loom & Forge)",
   "description": "Deterministic Language Server, diagnostics, hover proof tiers, go-to-definition, and syntax highlighting for SkyLang (.lx, .z).",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "license": "MIT",
   "repository": {
     "type": "git",

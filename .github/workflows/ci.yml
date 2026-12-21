@@ -79,6 +79,7 @@ jobs:
             tests/test_pairwise_and_partial_unique.py \
             tests/test_verified_queries.py \
             tests/test_craftsman_ergonomics.py \
+            tests/test_diagnostic_hints.py \
             tests/test_transition_verification.py \
             tests/test_multirow_aliasing_and_distinct.py \
             tests/test_numeric_tower.py \

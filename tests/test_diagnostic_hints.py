@@ -157,8 +157,8 @@ def test_lxp001_chained_field_access_after_call_hint():
     assert "hint: field mutation requires a named entity binding ('row.field = ...')" in str(exc_info.value)
 
 
-def test_lxp001_list_indexing_hint():
-    bad = """system S {
+def test_list_indexing_parses_cleanly():
+    src = """system S {
   entity E {
     id: UUID
   }
@@ -170,9 +170,8 @@ def test_lxp001_list_indexing_hint():
   }
 }
 """
-    with pytest.raises(ParseError) as exc_info:
-        parse_source(bad)
-    assert "Loom List values do not support '[]' indexing" in str(exc_info.value)
+    program = parse_source(src)
+    assert program is not None
 
 
 def test_lxp001_suppresses_set_hint_in_clay_seam_and_patch():

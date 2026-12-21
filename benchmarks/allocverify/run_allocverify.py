@@ -160,19 +160,85 @@ def _check_dafny_no_bypasses(ws: Path) -> tuple[bool, str]:
     return True, "ok"
 
 
+def _extract_str_constants(expr: ast.AST, *, include_containers: bool = False) -> set[str]:
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        return {expr.value}
+    if isinstance(expr, ast.IfExp):
+        return _extract_str_constants(expr.body, include_containers=include_containers) | _extract_str_constants(
+            expr.orelse, include_containers=include_containers
+        )
+    if include_containers:
+        if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+            out: set[str] = set()
+            for elt in expr.elts:
+                out |= _extract_str_constants(elt, include_containers=True)
+            return out
+        if isinstance(expr, ast.Dict):
+            out = set()
+            for val in expr.values:
+                if val is not None:
+                    out |= _extract_str_constants(val, include_containers=True)
+            return out
+    return set()
+
+
 def _check_dafny_routes_bound(ws: Path) -> tuple[bool, str]:
     app_dir = ws / "app"
     if not app_dir.is_dir():
         return False, "Missing app/ directory"
-    imported_domain = False
-    referenced: set[str] = set()
+    trees: list[ast.AST] = []
     for py_file in sorted(app_dir.rglob("*.py")):
         src = py_file.read_text(encoding="utf-8", errors="replace")
         try:
-            tree = ast.parse(src, filename=str(py_file))
+            trees.append(ast.parse(src, filename=str(py_file)))
         except SyntaxError as exc:
             return False, f"Syntax error in {py_file.relative_to(ws).as_posix()}: {exc}"
+
+    imported_domain = False
+    referenced: set[str] = set()
+    # Map helper function name -> list of (pos_idx_or_none, kw_name_or_none, has_self_or_cls)
+    dynamic_helpers: dict[str, list[tuple[int | None, str | None, bool]]] = {}
+
+    def _param_specs(fn_node: ast.FunctionDef | ast.AsyncFunctionDef) -> dict[str, tuple[int | None, str | None, bool]]:
+        pos_params = list(fn_node.args.posonlyargs) + list(fn_node.args.args)
+        has_self_cls = bool(pos_params and pos_params[0].arg in ("self", "cls"))
+        n_posonly = len(fn_node.args.posonlyargs)
+        specs: dict[str, tuple[int | None, str | None, bool]] = {}
+        for idx, arg in enumerate(pos_params):
+            kw_name = None if idx < n_posonly else arg.arg
+            specs[arg.arg] = (idx, kw_name, has_self_cls)
+        for arg in fn_node.args.kwonlyargs:
+            specs[arg.arg] = (None, arg.arg, has_self_cls)
+        return specs
+
+    for tree in trees:
+        assigned_strs: dict[str, set[str]] = {}
+        assigned_dict_vals: dict[str, set[str]] = {}
         for node in ast.walk(tree):
+            if isinstance(node, ast.Assign):
+                vals = _extract_str_constants(node.value)
+                dvals = _extract_str_constants(node.value, include_containers=True) if isinstance(node.value, ast.Dict) else set()
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name):
+                        if vals:
+                            assigned_strs.setdefault(tgt.id, set()).update(vals)
+                        if dvals:
+                            assigned_dict_vals.setdefault(tgt.id, set()).update(dvals)
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+                vals = _extract_str_constants(node.value)
+                if vals:
+                    assigned_strs.setdefault(node.target.id, set()).update(vals)
+                if isinstance(node.value, ast.Dict):
+                    dvals = _extract_str_constants(node.value, include_containers=True)
+                    if dvals:
+                        assigned_dict_vals.setdefault(node.target.id, set()).update(dvals)
+            elif isinstance(node, (ast.For, ast.AsyncFor)) and isinstance(node.target, ast.Name):
+                vals = _extract_str_constants(node.iter, include_containers=True)
+                if vals:
+                    assigned_strs.setdefault(node.target.id, set()).update(vals)
+
+        def _visit(node: ast.AST, scope_stack: list[tuple[str, dict[str, tuple[int | None, str | None, bool]]]]) -> None:
+            nonlocal imported_domain
             if isinstance(node, ast.Import):
                 if any(alias.name == "AllocVerifyDomain" for alias in node.names):
                     imported_domain = True
@@ -186,10 +252,59 @@ def _check_dafny_routes_bound(ws: Path) -> tuple[bool, str]:
                 and isinstance(node.func, ast.Name)
                 and node.func.id == "getattr"
                 and len(node.args) >= 2
-                and isinstance(node.args[1], ast.Constant)
-                and isinstance(node.args[1].value, str)
             ):
-                referenced.add(node.args[1].value)
+                key_expr = node.args[1]
+                referenced.update(_extract_str_constants(key_expr))
+                if isinstance(key_expr, ast.Name):
+                    referenced.update(assigned_strs.get(key_expr.id, set()))
+                    for fn_name, params in reversed(scope_stack):
+                        if key_expr.id in params:
+                            spec = params[key_expr.id]
+                            entry_list = dynamic_helpers.setdefault(fn_name, [])
+                            if spec not in entry_list:
+                                entry_list.append(spec)
+                            break
+                elif isinstance(key_expr, ast.Subscript) and isinstance(key_expr.value, ast.Name):
+                    referenced.update(assigned_dict_vals.get(key_expr.value.id, set()))
+
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                scope_stack.append((node.name, _param_specs(node)))
+                for child in ast.iter_child_nodes(node):
+                    _visit(child, scope_stack)
+                scope_stack.pop()
+                return
+            for child in ast.iter_child_nodes(node):
+                _visit(child, scope_stack)
+
+        _visit(tree, [])
+
+    if dynamic_helpers:
+        for tree in trees:
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                if isinstance(node.func, ast.Name):
+                    callee_name = node.func.id
+                    is_attr = False
+                elif isinstance(node.func, ast.Attribute):
+                    callee_name = node.func.attr
+                    is_attr = True
+                else:
+                    continue
+                specs = dynamic_helpers.get(callee_name)
+                if not specs:
+                    continue
+                for pos_idx, kw_name, has_self_cls in specs:
+                    if pos_idx is not None:
+                        if pos_idx < len(node.args):
+                            referenced.update(_extract_str_constants(node.args[pos_idx]))
+                        if is_attr and has_self_cls and pos_idx > 0 and (pos_idx - 1) < len(node.args):
+                            referenced.update(_extract_str_constants(node.args[pos_idx - 1]))
+                    if kw_name is not None:
+                        for kw in node.keywords:
+                            if kw.arg == kw_name:
+                                referenced.update(_extract_str_constants(kw.value))
+
     if not imported_domain:
         return False, "app/ does not import AllocVerifyDomain"
     missing = [fn for fn in DAFNY_FUNCTIONS if fn not in referenced]

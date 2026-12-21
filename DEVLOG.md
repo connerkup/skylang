@@ -6,6 +6,12 @@ Rung table: [`docs/BOOTSTRAP_PROGRESS_M6.md`](docs/BOOTSTRAP_PROGRESS_M6.md).
 
 ---
 
+## 2026-12-20 — SkyLang v1.4.0 release prep: 36-trial 4-arm benchmarks, dynamic getattr check, and manifest alignment
+
+- **Benchmarks (`docs/BENCHMARKS.md`):** Published reproducible 36-trial, 2-domain empirical report comparing Python, TypeScript, Dafny 4.11 + Python, and SkyLang across `ClearLedger-Crucible` (12 frontier trials, finance) and `AllocVerify` (12 small-model + 12 frontier trials, GPU scheduling, `seed = 1881940275734`). SkyLang passed 6/6 frontier trials with 0 shipped bugs past green CI across all 9 trials; on `claude-sonnet-med` (`AllocVerify`), SkyLang ran in `84.30s` / `10,397` out tok / `$0.3477` (`+284` LOC), 1.94x faster than Python, 3.20x faster than TypeScript, and 4.41x faster than Dafny 4.11.
+- **Runner & CI polish (#61):** Upgraded `_check_dafny_routes_bound` in `benchmarks/allocverify/run_allocverify.py` and `benchmarks/crucible/run_crucible.py` to soundly handle helper-forwarded dynamic `getattr(domain, fn_name)` and dict-lookup dispatch (clearing the `claude-sonnet-med / dafny` false negative); removed the obsolete pre-Wave-3 `LXP001` list-indexing hint in `src/skylang/loom/parser.py`, updated `tests/test_diagnostic_hints.py`, and wired it into `.github/workflows/ci.yml`.
+- **v1.4.0 release package (`docs/V1_4_RELEASE_NOTES.md`):** Moved `[Unreleased]` into `[1.4.0] - 2026-12-20` in `CHANGELOG.md`, aligned all 9 release manifests + lockfiles + version tests at `1.4.0` (verified via `tooling/check_release_versions.py --tag v1.4.0`, zero edits inside `rust/crates/skylang-e3/*` or `certificate.py`), and reconciled `README.md`, `docs/INDEX.md`, `docs/ROADMAP.md`, and `AGENTS.md`.
+
 ## 2026-12-12 — SkyLang v1.3.0 baseline: Contract IR v1.3, browser Live Run & Forge/Clay, 22-lesson Academy, prover split
 
 - **Slices 1A–1D (PRs #68–#71):** Contract IR v1.3 (`ir_transitions`, `ir_policy`, `refine`, `elif`, `Currency` minor-unit decimals) with symmetric Python/Rust E3 verification (`44` agreeing obligations, `0` Rust-only or Python-only proofs); deterministic browser Live Run Loom interpreter (`wasm_seed_state`, `wasm_execute`); browser-side Forge (`.z`) and Clay (`.ly`) verifier, lowering, and VM runtime; and SkyLang Academy v1.3 expanded to 22 guided lessons across 8 tracks (starting with Track 0 *Hello, SkyLang!*) plus 13 Sandbox templates (`6 Loom`, `4 Forge`, `3 Clay`), keyword hover, auto-indentation, and tracked `og-card.png` / `favicon.svg` assets.

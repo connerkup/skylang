@@ -7,8 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-20
+
+Re-locked E3 v2 verification kernel, multi-file native/Wasm resolution, five Loom expressiveness waves, `skylang.repair.v1` + `skylang mcp`, `skylang git-merge`, release automation, and the 36-trial 2-domain benchmark report (`ClearLedger-Crucible` + `AllocVerify`). Full release notes: [`docs/V1_4_RELEASE_NOTES.md`](docs/V1_4_RELEASE_NOTES.md). Benchmarks: [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
+
 ### Fixed
 
+- Upgraded `_check_dafny_routes_bound` in `benchmarks/allocverify/run_allocverify.py` and `benchmarks/crucible/run_crucible.py` to soundly handle helper-forwarded dynamic `getattr(domain, fn_name)` and dict-lookup dispatch; removed the obsolete pre-Wave-3 `LXP001` list-indexing hint in `src/skylang/loom/parser.py` and wired `tests/test_diagnostic_hints.py` into `.github/workflows/ci.yml` (#61).
 - Synthesize pre-state FK target rows for unconditional `relation` bindings when the target entity is not explicitly loaded (enabling shared-FK congruence in `Db.where` and pairwise proofs without dummy `Db.get` lookups), add targeted `LXP001` remediation hint when `Db.get(...)` omits `else reject(...)`, and catch `IsolationError` per arm in `benchmarks/allocverify/run_allocverify.py` (#59).
 - Assume pre-state pairwise and partial-unique induction hypotheses on updates, short-circuit `&&`/`||`/`==>` RHS side-condition checks in symbolic execution, and propagate pre-state `relations_by_entity` onto `Db.where` and pairwise sibling witnesses in Z3 verification (#57).
 - Sort same-table top-level row locks by deduplicated runtime key order in the emitted TypeScript runtime to prevent PostgreSQL `40P01` deadlocks under bidirectional concurrent updates (#35).
@@ -21,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - R2 core audit: standalone server imports no longer require migration files; scoped update policies agree across compiler/checkers; Contract IR v1.5 versions Loom v1.4 scopes and ensures; browser runtime uses pre-state snapshots and scoped policies/invariants.
 
 ### Added
+- **Documented benchmarks (`docs/BENCHMARKS.md`):** published complete 36-trial, 2-domain empirical benchmark report covering `ClearLedger-Crucible` (finance) and `AllocVerify` (GPU scheduling) across Python, TypeScript, Dafny 4.11 + Python, and SkyLang (#61).
 - `AllocVerify` non-ledger 4-arm benchmark (`benchmarks/allocverify/`, Python, TypeScript, Dafny 4.11, and SkyLang) covering GPU cluster capacity/power invariants, multi-cluster rebalancing, bounded-quantifier batch admission, pairwise non-overlapping reservations, partial unique active workload keys, verified `ClusterHeadroom` query, live PG16 concurrency races, 400-step fuzzer, and zero-spend Stage-0 suite (`tests/test_allocverify_stage0.py`, #57).
 - Verified read `query` postconditions (`query Name(...) -> Type ensures expr { ... }` in Core and Pythonic Loom) with definite-return lowering checks, symbolic return-value folding via `ite_sym`, Z3 verification of `ensures` over `result` and `on read` policies, and direct branching `return` emission in TypeScript (#53).
 - Pairwise entity invariants (`invariant Name pairwise (a, b): expr`) with Z3 sibling-row + `Db.where` completeness premises, intra-transaction co-write checks, PostgreSQL `pg_advisory_xact_lock` transaction serialization, and conditional partial unique indexes (`unique (...) where expr` -> `CREATE UNIQUE INDEX ... WHERE ...`) (#52).

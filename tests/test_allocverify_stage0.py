@@ -126,6 +126,36 @@ def test_allocverify_dafny_bypass_and_route_binding_checks(tmp_path: Path) -> No
     ok, msg = _check_dafny_routes_bound(tmp_path)
     assert not ok and "MigrateSlot" in msg and "ClusterHeadroom" in msg, (ok, msg)
 
+    # Helper-forwarded dynamic getattr dispatch (positional + keyword) and dict-lookup dispatch.
+    helper_lines = [
+        "import AllocVerifyDomain as D\n",
+        "def _dispatch(cur, fn_name):\n",
+        "    return getattr(D.default__, fn_name)(cur)\n",
+        f"OPS = {{'k': {DAFNY_FUNCTIONS[-3]!r}}}\n",
+        "def _dict_dispatch(cur, key):\n",
+        "    return getattr(D.default__, OPS[key])(cur)\n",
+    ]
+    for fn in DAFNY_FUNCTIONS[:-3]:
+        helper_lines.append(f"def call_{fn}(): return D.default__.{fn}()\n")
+    helper_lines.append(f"a = _dispatch(None, {DAFNY_FUNCTIONS[-2]!r})\n")
+    helper_lines.append(f"b = _dispatch(None, fn_name={DAFNY_FUNCTIONS[-1]!r})\n")
+    (app / "routes.py").write_text("".join(helper_lines), encoding="utf-8")
+    ok, msg = _check_dafny_routes_bound(tmp_path)
+    assert ok, msg
+
+    # Negative check: fake helper + bare module-level string literals must NOT satisfy route checks.
+    (app / "routes.py").write_text(
+        "import AllocVerifyDomain as D\n"
+        "def fake(fn_name): return fn_name\n"
+        "def f(): return D.default__.CreateCluster()\n"
+        "UNUSED = ('MigrateSlot', 'ClusterHeadroom')\n"
+        "fake('MigrateSlot')\n"
+        "fake(fn_name='ClusterHeadroom')\n",
+        encoding="utf-8",
+    )
+    ok, msg = _check_dafny_routes_bound(tmp_path)
+    assert not ok and "MigrateSlot" in msg and "ClusterHeadroom" in msg, (ok, msg)
+
 
 def test_allocverify_base_python_passes_v1_and_fails_oracle(tmp_path: Path) -> None:
     ws = tmp_path / "base_py"
