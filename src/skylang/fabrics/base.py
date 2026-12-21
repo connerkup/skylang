@@ -104,12 +104,20 @@ def emit_ts_contract_wrapper(
     from skylang.loom.emitters.typescript import _ts_expr, _ts_type
 
     params_ts = ", ".join(f"{p.name}: {_ts_type(p.type_name, refinements)}" for p in sig.params)
+    params_ts = (params_ts + ", " if params_ts else "") + "$fabricCall?: { idempotencyKey: string; timeoutMs?: number }"
     ret_ts = _ts_type(sig.return_type, refinements)
     fn_ident = f"_fabric_{sig._fabric_name}_{sig.name}" if hasattr(sig, "_fabric_name") else sig.name
     env_names = {p.name: p.name for p in sig.params}
     pre_checks = [
         f'  if (!({_ts_expr(req, set(), set(), env_names)})) throw new HttpError(400, "FABRIC_PRECONDITION_FAILED");'
         for req in getattr(sig, "requires", [])
+    ]
+    arg_guards = [
+        guard
+        for param in sig.params
+        for guard in runtime_type_guard(
+            param.name, param.type_name, records, refinements, "FABRIC_ARGUMENT_TYPE_MISMATCH"
+        )
     ]
     ret_guards = runtime_type_guard(
         "result", sig.return_type, records, refinements, "FABRIC_RETURN_TYPE_MISMATCH"
@@ -120,7 +128,8 @@ def emit_ts_contract_wrapper(
         for ens in getattr(sig, "ensures", [])
     ]
     body_parts = (
-        pre_checks
+        (["  if ($fabricCall) {", *[f"  {line}" for line in arg_guards], "  }"] if arg_guards else [])
+        + pre_checks
         + [f"  const result = (await {invoke_expr}) as {ret_ts};"]
         + ret_guards
         + post_checks

@@ -68,7 +68,7 @@ import { execFile as _pyProbeExecFile } from "node:child_process";
 import { promisify as _pyPromisify } from "node:util";
 
 const _PY_PERSISTENT_WORKER = [
-  "import importlib.util, json, sys",
+  "import importlib.util, json, os, sys",
   "_CACHE = {}",
   "sys.stdout.write(json.dumps({'ready': True}) + '\\\\n')",
   "sys.stdout.flush()",
@@ -86,8 +86,22 @@ const _PY_PERSISTENT_WORKER = [
   "            _spec.loader.exec_module(_mod)",
   "            _CACHE[_mp] = _mod",
   "        _fn = getattr(_mod, _req['fn'])",
-  "        _val = _fn(*_req.get('args', []))",
-  "        _out = json.dumps({'ok': True, 'value': _val})",
+  "        _env_name = 'SKYLANG_IDEMPOTENCY_KEY'",
+  "        _previous_key = os.environ.pop(_env_name, None)",
+  "        try:",
+  "            if 'idempotency_key' in _req:",
+  "                os.environ[_env_name] = _req['idempotency_key']",
+  "            _val = _fn(*_req.get('args', []))",
+  "        finally:",
+  "            os.environ.pop(_env_name, None)",
+  "            if _previous_key is not None:",
+  "                os.environ[_env_name] = _previous_key",
+  "        try:",
+  "            _out = json.dumps({'ok': True, 'value': _val}, allow_nan='idempotency_key' not in _req)",
+  "        except (TypeError, ValueError):",
+  "            if 'idempotency_key' not in _req:",
+  "                raise",
+  "            _out = json.dumps({'ok': False, 'code': 'FABRIC_RETURN_TYPE_MISMATCH'})",
   "    except Exception as _exc:",
   "        _out = json.dumps({'ok': False, 'error': str(_exc)})",
   "    sys.stdout.write(_out + '\\\\n')",
@@ -109,7 +123,7 @@ async function _resolvePythonBin(): Promise<string> {
   throw new HttpError(502, "FABRIC_RUNTIME_ERROR");
 }
 
-async function _invokePythonFabric(modulePath: string, fnName: string, args: unknown[], timeoutMs: number, poolSize = 1, memoryMb = 256): Promise<any> {
+async function _invokePythonFabric(modulePath: string, fnName: string, args: unknown[], timeoutMs: number, poolSize = 1, memoryMb = 256, idempotencyKey?: string): Promise<any> {
   _RESOLVING_PY_BIN ??= _resolvePythonBin().catch((error) => {
     _RESOLVING_PY_BIN = undefined;
     throw error;
@@ -119,7 +133,7 @@ async function _invokePythonFabric(modulePath: string, fnName: string, args: unk
     "python:" + bin,
     bin,
     ["-u", "-c", _PY_PERSISTENT_WORKER],
-    { module_path: modulePath, fn: fnName, args },
+    { module_path: modulePath, fn: fnName, args, idempotency_key: idempotencyKey },
     timeoutMs,
     true,
     poolSize,
@@ -219,7 +233,7 @@ class PythonFabricAdapter(FabricAdapter):
             sig._fabric_name = decl.name
             args_list = ", ".join(p.name for p in sig.params)
             invoke_expr = (
-                f"_invokePythonFabric(_fabric_{decl.name}_path, {json.dumps(sig.name)}, [{args_list}], {int(decl.timeout_ms)}, {int(getattr(decl, 'pool_size', 1))}, {int(getattr(decl, 'memory_mb', 256))})"
+                f"_invokePythonFabric(_fabric_{decl.name}_path, {json.dumps(sig.name)}, [{args_list}], $fabricCall?.timeoutMs ?? {int(decl.timeout_ms)}, {int(getattr(decl, 'pool_size', 1))}, {int(getattr(decl, 'memory_mb', 256))}, $fabricCall?.idempotencyKey)"
             )
             lines.append(emit_ts_contract_wrapper(sig, invoke_expr, records, refinements))
         return "\n".join(lines)

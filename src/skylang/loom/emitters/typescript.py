@@ -10,6 +10,7 @@ from skylang.clay.backend.wasm_compiler import compile_forge_module
 
 from skylang.loom.ast.nodes import (
     ADTDecl,
+    WorkflowCallStep,
     ArrayAccess,
     AssignmentStatement,
     BinaryExpr,
@@ -224,7 +225,7 @@ def _ts_expr(
         if expr.function == "UUID.generate":
             return "randomUUID()"
         if expr.function == "Clock.now":
-            return "txNow"
+            return (name_map or {}).get("Clock.now", "txNow")
         if expr.function == "str.len" and len(expr.args) == 1:
             return f"({_ts_expr(expr.args[0], bindings, enums, name_map, fabric_names, adts, entity_list_vars)}).length"
         if expr.function == "str.contains" and len(expr.args) == 2:
@@ -1990,68 +1991,180 @@ def emit_typescript_system(
     return emit_typescript_program([system], transitions)
 
 
+_WORKFLOW_FABRIC_HELPER = """
+async function _withWorkflowLease<T>(runId: string, claimedBy: string | undefined, run: () => Promise<T>): Promise<T> {
+  if (db.client?.config?.client !== 'pg') return run();
+  const owner = randomUUID();
+  const lease = () => db.raw("now() + interval '30 seconds'");
+  const claimed = await db('lx_workflow_runs').where({ run_id: runId })
+    .whereRaw('(locked_until IS NULL OR locked_until < now() OR locked_by = ?)', [claimedBy ?? owner])
+    .update({ locked_by: owner, locked_until: lease() });
+  if (!claimed) throw new HttpError(409, 'WORKFLOW_ALREADY_RUNNING');
+  const ownedRun = () => db('lx_workflow_runs').where({ run_id: runId, locked_by: owner });
+  const heartbeat = setInterval(() => {
+    ownedRun().update({ locked_until: lease() }).catch(() => {});
+  }, 10000);
+  try {
+    return await run();
+  } finally {
+    clearInterval(heartbeat);
+    await ownedRun().update({ locked_by: null, locked_until: null });
+  }
+}
+
+function _workflowStepResults(run: any): Record<string, unknown> {
+  return typeof run.step_results === 'string' ? JSON.parse(run.step_results) : (run.step_results ?? {});
+}
+
+async function _retryWorkflowFabric<T>(retries: number, call: () => Promise<T>): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await call();
+    } catch (err) {
+      if (attempt >= retries || !(err instanceof HttpError) ||
+          (err.code !== 'FABRIC_RUNTIME_ERROR' && err.code !== 'FABRIC_TIMEOUT')) throw err;
+      await new Promise((resolve) => setTimeout(resolve, Math.min(5000, 200 * 2 ** attempt)));
+    }
+  }
+}
+
+async function _checkpointWorkflowCall<T>(
+  runId: string, stepIndex: number, stepName: string, value: T, completedSteps: string[], outcomes: Record<string, string>
+): Promise<T> {
+  return db.transaction(async (trx: any) => {
+    const run = await trx('lx_workflow_runs').where({ run_id: runId }).forUpdate().first();
+    const results = _workflowStepResults(run);
+    if (Object.hasOwn(results, stepName)) return results[stepName] as T;
+    await trx('lx_workflow_steps').insert({
+      run_id: runId, step_index: stepIndex, step_name: stepName, status: 'completed',
+    });
+    await trx('lx_workflow_runs').where({ run_id: runId }).update({
+      step_results: JSON.stringify({ ...results, [stepName]: value === undefined ? null : value }),
+      completed_steps: JSON.stringify([...completedSteps, stepName]),
+      outcomes: JSON.stringify(outcomes),
+      updated_at: trx.fn.now(),
+    });
+    return value === undefined ? (null as T) : value;
+  });
+}
+"""
+
+
 def _emit_workflow_decl(wf: Any, refinements: dict | None = None, adts: dict | None = None) -> str:
     fn_name = f"run{wf.name}Workflow"
     input_iface = f"{wf.name}WorkflowInput"
     fields_str = "; ".join(f"{p.name}: {_ts_type(p.type_name, refinements)}" for p in wf.params)
-    extract = "\n".join(f"  const {p.name} = input.{p.name};" for p in wf.params)
-    step_lines: list[str] = [
-        "  const runId = opts?.runId || randomUUID();",
-        "  const existingRun = await db('lx_workflow_runs').where({ run_id: runId }).first();",
+    has_calls = any(isinstance(st, WorkflowCallStep) for st in wf.steps)
+    name_map = {p.name: f"input.{p.name}" for p in wf.params} if has_calls else {}
+    extract = "" if has_calls else "\n".join(f"  const {p.name} = input.{p.name};" for p in wf.params)
+    step_lines = ["  const runId = opts?.runId || randomUUID();"]
+    if has_calls:
+        name_map["Clock.now"] = "Date.now()"
+        step_lines.extend([
+            "  await db('lx_workflow_runs').insert({",
+            f"    run_id: runId, workflow_name: {json.dumps(wf.name)}, input_json: JSON.stringify(input), status: 'running',",
+            "  }).onConflict('run_id').ignore();",
+            "  return _withWorkflowLease(runId, opts?.claimedBy, async () => {",
+        ])
+    lease_body = len(step_lines)
+    step_lines.append("  const existingRun = await db('lx_workflow_runs').where({ run_id: runId }).first();")
+    if has_calls:
+        step_lines.append(
+            f"  if (existingRun.workflow_name !== {json.dumps(wf.name)}) throw new HttpError(409, 'WORKFLOW_RUN_MISMATCH');"
+        )
+    step_lines.extend([
         "  if (existingRun && existingRun.status === 'completed') {",
         "    const cSteps = typeof existingRun.completed_steps === 'string' ? JSON.parse(existingRun.completed_steps) : (existingRun.completed_steps || []);",
         "    const cOuts = typeof existingRun.outcomes === 'string' ? JSON.parse(existingRun.outcomes) : (existingRun.outcomes || {});",
         "    return { ok: true, runId, status: 'completed', completedSteps: cSteps, outcomes: cOuts };",
         "  }",
-        "  if (!existingRun) {",
-        "    await db('lx_workflow_runs').insert({",
-        "      run_id: runId,",
-        f"      workflow_name: {json.dumps(wf.name)},",
-        "      input_json: JSON.stringify(input),",
-        "      status: 'running',",
-        "      completed_steps: JSON.stringify([]),",
-        "      outcomes: JSON.stringify({}),",
-        "    });",
-        "  } else {",
-        "    await db('lx_workflow_runs').where({ run_id: runId }).update({ status: 'running', error_code: null, updated_at: db.fn.now() });",
-        "  }",
+    ])
+    if has_calls:
+        step_lines.extend([
+            "  if (existingRun.status === 'failed' || existingRun.status === 'compensated') {",
+            "    throw new HttpError(409, existingRun.error_code || 'WORKFLOW_FAILED');",
+            "  }",
+            "  input = typeof existingRun.input_json === 'string' ? JSON.parse(existingRun.input_json) : existingRun.input_json;",
+            "  const stepResults = _workflowStepResults(existingRun);",
+        ])
+    else:
+        step_lines.extend([
+            "  if (!existingRun) {",
+            "    await db('lx_workflow_runs').insert({",
+            "      run_id: runId,",
+            f"      workflow_name: {json.dumps(wf.name)},",
+            "      input_json: JSON.stringify(input),",
+            "      status: 'running',",
+            "      completed_steps: JSON.stringify([]),",
+            "      outcomes: JSON.stringify({}),",
+            "    });",
+            "  } else {",
+            "    await db('lx_workflow_runs').where({ run_id: runId }).update({ status: 'running', error_code: null, updated_at: db.fn.now() });",
+            "  }",
+        ])
+    step_lines.extend([
         "  const compensations: Array<{ stepIndex: number; fn: () => Promise<void> }> = [];",
         "  const completedSteps: string[] = [];",
         "  const outcomes: Record<string, string> = {};",
         "  try {",
-    ]
+    ])
+
+    def render(expr: Any) -> str:
+        return _ts_expr(expr, set(), set(), name_map, None, adts)
+
     for idx, st in enumerate(wf.steps):
-        args_js = ", ".join(
-            f"{k}: {_ts_expr(v, set(), set(), None, None, adts)}" for k, v in st.args.items()
-        )
         res_var = f"_stepRes_{idx}"
         ex_var = f"_existingStep_{idx}"
         out_var = f"_stepOutcome_{idx}"
-        step_lines.extend(
-            [
-                f"    const {ex_var} = await db('lx_workflow_steps').where({{ run_id: runId, step_index: {idx} }}).first();",
-                f"    let {out_var}: string | null = null;",
-                f"    if ({ex_var} && {ex_var}.status === 'completed') {{",
-                f"      {out_var} = {ex_var}.outcome ? String({ex_var}.outcome) : null;",
-                f"      completedSteps.push({repr(st.name)});",
-                f"      if ({out_var}) outcomes[{repr(st.name)}] = {out_var};",
-                "    } else {",
-                f"      const {res_var} = await {_router_name(st.contract)}Execute({{ {args_js} }});",
-                f"      {out_var} = {res_var}?.body?.outcome ? String({res_var}.body.outcome) : null;",
-                f"      if ({ex_var}) {{",
-                f"        await db('lx_workflow_steps').where({{ run_id: runId, step_index: {idx} }}).update({{ status: 'completed', outcome: {out_var}, error_code: null, updated_at: db.fn.now() }});",
-                "      } else {",
-                f"        await db('lx_workflow_steps').insert({{ run_id: runId, step_index: {idx}, step_name: {repr(st.name)}, status: 'completed', outcome: {out_var} }});",
-                "      }",
-                f"      completedSteps.push({repr(st.name)});",
-                f"      if ({out_var}) outcomes[{repr(st.name)}] = {out_var};",
-                "      await db('lx_workflow_runs').where({ run_id: runId }).update({ completed_steps: JSON.stringify(completedSteps), outcomes: JSON.stringify(outcomes), updated_at: db.fn.now() });",
+        if isinstance(st, WorkflowCallStep):
+            step_name = json.dumps(st.name)
+            by_name = dict(st.args)
+            sig = st.resolved_sig
+            assert sig is not None
+            args_js = ", ".join(render(by_name[p.name]) for p in sig.params)
+            options = f"idempotencyKey: existingRun.run_id + ':' + {step_name}"
+            if st.timeout_ms is not None:
+                options += f", timeoutMs: {st.timeout_ms}"
+            fabric_fn = st.function.replace(".", "_")
+            step_lines.extend([
+                f"    const {ex_var} = Object.hasOwn(stepResults, {step_name});",
+                f"    let {res_var} = stepResults[{step_name}] as {_ts_type(sig.return_type, refinements)};",
+                f"    if (!{ex_var}) {{",
+                f"      const _callArgs = [{args_js}] as const;",
+                f"      const result = await _retryWorkflowFabric({st.retries}, () => _fabric_{fabric_fn}(..._callArgs, {{ {options} }}));",
+                f"      {res_var} = await _checkpointWorkflowCall(runId, {idx}, {step_name}, result, completedSteps, outcomes);",
                 "    }",
-            ]
-        )
+                f"    completedSteps.push({step_name});",
+            ])
+            if st.result is not None:
+                name_map[st.result] = res_var
+        else:
+            args_js = ", ".join(f"{k}: {render(v)}" for k, v in st.args.items())
+            step_lines.extend(
+                [
+                    f"    const {ex_var} = await db('lx_workflow_steps').where({{ run_id: runId, step_index: {idx} }}).first();",
+                    f"    let {out_var}: string | null = null;",
+                    f"    if ({ex_var} && {ex_var}.status === 'completed') {{",
+                    f"      {out_var} = {ex_var}.outcome ? String({ex_var}.outcome) : null;",
+                    f"      completedSteps.push({repr(st.name)});",
+                    f"      if ({out_var}) outcomes[{repr(st.name)}] = {out_var};",
+                    "    } else {",
+                    f"      const {res_var} = await {_router_name(st.contract)}Execute({{ {args_js} }});",
+                    f"      {out_var} = {res_var}?.body?.outcome ? String({res_var}.body.outcome) : null;",
+                    f"      if ({ex_var}) {{",
+                    f"        await db('lx_workflow_steps').where({{ run_id: runId, step_index: {idx} }}).update({{ status: 'completed', outcome: {out_var}, error_code: null, updated_at: db.fn.now() }});",
+                    "      } else {",
+                    f"        await db('lx_workflow_steps').insert({{ run_id: runId, step_index: {idx}, step_name: {repr(st.name)}, status: 'completed', outcome: {out_var} }});",
+                    "      }",
+                    f"      completedSteps.push({repr(st.name)});",
+                    f"      if ({out_var}) outcomes[{repr(st.name)}] = {out_var};",
+                    "      await db('lx_workflow_runs').where({ run_id: runId }).update({ completed_steps: JSON.stringify(completedSteps), outcomes: JSON.stringify(outcomes), updated_at: db.fn.now() });",
+                    "    }",
+                ]
+            )
         if st.compensate_contract is not None:
             comp_js = ", ".join(
-                f"{k}: {_ts_expr(v, set(), set(), None, None, adts)}"
+                f"{k}: {render(v)}"
                 for k, v in st.compensate_args.items()
             )
             step_lines.append(
@@ -2075,7 +2188,7 @@ def _emit_workflow_decl(wf: Any, refinements: dict | None = None, adts: dict | N
             )
             for rt in routes:
                 r_args_js = ", ".join(
-                    f"{k}: {_ts_expr(v, set(), set(), None, None, adts)}" for k, v in rt.args.items()
+                    f"{k}: {render(v)}" for k, v in rt.args.items()
                 )
                 step_lines.extend(
                     [
@@ -2099,6 +2212,7 @@ def _emit_workflow_decl(wf: Any, refinements: dict | None = None, adts: dict | N
                     "    }",
                 ]
             )
+    failed_status = "failed" if has_calls else "compensated"
     step_lines.extend(
         [
             "    await db('lx_workflow_runs').where({ run_id: runId }).update({ status: 'completed', completed_steps: JSON.stringify(completedSteps), outcomes: JSON.stringify(outcomes), updated_at: db.fn.now() });",
@@ -2113,15 +2227,19 @@ def _emit_workflow_decl(wf: Any, refinements: dict | None = None, adts: dict | N
             "      await db('lx_workflow_steps').where({ run_id: runId, step_index: compensations[i].stepIndex }).update({ status: 'compensated', updated_at: db.fn.now() });",
             "    }",
             "    const errCode = String(err?.code || err?.message || 'WORKFLOW_FAILED');",
-            "    await db('lx_workflow_runs').where({ run_id: runId }).update({ status: 'compensated', error_code: errCode, updated_at: db.fn.now() });",
+            f"    await db('lx_workflow_runs').where({{ run_id: runId }}).update({{ status: '{failed_status}', error_code: errCode, updated_at: db.fn.now() }});",
             "    throw err;",
             "  }",
         ]
     )
+    if has_calls:
+        step_lines[lease_body:] = ["  " + line for line in step_lines[lease_body:]]
+        step_lines.append("  });")
     body = "\n".join(step_lines)
+    claim_option = "; claimedBy?: string" if has_calls else ""
     return (
         f"export interface {input_iface} {{ {fields_str}; }}\n"
-        f"export async function {fn_name}(input: {input_iface}, opts?: {{ runId?: string; crashAfterStep?: string }}): Promise<{{ ok: boolean; runId: string; status: string; completedSteps: string[]; outcomes: Record<string, string> }}> {{\n"
+        f"export async function {fn_name}(input: {input_iface}, opts?: {{ runId?: string; crashAfterStep?: string{claim_option} }}): Promise<{{ ok: boolean; runId: string; status: string; completedSteps: string[]; outcomes: Record<string, string> }}> {{\n"
         f"{extract}\n{body}\n}}\n"
     )
 
@@ -2130,7 +2248,9 @@ def _emit_workflow_resume_helper(workflows: list[Any]) -> str:
     if not workflows:
         return ""
     cases = "\n".join(
-        f"      case {json.dumps(wf.name)}: await run{wf.name}Workflow(parsedInput, {{ runId: row.run_id }}); completed++; break;"
+        f"      case {json.dumps(wf.name)}: await run{wf.name}Workflow(parsedInput, {{ runId: row.run_id"
+        + (", claimedBy: workerId" if any(isinstance(st, WorkflowCallStep) for st in wf.steps) else "")
+        + " }); completed++; break;"
         for wf in workflows
     )
     return f"""
@@ -2183,11 +2303,11 @@ export async function resumePendingWorkflows(
       switch (row.workflow_name) {{
 {cases}
       }}
-    }} catch {{
-      compensated++;
+    }} catch (err) {{
+      if (!(err instanceof HttpError && err.code === "WORKFLOW_ALREADY_RUNNING")) compensated++;
     }} finally {{
       try {{
-        await db("lx_workflow_runs").where({{ run_id: row.run_id }}).update({{ locked_by: null, locked_until: null }});
+        await db("lx_workflow_runs").where({{ run_id: row.run_id, locked_by: workerId }}).update({{ locked_by: null, locked_until: null }});
       }} catch {{}}
     }}
   }}
@@ -2201,6 +2321,8 @@ def emit_typescript_program(
 ) -> str:
     """Emit one module for many systems so shared helpers are declared once."""
     bodies = []
+    if any(isinstance(st, WorkflowCallStep) for system in systems for wf in system.workflows for st in wf.steps):
+        bodies.append(_WORKFLOW_FABRIC_HELPER)
     seen_routers: dict[str, str] = {}
     emitted_fabric_helpers: set[str] = set()
     for system in systems:

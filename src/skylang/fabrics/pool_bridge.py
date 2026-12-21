@@ -211,6 +211,9 @@ function _invokePooledFabric(
       }
     }
     const result = await _waitForFabricWorker(slot, entry, timeoutMs, payload);
+    if (reqObj.idempotency_key !== undefined && result?.code === "FABRIC_RETURN_TYPE_MISMATCH") {
+      throw new HttpError(502, "FABRIC_RETURN_TYPE_MISMATCH");
+    }
     if (!result || result.ok !== true) throw new HttpError(502, "FABRIC_RUNTIME_ERROR");
     return result.value;
   });
@@ -218,9 +221,9 @@ function _invokePooledFabric(
   return call;
 }
 
-function _invokeOneShotFabric(binPath: string, fnName: string, args: unknown[], timeoutMs: number): Promise<any> {
+function _invokeOneShotFabric(binPath: string, fnName: string, args: unknown[], timeoutMs: number, idempotencyKey?: string): Promise<any> {
   return new Promise((resolve, reject) => {
-    const input = JSON.stringify({ fn: fnName, args });
+    const input = JSON.stringify({ idempotency_key: idempotencyKey, fn: fnName, args });
     const child = _fabricSpawn(binPath, [fnName], { windowsHide: true });
     const stdout: Buffer[] = [];
     let stdoutBytes = 0;

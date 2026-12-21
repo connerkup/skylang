@@ -3,21 +3,28 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, fields, is_dataclass
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from skylang.forge.ast.z_nodes import ZFnDecl
 from skylang.forge.parser import parse_z_source
 from skylang.loom.ast.nodes import (
+    ArrayAccess,
     AssignmentStatement,
+    BinaryExpr,
     CallExpr,
     ConstructStatement,
     Contract,
     EmitStatement,
     Entity,
+    FieldExpr,
     ForgeJointDecl,
     ForStatement,
     IfStatement,
+    IfExpr,
+    LiteralExpr,
+    NameExpr,
     PolicyDecl,
     PrincipalDecl,
     Program,
@@ -37,6 +44,8 @@ from skylang.loom.ast.nodes import (
     InvokeStatement,
     SeamWhileStatement,
     TransitionDecl,
+    UnaryExpr,
+    WorkflowCallStep,
     MigrateForEach,
     MigrateAssign,
     MigratePatch,
@@ -287,6 +296,83 @@ _SCALAR_FIELD_TYPES = frozenset(
     {"UUID", "String", "Int", "Quantity", "Currency", "Bool", "Timestamp", "Enum"}
 )
 MAX_BOUNDED_LIST_LEN = 32
+
+
+def _workflow_expr_type(expr, scope, resolved, expected=None):
+    if isinstance(expr, NameExpr):
+        return scope.get(expr.name)
+    if isinstance(expr, LiteralExpr):
+        if expected:
+            name, _ = expected
+            if expr.value is None and name.startswith("Optional<"):
+                return expected
+            if type(expr.value) is int and name == "Quantity" and expr.value >= 0:
+                return expected
+            if isinstance(expr.value, Decimal) and name == "Currency":
+                return expected
+        name = {bool: "Bool", int: "Int", str: "String"}.get(type(expr.value))
+        return (name, []) if name else None
+    if isinstance(expr, FieldExpr):
+        target = _workflow_expr_type(expr.target, scope, resolved)
+        if target and target[0] in resolved.records:
+            record = resolved.records[target[0]].record
+            return next(((f.type_name, f.type_args) for f in record.fields if f.name == expr.field), None)
+        if target and target[0].startswith("Optional<"):
+            if expr.field in {"isSome", "isNone"}:
+                return ("Bool", [])
+            if expr.field == "unwrap":
+                return (target[0][9:-1], target[1])
+        if target and target[0].startswith("List<") and expr.field == "length":
+            return ("Int", [])
+    if isinstance(expr, ArrayAccess):
+        target = _workflow_expr_type(expr.array, scope, resolved)
+        index = _workflow_expr_type(expr.index, scope, resolved)
+        if target and target[0].startswith("List<") and index in [("Int", []), ("Quantity", [])]:
+            return (target[1][0], target[1][2:])
+    if isinstance(expr, IfExpr):
+        condition = _workflow_expr_type(expr.condition, scope, resolved)
+        left = _workflow_expr_type(expr.then_expr, scope, resolved, expected)
+        right = _workflow_expr_type(expr.else_expr, scope, resolved, expected)
+        if condition == ("Bool", []) and left == right:
+            return left
+    if isinstance(expr, UnaryExpr):
+        operand = _workflow_expr_type(expr.operand, scope, resolved, expected)
+        if expr.op == "!" and operand == ("Bool", []):
+            return operand
+        if expr.op == "-" and operand and operand[0] in {"Int", "Currency"}:
+            return operand
+    if isinstance(expr, BinaryExpr):
+        arithmetic = expr.op in {"+", "-", "*", "/", "%"}
+        left = _workflow_expr_type(expr.left, scope, resolved, expected if arithmetic else None)
+        right = _workflow_expr_type(expr.right, scope, resolved, left)
+        if left and left == right:
+            if left[0] in {"Int", "Quantity", "Currency", "Timestamp"}:
+                if arithmetic:
+                    return left
+                if expr.op in {"<", "<=", ">", ">="}:
+                    return ("Bool", [])
+            if expr.op in {"==", "!="} or (left[0] == "Bool" and expr.op in {"&&", "||", "==>"}):
+                return ("Bool", [])
+    if isinstance(expr, CallExpr) and not expr.args:
+        if expr.function == "UUID.generate":
+            return ("UUID", [])
+        if expr.function == "Clock.now":
+            return ("Timestamp", [])
+    return None
+
+
+def _check_workflow_arg_types(args, params, scope, resolved, *, context, code, span):
+    for param in params:
+        expr = args[param.name]
+        expected = (param.type_name, param.type_args)
+        actual = _workflow_expr_type(expr, scope, resolved, expected)
+        if actual != expected:
+            raise ResolutionError(
+                f"{context} argument {param.name!r} expects {expected}, got "
+                f"{actual if actual is not None else 'an unresolved or ill-typed expression'}",
+                code=code,
+                span=expr.span or span,
+            )
 
 
 def _validate_type_ref(
@@ -1441,26 +1527,60 @@ def resolve_system(system: System, *, source_dir: Optional[Path] = None) -> Reso
                 )
 
     seen_workflows: set[str] = set()
+    workflow_callables = {
+        f"{fabric.name}.{sig.name}": sig
+        for fabric in system.fabric_decls if fabric.lang != "forge"
+        for sig in fabric.functions
+    }
     for wf in getattr(system, "workflows", []):
         if wf.name in seen_workflows:
             raise ResolutionError(f"duplicate workflow {wf.name!r}", code="LXR001", span=wf.span)
         seen_workflows.add(wf.name)
         for p in wf.params:
             _validate_type_ref(p.type_name, p.type_args, resolved, span=p.span or wf.span, allow_collection=True)
+        has_calls = any(isinstance(st, WorkflowCallStep) for st in wf.steps)
+        scope = {p.name: (p.type_name, p.type_args) for p in wf.params}
+        seen_steps: set[str] = set()
         for st in wf.steps:
-            if st.contract not in resolved.contracts:
-                raise ResolutionError(
-                    f"workflow {wf.name} step {st.name} invokes unknown contract {st.contract!r}",
-                    code="LXR001",
-                    span=st.span or wf.span,
-                )
-            c_params = {p.name for p in resolved.contracts[st.contract].contract.params}
-            if set(st.args.keys()) != c_params:
-                raise ResolutionError(
-                    f"workflow {wf.name} step {st.name} args mismatch for {st.contract}: expected {sorted(c_params)}, got {sorted(st.args.keys())}",
-                    code="LXR001",
-                    span=st.span or wf.span,
-                )
+            context = f"workflow {wf.name} step {st.name}"
+            span = st.span or wf.span
+            if has_calls and st.name in seen_steps:
+                raise ResolutionError(f"{context} is duplicated", span=span)
+            seen_steps.add(st.name)
+            if isinstance(st, WorkflowCallStep):
+                sig = workflow_callables.get(st.function)
+                if sig is None:
+                    raise ResolutionError(
+                        f"{context} must call a fabric function, got {st.function!r}",
+                        code="LXF001", span=span,
+                    )
+                args = dict(st.args)
+                if len(args) != len(st.args) or set(args) != {p.name for p in sig.params}:
+                    raise ResolutionError(
+                        f"{context} expects named arguments {[p.name for p in sig.params]} for {st.function}",
+                        code="LXF001", span=span,
+                    )
+                _check_workflow_arg_types(args, sig.params, scope, resolved, context=context, code="LXF001", span=span)
+                if st.timeout_ms == 0:
+                    raise ResolutionError(f"{context} timeout must be positive", code="LXF001", span=span)
+                if st.result is not None:
+                    if st.result in scope:
+                        raise ResolutionError(f"{context} redeclares {st.result!r}", code="LXF001", span=span)
+                    scope[st.result] = (sig.return_type, sig.return_type_args)
+                st.resolved_sig = sig
+            else:
+                if st.contract not in resolved.contracts:
+                    raise ResolutionError(f"{context} invokes unknown contract {st.contract!r}", span=span)
+                step_contract = resolved.contracts[st.contract].contract
+                c_params = {p.name for p in step_contract.params}
+                if set(st.args) != c_params:
+                    raise ResolutionError(
+                        f"{context} args mismatch for {st.contract}: expected {sorted(c_params)}, got {sorted(st.args)}",
+                        span=span,
+                    )
+                if has_calls:
+                    _check_workflow_arg_types(st.args, step_contract.params, scope, resolved,
+                                              context=context, code="LXR001", span=span)
             if st.compensate_contract is not None:
                 if st.compensate_contract not in resolved.contracts:
                     raise ResolutionError(
@@ -1475,7 +1595,11 @@ def resolve_system(system: System, *, source_dir: Optional[Path] = None) -> Reso
                         code="LXR001",
                         span=st.span or wf.span,
                     )
-            step_contract = resolved.contracts[st.contract].contract
+                if has_calls:
+                    _check_workflow_arg_types(st.compensate_args, resolved.contracts[st.compensate_contract].contract.params,
+                                              scope, resolved, context=f"{context} compensate", code="LXR001", span=span)
+            if isinstance(st, WorkflowCallStep):
+                continue
             step_outcomes = list(getattr(step_contract, "outcomes", []))
             routes = list(getattr(st, "outcome_routes", []))
             seen_routes: set[str] = set()
@@ -1506,6 +1630,9 @@ def resolve_system(system: System, *, source_dir: Optional[Path] = None) -> Reso
                         code="LXR001",
                         span=r.span or st.span or wf.span,
                     )
+                if has_calls:
+                    _check_workflow_arg_types(r.args, resolved.contracts[r.contract].contract.params, scope, resolved,
+                                              context=f"{context} outcome {r.outcome}", code="LXR001", span=r.span or span)
             if len(step_outcomes) >= 2:
                 missing_outcomes = [o for o in step_outcomes if o not in seen_routes]
                 if missing_outcomes:

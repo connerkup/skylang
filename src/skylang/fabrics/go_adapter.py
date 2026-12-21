@@ -273,11 +273,11 @@ class GoFabricAdapter(FabricAdapter):
             args_list = ", ".join(p.name for p in sig.params)
             if persistent:
                 invoke_expr = (
-                    f"_invokePooledFabric({json.dumps(f'go:{decl.name}:' + target)}, _fabric_{decl.name}_bin, [], {{ fn: {json.dumps(sig.name)}, args: [{args_list}] }}, {int(decl.timeout_ms)}, true)"
+                    f"_invokePooledFabric({json.dumps(f'go:{decl.name}:' + target)}, _fabric_{decl.name}_bin, [], {{ idempotency_key: $fabricCall?.idempotencyKey, fn: {json.dumps(sig.name)}, args: [{args_list}] }}, $fabricCall?.timeoutMs ?? {int(decl.timeout_ms)}, true)"
                 )
             else:
                 invoke_expr = (
-                    f"_invokeOneShotFabric(_fabric_{decl.name}_bin, {json.dumps(sig.name)}, [{args_list}], {int(decl.timeout_ms)})"
+                    f"_invokeOneShotFabric(_fabric_{decl.name}_bin, {json.dumps(sig.name)}, [{args_list}], $fabricCall?.timeoutMs ?? {int(decl.timeout_ms)}, $fabricCall?.idempotencyKey)"
                 )
             lines.append(emit_ts_contract_wrapper(sig, invoke_expr, records, refinements))
         return "\n".join(lines)
