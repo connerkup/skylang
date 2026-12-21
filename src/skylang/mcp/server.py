@@ -2,7 +2,8 @@
 
 Exposes deterministic, zero-LLM SkyLang guardrail tools (`skylang_check`,
 `skylang_collapse`, `skylang_world_diff`, `skylang_merge`) returning
-standardized `skylang.repair.v1` JSON repair payloads.
+standardized `skylang.repair.v1` JSON repair payloads, plus `fabric_scaffold`
+for creating fabric source files and Loom snippets.
 
 Auto-detects both newline-delimited JSON (`ndjson`, standard MCP stdio) and
 `Content-Length:` framed JSON-RPC 2.0 messages, echoing the client's framing.
@@ -16,6 +17,7 @@ import sys
 from typing import Any, BinaryIO, Dict, List, Optional, Tuple
 
 from skylang import __version__
+from skylang.fabrics.scaffold import SCAFFOLD_LANGUAGES, scaffold_fabric
 from skylang.loom.parser import parse_file
 from skylang.loom.worlds import (
     compare_contract_worlds,
@@ -40,6 +42,21 @@ from skylang.repair import (
 _SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 
 _TOOLS: List[Dict[str, Any]] = [
+    {
+        "name": "fabric_scaffold",
+        "description": "Create fabric source files and return their paths and pasteable Loom snippets.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "Loom fabric identifier."},
+                "lang": {"type": "string", "enum": list(SCAFFOLD_LANGUAGES)},
+                "effect": {"type": "boolean", "default": False},
+                "fn": {"type": "string", "default": "run"},
+                "dir": {"type": "string", "default": ".", "description": "Project directory."},
+            },
+            "required": ["name", "lang"],
+        },
+    },
     {
         "name": "skylang_check",
         "description": (
@@ -195,6 +212,16 @@ class McpServer:
         )
         return self._tool_ok(payload)
 
+    def _call_fabric_scaffold(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        project_dir = self._resolve_path(args.get("dir", "."))
+        return self._tool_ok(scaffold_fabric(
+            project_dir,
+            name=args.get("name"),
+            lang=args.get("lang"),
+            fn=args.get("fn", "run"),
+            effect=args.get("effect", False),
+        ))
+
     def _call_collapse(self, args: Dict[str, Any]) -> Dict[str, Any]:
         target = self._resolve_path(args.get("target"), must_exist=True)
         try:
@@ -346,6 +373,8 @@ class McpServer:
             try:
                 if name == "skylang_check":
                     result = self._call_check(args)
+                elif name == "fabric_scaffold":
+                    result = self._call_fabric_scaffold(args)
                 elif name == "skylang_collapse":
                     result = self._call_collapse(args)
                 elif name == "skylang_world_diff":

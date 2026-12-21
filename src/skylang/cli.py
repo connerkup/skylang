@@ -582,7 +582,30 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     return 0 if rep["ok"] else 1
 
 
+def _cmd_fabric_new(args: argparse.Namespace) -> int:
+    from skylang.fabrics.scaffold import scaffold_fabric
+
+    try:
+        result = scaffold_fabric(args.dir, name=args.name, lang=args.lang, fn=args.fn, effect=args.effect)
+    except (OSError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        for path in result["files"]:
+            print(f"  created {path}")
+        print("\nAdd inside your Loom system:\n")
+        print(result["lx_snippet"])
+        if result["workflow_snippet"]:
+            print()
+            print(result["workflow_snippet"])
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
+    from skylang.fabrics.scaffold import SCAFFOLD_LANGUAGES
+
     parser = argparse.ArgumentParser(
         prog="skylang", description="SkyLang compiler, proof cache, lockfile, and workbench"
     )
@@ -735,6 +758,17 @@ def main(argv: list[str] | None = None) -> int:
     init_parser.add_argument("--force", action="store_true", help="Overwrite existing scaffold files")
     init_parser.add_argument("--json", action="store_true", help="Print JSON summary")
     init_parser.set_defaults(func=_cmd_init)
+
+    fabric_parser = sub.add_parser("fabric", help="Manage polyglot fabrics")
+    fabric_sub = fabric_parser.add_subparsers(dest="fabric_command", required=True)
+    fabric_new = fabric_sub.add_parser("new", help="Scaffold a fabric and print its Loom declaration")
+    fabric_new.add_argument("name", help="Loom fabric identifier")
+    fabric_new.add_argument("--lang", choices=SCAFFOLD_LANGUAGES, required=True)
+    fabric_new.add_argument("--effect", action="store_true", help="Declare an effect function and show a workflow example")
+    fabric_new.add_argument("--fn", default="run", help="Function identifier (default: run)")
+    fabric_new.add_argument("--dir", type=Path, default=Path("."), help="Project directory (default: current directory)")
+    fabric_new.add_argument("--json", action="store_true", help="Print files and snippets as JSON")
+    fabric_new.set_defaults(func=_cmd_fabric_new)
 
     doctor_parser = sub.add_parser("doctor", help="Check Python, Z3, Node, Rust/Cargo/wasm32, and PostgreSQL toolchains")
     doctor_parser.add_argument("--strict", action="store_true", help="Fail if any optional toolchain check is not ok")

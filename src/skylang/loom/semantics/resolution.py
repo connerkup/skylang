@@ -367,9 +367,10 @@ def _check_workflow_arg_types(args, params, scope, resolved, *, context, code, s
         expected = (param.type_name, param.type_args)
         actual = _workflow_expr_type(expr, scope, resolved, expected)
         if actual != expected:
+            hint = "; hint: pass a value matching the fabric parameter type" if code == "LXF001" else ""
             raise ResolutionError(
                 f"{context} argument {param.name!r} expects {expected}, got "
-                f"{actual if actual is not None else 'an unresolved or ill-typed expression'}",
+                f"{actual if actual is not None else 'an unresolved or ill-typed expression'}{hint}",
                 code=code,
                 span=expr.span or span,
             )
@@ -524,7 +525,7 @@ def _reject_effect_calls(node: Any, effects: set[str], context: str) -> None:
         name = node.function
         raise ResolutionError(
             f"effect fabric call is forbidden here; hint: effect fabric function {name} "
-            f"cannot run inside {context}; call it from a workflow step: 'step s: call {name}(...) -> r'",
+            f"cannot run inside {context}; call it from a workflow step: 's: call {name}(...) -> r'",
             code="LXF003",
             span=node.span,
         )
@@ -546,7 +547,8 @@ def _validate_effect_functions(system: System) -> None:
         for sig in joint.functions:
             if sig.is_effect:
                 raise ResolutionError(
-                    "effect functions are only allowed in fabric declarations",
+                    "effect functions are only allowed in fabric declarations"
+                    "; hint: remove effect from the Forge signature or move the function into a fabric",
                     code="LXF001",
                     span=sig.span or joint.span,
                 )
@@ -1159,14 +1161,16 @@ def resolve_system(system: System, *, source_dir: Optional[Path] = None) -> Reso
                 if "." in expr.function and expr.function not in {"UUID.generate", "Clock.now"}:
                     if expr.function not in known_callables:
                         raise ResolutionError(
-                            f"seam {seam.name} calls unknown fabric function {expr.function!r}",
+                            f"seam {seam.name} calls unknown fabric function {expr.function!r}"
+                            "; hint: declare the function in a fabric or correct the qualified name",
                             code="LXF001",
                             span=getattr(expr, "span", None) or span_hint,
                         )
                     exp_arity = known_callables[expr.function]
                     if len(expr.args) != exp_arity:
                         raise ResolutionError(
-                            f"seam {seam.name} call to {expr.function!r} expects {exp_arity} args, got {len(expr.args)}",
+                            f"seam {seam.name} call to {expr.function!r} expects {exp_arity} args, got {len(expr.args)}"
+                            "; hint: pass one argument for each parameter in the declaration",
                             code="LXF001",
                             span=getattr(expr, "span", None) or span_hint,
                         )
@@ -1295,7 +1299,7 @@ def resolve_system(system: System, *, source_dir: Optional[Path] = None) -> Reso
         _register(resolved.forge_joints, joint.name, j_item, span=joint.span, kind="forge")
         _register(local, j_item.id, j_item, span=joint.span, kind="forge")
 
-    from skylang.fabrics import FabricValidationError, get_adapter
+    from skylang.fabrics import FabricValidationError, get_adapter, list_adapters
 
     for fd in getattr(system, "fabric_decls", []):
         if fd.name in resolved.forge_joints or fd.name in resolved.fabrics:
@@ -1312,7 +1316,8 @@ def resolve_system(system: System, *, source_dir: Optional[Path] = None) -> Reso
                 f_path = (base_dir / f_path).resolve()
             if not f_path.is_file():
                 raise ResolutionError(
-                    f"forge fabric {fd.name} missing .z module at {fd.path}",
+                    f"forge fabric {fd.name} missing .z module at {fd.path}"
+                    "; hint: set the source path relative to the Loom file or create the module",
                     code="LXF001",
                     span=fd.span,
                 )
@@ -1320,7 +1325,8 @@ def resolve_system(system: System, *, source_dir: Optional[Path] = None) -> Reso
                 z_mod = parse_z_source(f_path.read_text(encoding="utf-8"))
             except Exception as exc:
                 raise ResolutionError(
-                    f"forge fabric {fd.name} failed parsing {fd.path}: {exc}",
+                    f"forge fabric {fd.name} failed parsing {fd.path}: {exc}"
+                    "; hint: fix the Forge syntax at the reported location",
                     code="LXF001",
                     span=fd.span,
                 ) from exc
@@ -1342,7 +1348,8 @@ def resolve_system(system: System, *, source_dir: Optional[Path] = None) -> Reso
         adapter = get_adapter(fd.lang)
         if adapter is None:
             raise ResolutionError(
-                f"unknown fabric language {fd.lang!r} in fabric {fd.name}",
+                f"unknown fabric language {fd.lang!r} in fabric {fd.name}"
+                f"; hint: choose a registered fabric language: {', '.join(list_adapters())}",
                 code="LXF001",
                 span=fd.span,
             )
@@ -1365,14 +1372,18 @@ def resolve_system(system: System, *, source_dir: Optional[Path] = None) -> Reso
         try:
             meta = adapter.validate(fd, base_dir, resolved)
         except FabricValidationError as exc:
-            raise ResolutionError(exc.message, code=exc.code, span=fd.span) from exc
+            message = exc.message
+            if exc.code == "LXF001" and "; hint: " not in message:
+                message += "; hint: check the source path and match the implementation to the fabric declaration"
+            raise ResolutionError(message, code=exc.code, span=fd.span) from exc
         if getattr(fd, "manifest_path", None):
             m_path = Path(fd.manifest_path)
             if not m_path.is_absolute():
                 m_path = (base_dir / m_path).resolve()
             if not m_path.is_file():
                 raise ResolutionError(
-                    f"fabric {fd.name} missing manifest file at {fd.manifest_path}",
+                    f"fabric {fd.name} missing manifest file at {fd.manifest_path}"
+                    "; hint: provide an existing manifest path relative to the project's Loom entry file",
                     code="LXF001",
                     span=fd.span,
                 )
@@ -1551,21 +1562,29 @@ def resolve_system(system: System, *, source_dir: Optional[Path] = None) -> Reso
                 sig = workflow_callables.get(st.function)
                 if sig is None:
                     raise ResolutionError(
-                        f"{context} must call a fabric function, got {st.function!r}",
+                        f"{context} must call a fabric function, got {st.function!r}"
+                        "; hint: use FabricName.function for a function declared in a fabric",
                         code="LXF001", span=span,
                     )
                 args = dict(st.args)
                 if len(args) != len(st.args) or set(args) != {p.name for p in sig.params}:
                     raise ResolutionError(
-                        f"{context} expects named arguments {[p.name for p in sig.params]} for {st.function}",
+                        f"{context} expects named arguments {[p.name for p in sig.params]} for {st.function}"
+                        "; hint: pass each listed argument exactly once as name: value",
                         code="LXF001", span=span,
                     )
                 _check_workflow_arg_types(args, sig.params, scope, resolved, context=context, code="LXF001", span=span)
                 if st.timeout_ms == 0:
-                    raise ResolutionError(f"{context} timeout must be positive", code="LXF001", span=span)
+                    raise ResolutionError(
+                        f"{context} timeout must be positive; hint: specify a positive timeout in milliseconds",
+                        code="LXF001", span=span,
+                    )
                 if st.result is not None:
                     if st.result in scope:
-                        raise ResolutionError(f"{context} redeclares {st.result!r}", code="LXF001", span=span)
+                        raise ResolutionError(
+                            f"{context} redeclares {st.result!r}; hint: bind the result to an unused name",
+                            code="LXF001", span=span,
+                        )
                     scope[st.result] = (sig.return_type, sig.return_type_args)
                 st.resolved_sig = sig
             else:

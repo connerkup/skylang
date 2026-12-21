@@ -302,7 +302,7 @@ def _compile_parsed_program(
                 {
                     "stage": "surface",
                     "code": "LXF001",
-                    "message": "surface binding or verification failed",
+                    "message": "surface binding or verification failed; hint: fix the errors in surfaces.errors",
                 }
             )
     if not halted:

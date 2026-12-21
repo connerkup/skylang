@@ -1264,7 +1264,9 @@ impl Cursor {
                         Some(("LXP001", format!("fabric {key} must be a positive integer")))
                     }
                 }
-                _ => Some(("LXF001", format!("unknown fabric option '{key}'"))),
+                _ => Some(("LXF001", format!(
+                    "unknown fabric option '{key}'; hint: use manifest or one of timeout, pool_size, memory_mb, max_payload_kb, breaker_failures, breaker_cooldown_ms"
+                ))),
             };
             if let Some((code, message)) = message {
                 return Err(ParseError { code: code.into(), message, line: option.line, col: option.col });

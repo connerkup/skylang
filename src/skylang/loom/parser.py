@@ -468,8 +468,13 @@ class LanguageXTransformer(Transformer):
             if not raw.startswith('"'):
                 raise ParseError("fabric manifest must be a string", span=_meta_span(meta))
             return ("manifest_path", _unquote(raw))
-        if key not in {"timeout", "pool_size", "memory_mb", "max_payload_kb", "breaker_failures", "breaker_cooldown_ms"}:
-            raise ParseError(f"unknown fabric option {key!r}", code="LXF001", span=_meta_span(meta))
+        numeric_options = ("timeout", "pool_size", "memory_mb", "max_payload_kb", "breaker_failures", "breaker_cooldown_ms")
+        if key not in numeric_options:
+            raise ParseError(
+                f"unknown fabric option {key!r}; hint: use manifest or one of {', '.join(numeric_options)}",
+                code="LXF001",
+                span=_meta_span(meta),
+            )
         if "." in raw or raw.startswith('"') or int(raw) <= 0:
             raise ParseError(f"fabric {key} must be a positive integer, got {raw!r}", span=_meta_span(meta))
         return ("timeout_ms" if key == "timeout" else key, int(raw))
