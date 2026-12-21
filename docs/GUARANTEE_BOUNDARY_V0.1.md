@@ -248,6 +248,14 @@ Only one of the two is affected, which is a good sign for the design:
   a seam, and the preservation proofs crossing the membrane are ordinary
   contract proofs that transfer like any other.
 
+## Pure and effect fabric functions
+
+Fabric functions are pure by default. A contract runs pure fabric calls
+inside its transaction, bounded by the fabric's `timeout_ms`. Use
+`effect fn` to declare functions that perform external effects. Calling
+an effect fabric function from a contract halts compilation (`LXF003`).
+Seam handlers can call effect fabric functions.
+
 ## Declaration ergonomics
 
 Every guarantee here is bought with a declaration, so whether the declarations

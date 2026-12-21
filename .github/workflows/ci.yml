@@ -109,6 +109,7 @@ jobs:
             tests/test_dof_vacuity_and_refinements.py \
             tests/test_dof_collapse_and_refinement.py \
             tests/test_polyglot_fabrics.py \
+            tests/test_fabric_effects.py \
             tests/test_live_seams_and_stitches.py \
             tests/test_pythonic_loom_and_adts.py \
             tests/test_v06_wasm_workflows_ui.py \

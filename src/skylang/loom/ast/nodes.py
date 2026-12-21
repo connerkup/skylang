@@ -601,6 +601,7 @@ class ForgeFnSig:
     ensures: List[Expression] = field(default_factory=list)
     is_unbounded: bool = False
     span: Optional[SourceSpan] = _span_field()
+    is_effect: bool = False
 
 
 @dataclass

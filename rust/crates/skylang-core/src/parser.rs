@@ -1250,6 +1250,10 @@ impl Cursor {
                 break;
             }
             self.eat_ident("unbounded");
+            if self.at_ident("effect") {
+                self.record_unsupported("forge/fabric function modifier");
+                self.eat_ident("effect");
+            }
             if !self.eat_ident("fn") {
                 self.record_unsupported("forge/fabric member");
                 self.skip_block_or_line()?;
