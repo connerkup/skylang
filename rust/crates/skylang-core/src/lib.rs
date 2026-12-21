@@ -101,6 +101,31 @@ system WalletApp {
         assert!(rep.halted);
     }
 
+    #[test]
+    fn parses_workflow_fabric_call_steps() {
+        for src in [
+            r#"system Shop {
+  workflow Fulfil(orderId: UUID) {
+    charge: call Payments.charge(orderId: orderId) -> receipt retries 3 timeout 10000
+    confirm: invoke Confirm(orderId: receipt.id)
+  }
+  entity Order { id: UUID }
+}"#,
+            r#"system Shop:
+  workflow Fulfil(orderId: UUID):
+    charge: call Payments.charge(orderId: orderId) -> receipt retries 3 timeout 10000
+    confirm: invoke Confirm(orderId: receipt.id)
+  entity Order:
+    id: UUID
+"#,
+        ] {
+            let program = parse_source(src).expect("should parse workflow call syntax");
+            let system = &program.systems[0];
+            assert_eq!(system.workflows, vec!["Fulfil".to_string()]);
+            assert_eq!(system.entities.len(), 1);
+        }
+    }
+
     // v1.3-1b: unknown declarations must not close the enclosing block or pass silently.
     #[test]
     fn unsupported_indent_members_fail_closed_without_swallowing_the_system() {

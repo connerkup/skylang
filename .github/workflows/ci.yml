@@ -255,7 +255,7 @@ jobs:
         env:
           LX_DATABASE_URL: postgresql://lx:lx@127.0.0.1:5432/lx
         run: |
-          pytest -v tests/test_postgres_integration.py tests/test_postgres_laser_forge.py tests/test_postgres_grid_control_tower.py tests/test_postgres_build.py tests/test_v08_durable_workflows.py tests/test_v10_scalable_runtime.py tests/test_emitter_security_and_idempotency.py
+          pytest -v tests/test_postgres_integration.py tests/test_postgres_laser_forge.py tests/test_postgres_grid_control_tower.py tests/test_postgres_build.py tests/test_v08_durable_workflows.py tests/test_workflow_fabric_calls.py tests/test_v10_scalable_runtime.py tests/test_emitter_security_and_idempotency.py
 
       - name: Verify Stage 0 and zero-spend Stage 1 trials on PostgreSQL 16
         env:

@@ -52,6 +52,10 @@ Facts about emitted infrastructure that craftsmen must know, but that must not
 be spelled as contract guarantees:
 
 - Outbox **broker delivery is at-least-once**; consumers dedupe by `eventId`.
+- Workflow **fabric delivery is at-least-once** with a stable key `<runId>:<stepName>` for every attempt. A call may execute more than once. Fabric implementations use the key to dedupe the effect and return the original result if the workflow crashed before saving it.
+  - Python fabric functions read `os.environ.get("SKYLANG_IDEMPOTENCY_KEY")` during the call.
+  - TypeScript programs implementing the `native` fabric protocol read `idempotency_key` from the JSON request on stdin.
+  - Rust functions using the generated bridge read `crate::skylang_idempotency_key()`. Rust programs implementing their own bridge read `idempotency_key` from the JSON request on stdin.
 
 ### 4. Infrastructure kinds
 

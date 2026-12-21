@@ -76,6 +76,7 @@ from skylang.loom.ast.nodes import (
     WhileStatement,
     WorkflowDecl,
     WorkflowStep,
+    WorkflowCallStep,
     ViewAction,
     ViewError,
     ViewInput,
@@ -521,7 +522,7 @@ class LanguageXTransformer(Transformer):
     def workflow_outcomes(self, meta, items):
         return ("outcome_routes", [item for item in items if isinstance(item, OutcomeRoute)])
 
-    def workflow_step(self, meta, items):
+    def workflow_invoke_step(self, meta, items):
         step_name = str(items[0])
         contract_name = str(items[1])
         args: Dict[str, Any] = {}
@@ -546,6 +547,37 @@ class LanguageXTransformer(Transformer):
             span=_meta_span(meta),
         )
 
+    def workflow_call_target(self, meta, items):
+        return ".".join(str(item) for item in items if item is not None)
+
+    def workflow_bind(self, meta, items):
+        return {"result": str(items[0])}
+
+    def workflow_retries(self, meta, items):
+        return {"retries": self._workflow_integer(items[0])}
+
+    def workflow_timeout(self, meta, items):
+        return {"timeout_ms": self._workflow_integer(items[0])}
+
+    @staticmethod
+    def _workflow_integer(token):
+        value = str(token)
+        if not value.isdecimal() or len(value) > 10 or int(value) > 2_147_483_647:
+            raise ParseError("workflow retries and timeout must be non-negative 32-bit integers")
+        return int(value)
+
+    def workflow_call_step(self, meta, items):
+        options = {}
+        args = []
+        for item in items[2:]:
+            if isinstance(item, dict):
+                options.update(item)
+            elif isinstance(item, tuple) and len(item) == 3:
+                _, options["compensate_contract"], options["compensate_args"] = item
+            elif item is not None:
+                args.append(item)
+        return WorkflowCallStep(str(items[0]), items[1], args, span=_meta_span(meta), **options)
+
     def workflow_decl(self, meta, items):
         name = str(items[0])
         idx = 1
@@ -553,7 +585,7 @@ class LanguageXTransformer(Transformer):
         while idx < len(items) and isinstance(items[idx], Param):
             params.append(items[idx])
             idx += 1
-        steps = [item for item in items[idx:] if isinstance(item, WorkflowStep)]
+        steps = [item for item in items[idx:] if isinstance(item, (WorkflowStep, WorkflowCallStep))]
         return WorkflowDecl(name=name, params=params, steps=steps, span=_meta_span(meta))
 
     def def_decl(self, meta, items):
@@ -679,7 +711,7 @@ class LanguageXTransformer(Transformer):
         while idx < len(items) and isinstance(items[idx], Param):
             params.append(items[idx])
             idx += 1
-        ret_type, _ = items[idx]
+        ret_type, ret_args = items[idx]
         idx += 1
         requires: List[Any] = []
         ensures: List[Any] = []
@@ -699,6 +731,7 @@ class LanguageXTransformer(Transformer):
             is_unbounded=is_unbounded,
             span=_meta_span(meta),
             is_effect=is_effect,
+            return_type_args=ret_args,
         )
 
     def forge_joint_decl(self, meta, items):

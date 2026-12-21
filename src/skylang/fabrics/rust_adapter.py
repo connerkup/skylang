@@ -77,6 +77,14 @@ use std::io::{{self, BufRead, Write}};
 #[path = "{src_path.as_posix()}"]
 mod user_fabric;
 
+std::thread_local! {{
+    static IDEMPOTENCY_KEY: std::cell::RefCell<Option<String>> = const {{ std::cell::RefCell::new(None) }};
+}}
+
+pub fn skylang_idempotency_key() -> Option<String> {{
+    IDEMPOTENCY_KEY.with(|key| key.borrow().clone())
+}}
+
 fn _j_unescape(s: &str) -> String {{
     let mut out = String::new();
     let mut chars = s.chars();
@@ -183,12 +191,17 @@ fn main() {{
         if line.trim().is_empty() {{ continue; }}
         let fn_name = _j_extract_fn(&line);
         let _args = _j_split_top(&_j_extract_args(&line));
+        let key = line.strip_prefix(r#"{{"idempotency_key":""#)
+            .and_then(|rest| rest.split_once('"'))
+            .map(|(key, _)| key.to_owned());
+        IDEMPOTENCY_KEY.with(|slot| slot.replace(key));
         match (fn_name.as_str(), _args.len()) {{
 {arms_block}
             _ => {{
                 println!("{{{{\\"ok\\":false,\\"error\\":\\"UNKNOWN_FN\\"}}}}");
             }}
         }}
+        IDEMPOTENCY_KEY.with(|slot| slot.replace(None));
         let _ = io::stdout().flush();
     }}
 }}
@@ -256,7 +269,7 @@ class RustFabricAdapter(FabricAdapter):
             cache_dir = Path(tempfile.gettempdir()) / "skylang_rust_fabrics"
             cache_dir.mkdir(parents=True, exist_ok=True)
             sig_hash = hashlib.sha256(
-                (sha + ":" + ",".join(f"{s.name}/{len(s.params)}" for s in decl.functions)).encode("utf-8")
+                (sha + ":workflow-envelope:" + ",".join(f"{s.name}/{len(s.params)}" for s in decl.functions)).encode("utf-8")
             ).hexdigest()[:16]
             exe_name = f"{decl.name}_{sig_hash}.exe" if os.name == "nt" else f"{decl.name}_{sig_hash}"
             out_bin = cache_dir / exe_name
@@ -314,11 +327,11 @@ class RustFabricAdapter(FabricAdapter):
             args_list = ", ".join(p.name for p in sig.params)
             if persistent:
                 invoke_expr = (
-                    f"_invokePooledFabric({json.dumps(f'rust:{decl.name}:' + target)}, _fabric_{decl.name}_bin, [], {{ fn: {json.dumps(sig.name)}, args: [{args_list}] }}, {int(decl.timeout_ms)}, true)"
+                    f"_invokePooledFabric({json.dumps(f'rust:{decl.name}:' + target)}, _fabric_{decl.name}_bin, [], {{ idempotency_key: $fabricCall?.idempotencyKey, fn: {json.dumps(sig.name)}, args: [{args_list}] }}, $fabricCall?.timeoutMs ?? {int(decl.timeout_ms)}, true)"
                 )
             else:
                 invoke_expr = (
-                    f"_invokeOneShotFabric(_fabric_{decl.name}_bin, {json.dumps(sig.name)}, [{args_list}], {int(decl.timeout_ms)})"
+                    f"_invokeOneShotFabric(_fabric_{decl.name}_bin, {json.dumps(sig.name)}, [{args_list}], $fabricCall?.timeoutMs ?? {int(decl.timeout_ms)}, $fabricCall?.idempotencyKey)"
                 )
             lines.append(emit_ts_contract_wrapper(sig, invoke_expr, records, refinements))
         return "\n".join(lines)

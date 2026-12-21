@@ -387,6 +387,7 @@ def emit_sql(
     status TEXT NOT NULL,
     completed_steps JSONB NOT NULL DEFAULT '[]'::jsonb,
     outcomes JSONB NOT NULL DEFAULT '{}'::jsonb,
+    step_results JSONB NOT NULL DEFAULT '{}'::jsonb,
     error_code TEXT,
     locked_by TEXT,
     locked_until TIMESTAMPTZ,

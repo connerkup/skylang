@@ -602,6 +602,7 @@ class ForgeFnSig:
     is_unbounded: bool = False
     span: Optional[SourceSpan] = _span_field()
     is_effect: bool = False
+    return_type_args: List[str] = field(default_factory=list, compare=False, repr=False)
 
 
 @dataclass
@@ -689,10 +690,24 @@ class WorkflowStep:
 
 
 @dataclass
+class WorkflowCallStep:
+    name: str
+    function: str
+    args: List[Tuple[str, Expression]]
+    result: Optional[str] = None
+    retries: int = 0
+    timeout_ms: Optional[int] = None
+    compensate_contract: Optional[str] = None
+    compensate_args: Dict[str, Expression] = field(default_factory=dict)
+    span: Optional[SourceSpan] = _span_field()
+    resolved_sig: Optional[ForgeFnSig] = field(default=None, compare=False, repr=False)
+
+
+@dataclass
 class WorkflowDecl:
     name: str
     params: List[Param] = field(default_factory=list)
-    steps: List[WorkflowStep] = field(default_factory=list)
+    steps: List[Union[WorkflowStep, WorkflowCallStep]] = field(default_factory=list)
     span: Optional[SourceSpan] = _span_field()
 
 

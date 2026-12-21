@@ -1268,6 +1268,12 @@ def build_project(
             _write(f"migrations/{mf.name}", mf.read_text(encoding="utf-8"))
     else:
         _write("migrations/0001_initial.sql", sql_text)
+    if getattr(system, "workflows", []):
+        _write(
+            "migrations/skylang_workflow_step_results.sql",
+            "ALTER TABLE IF EXISTS lx_workflow_runs ADD COLUMN IF NOT EXISTS "
+            "step_results JSONB NOT NULL DEFAULT '{}'::jsonb;\n",
+        )
 
     openapi_raw = res.emissions.get("openapi", "{}")
     openapi_obj = json.loads(openapi_raw) if isinstance(openapi_raw, str) else openapi_raw
@@ -1330,9 +1336,10 @@ async function main() {
     console.log(JSON.stringify(res));
     return;
   }
-  setInterval(() => {
-    resumePendingWorkflows().catch((err) => console.error("workflow_worker:", err));
-  }, 2000);
+  while (true) {
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+    await resumePendingWorkflows().catch((err) => console.error("workflow_worker:", err));
+  }
 }
 
 main().catch((err) => {

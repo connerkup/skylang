@@ -58,7 +58,13 @@ system_item: entity_decl
            | query_decl
 
 workflow_decl: "workflow" IDENT "(" [param ("," param)*] ")" "{" workflow_step* "}"
-workflow_step: IDENT ":" "invoke" IDENT "(" [named_arg ("," named_arg)*] ")" [workflow_comp] [workflow_outcomes]
+?workflow_step: workflow_invoke_step | workflow_call_step
+workflow_invoke_step: IDENT ":" "invoke" IDENT "(" [named_arg ("," named_arg)*] ")" [workflow_comp] [workflow_outcomes]
+workflow_call_step: IDENT ":" "call" workflow_call_target "(" [named_arg ("," named_arg)*] ")" [workflow_bind] [workflow_retries] [workflow_timeout] [workflow_comp]
+workflow_call_target: IDENT ["." IDENT]
+workflow_bind: "->" IDENT
+workflow_retries: "retries" NUMBER
+workflow_timeout: "timeout" NUMBER
 workflow_comp: "compensate" IDENT "(" [named_arg ("," named_arg)*] ")"
 workflow_outcomes: "on" "outcome" "{" outcome_arm+ "}"
 outcome_arm: IDENT "=>" "invoke" IDENT "(" [named_arg ("," named_arg)*] ")"
