@@ -305,6 +305,8 @@ def _emit_save(
     quantity_columns: dict[str, list[str]] | None = None,
     timestamp_columns: dict[str, list[str]] | None = None,
     json_columns: dict[str, list[str]] | None = None,
+    *,
+    fabric_lock_keys: dict[str, str],
 ) -> list[str]:
     quantity_columns = quantity_columns or {}
     timestamp_columns = timestamp_columns or {}
@@ -366,8 +368,11 @@ def _emit_save(
             updated_json = [column for column in seen if column in jsons]
             if updated_json:
                 changes = f"writeJson({changes}, {_ts_columns(updated_json)})"
+            key = fabric_lock_keys.get(binding)
+            if key is None:
+                key = _ts_expr(lookup.key, entity_bindings)
             lines.append(
-                f'    await trx("{_table(entity)}").where({{ id: {_ts_expr(lookup.key, entity_bindings)} }})'
+                f'    await trx("{_table(entity)}").where({{ id: {key} }})'
                 f".update({changes});"
             )
             pending_mutations[binding] = []
@@ -874,6 +879,7 @@ def _emit_router_body(
     # Emit the block at the first early lookup site so preceding `ensure`/`let` run first.
     mutated_bindings = {w.binding for w in selected.writes}
     emitted_early_lookups: set[str] = set()
+    fabric_lock_keys: dict[str, str] = {}
     early_lock_lines: list[str] = []
     # Track mutated lookup bindings per table across ALL lookups (early + dependent) so
     # dependent lookups like `b = Db.get(Account, a.peerId)` also fail closed with
@@ -942,6 +948,7 @@ def _emit_router_body(
                     key = _ts_expr(op.key, entity_bindings, enum_names, fabric_names=fabric_names)
                     if _has_fabric_call(op.key, fabric_names):
                         kvar = f"_lkKey_{op.binding}"
+                        fabric_lock_keys[op.binding] = kvar
                         early_lock_lines.append(f"    const {kvar} = {key};")
                         key = kvar
                     keys.append(key)
@@ -1236,6 +1243,7 @@ def _emit_router_body(
                         quantity_columns,
                         timestamp_columns,
                         json_columns,
+                        fabric_lock_keys=fabric_lock_keys,
                     )
                 )
             elif isinstance(operation, OutcomeStatement):

@@ -157,6 +157,119 @@ main().catch((error) => {
         )
 
 
+def test_fabric_calls_in_quantifiers_match_and_pair_lock_keys(tmp_path: Path) -> None:
+    (tmp_path / "worker.py").write_text(
+        """def score(x: int) -> int:
+    if x == -99:
+        raise ValueError("forall should have short-circuited")
+    return min(20, max(0, x * 2))
+
+def qualifies(x: int, threshold: int) -> bool:
+    if x == 2:
+        raise ValueError("exists should have short-circuited")
+    return score(x) > threshold
+
+def lookup_key(id: int) -> int:
+    return id - 1
+""",
+        encoding="utf-8",
+    )
+    entry = tmp_path / "main.lx"
+    entry.write_text(
+        """
+system FabricExpressions {
+  type Change = | SetValue(value: Int) | KeepValue(value: Int)
+  entity Job {
+    id: Int
+    value: Int
+    hits: Int
+    total: Int
+  }
+  store Db: Relational<Job>
+
+  fabric Worker (python) from "./worker.py" timeout 4000 {
+    fn score(x: Int) -> Int
+      ensures result >= 0 && result <= 20
+    fn qualifies(x: Int, threshold: Int) -> Bool
+    fn lookup_key(id: Int) -> Int
+  }
+
+  contract UpdateJob(id: Int, otherId: Int, items: List<Int, 2>, change: Change) {
+    guarantee: Atomic
+    onExecute {
+      job = Db.get(Job, Worker.lookup_key(id)) else reject("MISSING_JOB")
+      other = Db.get(Job, otherId) else reject("MISSING_OTHER")
+      ensure forall(items, item => Worker.score(item) > 0) else reject("NOT_POSITIVE")
+      ensure exists(items, item => Worker.qualifies(item, other.value)) else reject("NO_HITS")
+      job.hits = count(items, item => Worker.score(item) > other.value)
+      job.total = sum(items, item => if Worker.score(item) > 8 then 3 else 1)
+      let value = match change {
+        SetValue(n) => Worker.score(n),
+        KeepValue(n) => n
+      }
+      job.value = value
+      Db.save(job)
+    }
+  }
+}
+""",
+        encoding="utf-8",
+    )
+    dist = tmp_path / "dist"
+    result = build_project(entry, dist)
+    assert not result.halted, result.diagnostics
+    routers = (dist / "routers.ts").read_text(encoding="utf-8")
+    assert "const _lkKey_job = (await _fabric_Worker_lookup_key(id));" in routers
+    assert routers.count("_fabric_Worker_lookup_key(id)") == 1
+
+    generated = TSCHECK / "generated"
+    generated.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="fabric_expressions_", dir=generated) as directory:
+        workdir = Path(directory)
+        shutil.copyfile(dist / "routers.ts", workdir / "routers.ts")
+        (workdir / "infrastructure.ts").write_text(
+            'export * from "../../memory_runtime";\n',
+            encoding="utf-8",
+        )
+        _run_driver(
+            workdir,
+            """import assert from "node:assert/strict";
+import { dumpTable, seedTable } from "./infrastructure";
+import { shutdownFabricPools, updateJobRouterExecute } from "./routers";
+
+async function main() {
+  const id = 12;
+  const jobId = 11;
+  const otherId = 1;
+  const other = { id: otherId, value: 8, hits: 0, total: 0 };
+  seedTable("jobs", [{ id: jobId, value: 0, hits: 0, total: 0 }, other]);
+  const run = (items: number[]) => updateJobRouterExecute({
+    id, otherId, items, change: { tag: "SetValue", value: 6 },
+  });
+  try {
+    await assert.rejects(run([0, -99]), { status: 400, code: "NOT_POSITIVE" });
+    await assert.rejects(run([1]), { status: 400, code: "NO_HITS" });
+    assert.equal((await run([5, 2])).status, 200);
+    const rows = dumpTable("jobs");
+    assert.deepEqual(rows.find((row) => row.id === jobId), {
+      id: jobId, value: 12, hits: 1, total: 4,
+    });
+    assert.deepEqual(rows.find((row) => row.id === otherId), other);
+  } finally {
+    shutdownFabricPools();
+  }
+}
+
+main().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
+""",
+            TS_NODE_TRANSPILE_ONLY="false",
+            SKYLANG_PYTHON_BIN=sys.executable,
+        )
+
+
 def test_one_shot_fabric_yields_and_maps_timeout_and_exit(tmp_path: Path) -> None:
     worker = tmp_path / "worker.cjs"
     worker.write_text(
