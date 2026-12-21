@@ -10,7 +10,10 @@ from tempfile import TemporaryDirectory
 import pytest
 
 from skylang.build import build_project
+from skylang.fabrics import FabricResolvedMeta
+from skylang.loom.ast.nodes import FabricDecl, ForgeFnSig, Param, System
 from skylang.loom.compile import compile_source
+from skylang.loom.emitters.typescript import _emit_fabrics_for_system
 
 
 TSCHECK = Path(__file__).resolve().parents[1] / "tooling" / "tscheck"
@@ -136,6 +139,109 @@ system Payouts {
     result = compile_source(source, source_dir=project, use_cache=False)
     assert result.halted
     assert any(d["code"] == "LXF001" for d in result.diagnostics), result.diagnostics
+
+
+@pytest.mark.parametrize(
+    ("lang", "invoker"),
+    [
+        ("rust", "_invokePooledFabric"),
+        ("go", "_invokePooledFabric"),
+        ("java", "_invokePooledFabric"),
+        ("rust", "_invokeOneShotFabric"),
+        ("go", "_invokeOneShotFabric"),
+        ("native", "_invokeNativeFabric"),
+    ],
+)
+def test_workflow_fabric_bridge_emits_key_and_timeout(lang, invoker):
+    persistent = invoker == "_invokePooledFabric"
+    fabric = FabricDecl(
+        name="Payments", lang=lang, path="payments", timeout_ms=7000,
+        functions=[ForgeFnSig(name="charge", params=[Param("amount", "Int")])],
+        resolved_meta=FabricResolvedMeta(
+            lang=lang, source_path="payments", source_sha256="", extra={"persistent": persistent},
+        ),
+    )
+    emitted = "\n".join(_emit_fabrics_for_system(System("Payouts", fabric_decls=[fabric])))
+    call = next(line for line in emitted.splitlines() if f"await {invoker}(" in line)
+    if persistent:
+        assert (
+            '{ idempotency_key: $fabricCall?.idempotencyKey, fn: "charge", args: [amount] }, '
+            '$fabricCall?.timeoutMs ?? 7000, true)'
+        ) in call
+        assert 'JSON.stringify(reqObj) + "\\n"' in emitted
+        assert "_waitForFabricWorker(slot, entry, timeoutMs, payload)" in emitted
+    else:
+        assert (
+            f'{invoker}(_fabric_Payments_bin, "charge", [amount], '
+            '$fabricCall?.timeoutMs ?? 7000, $fabricCall?.idempotencyKey)'
+        ) in call
+        assert "JSON.stringify({ idempotency_key: idempotencyKey, fn: fnName, args })" in emitted
+        assert "setTimeout(() => fail(new HttpError(504, \"FABRIC_TIMEOUT\")), timeoutMs)" in emitted
+        if invoker == "_invokeNativeFabric":
+            assert "return _invokeOneShotFabric(binPath, fnName, args, timeoutMs, idempotencyKey)" in emitted
+
+
+@pytest.mark.skipif(not shutil.which("cargo") or not shutil.which("rustc"), reason="Rust toolchain required")
+def test_workflow_rust_fabric_receives_idempotency_key(tmp_path):
+    node = shutil.which("node")
+    ts_node = TSCHECK / "node_modules" / "ts-node" / "register"
+    if not node or not ts_node.is_dir():
+        pytest.skip("tooling/tscheck dependencies required")
+
+    (tmp_path / "main.lx").write_text(
+        """
+system Payouts:
+  fabric Payments (rust) from "payments.rs":
+    effect fn read_key(payoutId: UUID) -> String
+
+  workflow Pay(payoutId: UUID):
+    charge: call Payments.read_key(payoutId: payoutId) -> key timeout 2000
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "payments.rs").write_text(
+        'pub fn read_key(_payout_id: String) -> String {\n'
+        '    crate::skylang_idempotency_key().expect("workflow key")\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    dist = tmp_path / "dist"
+    report = build_project(tmp_path, dist, use_cache=False)
+    assert not report.halted, report.diagnostics
+
+    generated = TSCHECK / "generated"
+    generated.mkdir(exist_ok=True)
+    with TemporaryDirectory(prefix="workflow_rust_fabric_", dir=generated) as directory:
+        workdir = Path(directory)
+        for name in ("routers.ts", "tsconfig.json"):
+            shutil.copyfile(dist / name, workdir / name)
+        (workdir / "infrastructure.ts").write_text('export * from "../../memory_runtime";\n', encoding="utf-8")
+        (workdir / "run.ts").write_text(
+            """import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { db } from "./infrastructure";
+import { runPayWorkflow, shutdownFabricPools } from "./routers";
+
+async function main() {
+  const runId = randomUUID();
+  const result = await runPayWorkflow({ payoutId: randomUUID() }, { runId });
+  assert.equal(result.status, "completed");
+  const run = await db("lx_workflow_runs").where({ run_id: runId }).first();
+  const results = typeof run.step_results === "string" ? JSON.parse(run.step_results) : run.step_results;
+  assert.equal(results.charge, `${runId}:charge`);
+}
+
+main().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+}).finally(shutdownFabricPools);
+""",
+            encoding="utf-8",
+        )
+        result = subprocess.run(
+            [node, "-r", str(ts_node), "run.ts"], cwd=workdir, capture_output=True, text=True, timeout=45,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
 
 
 @pytest.mark.parametrize("postgres", [False, True], ids=["memory", "postgres16"])
