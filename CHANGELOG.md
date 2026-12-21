@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Synthesize pre-state FK target rows for unconditional `relation` bindings when the target entity is not explicitly loaded (enabling shared-FK congruence in `Db.where` and pairwise proofs without dummy `Db.get` lookups), add targeted `LXP001` remediation hint when `Db.get(...)` omits `else reject(...)`, and catch `IsolationError` per arm in `benchmarks/allocverify/run_allocverify.py` (#59).
 - Assume pre-state pairwise and partial-unique induction hypotheses on updates, short-circuit `&&`/`||`/`==>` RHS side-condition checks in symbolic execution, and propagate pre-state `relations_by_entity` onto `Db.where` and pairwise sibling witnesses in Z3 verification (#57).
 - Sort same-table top-level row locks by deduplicated runtime key order in the emitted TypeScript runtime to prevent PostgreSQL `40P01` deadlocks under bidirectional concurrent updates (#35).
 - Propagate `Enum(...)` `type_args` domain axioms across Z3 verification, world enumeration, and refinement checking; bind `actor` and `row` types inside update-policy scopes; and print failed obligations and counterexamples in `skylang check` output (#29).

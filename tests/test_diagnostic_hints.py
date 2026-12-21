@@ -235,3 +235,22 @@ def test_lxp001_bare_local_reassignment_hint():
     with pytest.raises(ParseError) as exc_info:
         parse_source(bad)
     assert "hint: declare new locals with 'let x = ...' and reassign locals with 'set x = ...'" in str(exc_info.value)
+
+
+def test_lxp001_db_get_missing_else_reject_hint():
+    bad = """system S {
+  entity Cluster { id: UUID }
+  store Db: Relational<Cluster>
+  contract C(src_id: UUID, dst_id: UUID) {
+    guarantee: Atomic
+    onExecute {
+      a = Db.get(Cluster, src_id)
+      b = Db.get(Cluster, dst_id) else reject("NOT_FOUND")
+    }
+  }
+}
+"""
+    with pytest.raises(ParseError) as exc_info:
+        parse_source(bad)
+    assert exc_info.value.code == "LXP001"
+    assert 'hint: Db.get(...) must handle missing rows with \'else reject("NOT_FOUND")\'' in str(exc_info.value)
