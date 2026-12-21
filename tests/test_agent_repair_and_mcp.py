@@ -339,7 +339,7 @@ def test_mcp_stdio_ndjson_content_length_and_root_confinement(tmp_path: Path):
 
         send_ndjson({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
         tools = {t["name"] for t in recv_ndjson()["result"]["tools"]}
-        assert tools == {"skylang_check", "skylang_collapse", "skylang_world_diff", "skylang_merge"}
+        assert tools == {"skylang_check", "skylang_collapse", "skylang_world_diff", "skylang_merge", "fabric_scaffold"}
 
         send_ndjson(
             {

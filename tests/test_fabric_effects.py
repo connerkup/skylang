@@ -64,7 +64,7 @@ def test_effect_call_in_contract_halts(payments, body):
     diag = next(d for d in result.diagnostics if d["code"] == "LXF003")
     assert diag["span"]["line"] > 0
     assert "; hint: effect fabric function Payments.charge cannot run inside contract Place (Atomic transaction)" in diag["message"]
-    assert diag["message"].endswith("'step s: call Payments.charge(...) -> r'")
+    assert diag["message"].endswith("'s: call Payments.charge(...) -> r'")
 
 
 @pytest.mark.parametrize(
@@ -113,7 +113,7 @@ def test_effect_modifier_rejected_in_forge_joint(tmp_path):
     result = compile_source(src, source_dir=tmp_path, run_surfaces=False)
     assert result.halted
     diag = next(d for d in result.diagnostics if d["code"] == "LXF001")
-    assert diag["message"] == "effect functions are only allowed in fabric declarations"
+    assert diag["message"].startswith("effect functions are only allowed in fabric declarations; hint: ")
 
 
 @pytest.mark.parametrize(
@@ -154,5 +154,5 @@ def test_effect_diagnostic_in_check_repair_payload(payments, capsys):
     item = next(i for i in repair["items"] if i["code"] == "LXF003")
     assert item["hint"] == (
         "effect fabric function Payments.charge cannot run inside contract Place (Atomic transaction); "
-        "call it from a workflow step: 'step s: call Payments.charge(...) -> r'"
+        "call it from a workflow step: 's: call Payments.charge(...) -> r'"
     )

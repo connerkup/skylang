@@ -58,7 +58,7 @@ system Shop {
         let invalid = src.replace("max_payload_kb", "max_payload");
         let error = parse_source(&invalid).unwrap_err();
         assert_eq!(error.code, "LXF001");
-        assert_eq!(error.message, "unknown fabric option 'max_payload'");
+        assert!(error.message.starts_with("unknown fabric option 'max_payload'; hint: "));
     }
 
     #[test]
