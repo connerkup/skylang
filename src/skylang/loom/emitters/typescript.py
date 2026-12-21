@@ -696,6 +696,10 @@ def _emit_where_filters(
     return lines
 
 
+def _contract_result_construct(operations: list[Statement]) -> ConstructStatement | None:
+    return next((op for op in operations if isinstance(op, ConstructStatement)), None)
+
+
 def _emit_router_body(
     system: System,
     contract_name: str = "Checkout",
@@ -867,7 +871,8 @@ def _emit_router_body(
     operation_lines: list[str] = []
     if _uses_clock_now(selected.operations):
         operation_lines.append("    const txNow = Date.now();")
-    result_binding = next(iter(constructs), None)
+    result_construct = _contract_result_construct(selected.operations)
+    result_binding = result_construct.binding if result_construct is not None else None
     def _render(e) -> str:
         return _ts_expr(e, entity_bindings, enum_names)
     value_names = set(selected.params) | set(selected.bindings)

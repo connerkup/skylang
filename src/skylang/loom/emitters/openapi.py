@@ -16,6 +16,7 @@ from skylang.loom.ast.nodes import (
     IfStatement,
     LookupStatement,
     System,
+    WhileStatement,
 )
 from skylang.loom.ir.transition import (
     TransitionProgram,
@@ -91,7 +92,7 @@ def _reject_codes(system: System, contract_name: str, transitions: TransitionPro
             elif isinstance(op, IfStatement):
                 walk(op.then_body)
                 walk(op.else_body)
-            elif isinstance(op, ForStatement):
+            elif isinstance(op, (ForStatement, WhileStatement)):
                 walk(op.body)
 
     walk(selected.operations)

@@ -7,6 +7,9 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import pytest
+
+from skylang.build import build_project
 from skylang.cli import main as cli_main
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -237,7 +240,7 @@ def test_skylang_build_emits_server_sdk_and_runs_e2e(tmp_path: Path):
     driver = '''import * as http from "node:http";
 import { resetMemoryDb } from "../../memory_runtime";
 import { createApp, signJwtHs256 } from "./server";
-import { createClient, createBatchCalcWasm, SkyLangApiError } from "./client";
+import { createClient, createBatchCalcWasm, isCreateManifestReject, SkyLangApiError } from "./client";
 
 async function main() {
   resetMemoryDb();
@@ -327,15 +330,14 @@ async function main() {
         weightLimit: 50,
       });
     } catch (e) {
-      if (e instanceof SkyLangApiError) crossStatus = e.status;
+      if (isCreateManifestReject(e) && e.code === "TENANT_MISMATCH") crossStatus = e.status;
     }
     if (crossStatus < 400) throw new Error("expected cross-tenant rejection, got " + crossStatus);
 
     // 5. Protected GET query via SDK
-    const qRes = await client.listTenantManifests({ tenantId: tenantA });
-    const listRows = Array.isArray(qRes) ? qRes : qRes.rows;
+    const listRows = await client.listTenantManifests({ tenantId: tenantA });
     if (!Array.isArray(listRows) || listRows.length !== 1 || listRows[0].total_weight !== 130) {
-      throw new Error("unexpected query rows: " + JSON.stringify(qRes));
+      throw new Error("unexpected query rows: " + JSON.stringify(listRows));
     }
 
     // 6. Browser-callable Wasm export from client.ts
@@ -372,3 +374,91 @@ main().catch((err) => {
         "wtotal": 130,
         "rowCount": 1,
     }
+
+
+@pytest.mark.parametrize(
+    ("example", "consumer", "wrong_access", "wrong_field"),
+    [
+        (
+            "grid_control_tower",
+            """import { createClient, isRegisterSKUReject, RegisterSKURejectCode } from "./client";
+
+const client = createClient({ baseUrl: "https://example.test" });
+async function main() {
+  const sku = await client.registerSKU({
+    requestId: "request", skuId: "sku", skuCode: "GRID", partClass: "part",
+    unitWeightKg: 10, maxCrateKg: 100, unitPrice: 500, tierDiscountBps: 100,
+  });
+  const weight: number = sku.unit_weight_kg;
+  const lots = await client.listClearedLots({ targetOrgId: "org" });
+  const inspected: number | null = lots[0].inspected_at;
+  return { weight, inspected };
+}
+
+main().catch((error: unknown) => {
+  if (isRegisterSKUReject(error)) {
+    const code: RegisterSKURejectCode = error.code;
+    const status: number = error.status;
+    return { code, status };
+  }
+  throw error;
+});
+""",
+            "sku.unitWeightKg",
+            "unitWeightKg",
+        ),
+        (
+            "polyglot_control_plane",
+            """import { createClient, WorkflowRunStatus } from "./client";
+
+const client = createClient({ baseUrl: "https://example.test" });
+async function main() {
+  const input = { acct_id: "account", amount: 100, bps: 10 };
+  const settled = await client.settleClearing(input);
+  const outcome: "settled" | "held" = settled.outcome;
+  const result: null = settled.result;
+  const drained: null = await client.drainReserve({ acct_id: "account", steps: 0 });
+  const sent = await client.sendClearingIngress({ type: "Ping" });
+  const eventType: "Ping" = sent.eventType;
+  const started = await client.runSettlementSaga(input);
+  const status = await client.getWorkflowRun(started.runId);
+  const run: WorkflowRunStatus = status.run;
+  const callResults: Record<string, unknown> = run.step_results;
+  const stepIndex: number = status.steps[0].step_index;
+  const resumed: number = (await client.resumeWorkflows()).resumed;
+  return { outcome, result, drained, eventType, callResults, stepIndex, resumed };
+}
+""",
+            "run.completedSteps",
+            "completedSteps",
+        ),
+    ],
+    ids=["grid_control_tower", "polyglot_control_plane"],
+)
+def test_example_client_response_types(
+    tmp_path: Path, example: str, consumer: str, wrong_access: str, wrong_field: str
+):
+    result = build_project(ROOT / "examples" / example, tmp_path)
+    assert not result.halted, result.diagnostics
+    assert "Promise<any>" not in (tmp_path / "client.ts").read_text(encoding="utf-8")
+
+    source = tmp_path / "consumer.ts"
+    source.write_text(consumer, encoding="utf-8")
+    tsc = [
+        "node",
+        str(TSCHECK / "node_modules" / "typescript" / "bin" / "tsc"),
+        "--strict",
+        "--noEmit",
+        "--target", "ES2022",
+        "--types", "node",
+        "--typeRoots", str(TSCHECK / "node_modules" / "@types"),
+        "--skipLibCheck",
+        str(source),
+    ]
+    checked = subprocess.run(tsc, capture_output=True, text=True)
+    assert checked.returncode == 0, checked.stdout + checked.stderr
+
+    source.write_text(consumer.replace("  return {", f"  {wrong_access};\n  return {{", 1), encoding="utf-8")
+    checked = subprocess.run(tsc, capture_output=True, text=True)
+    assert checked.returncode != 0
+    assert f"Property '{wrong_field}' does not exist" in checked.stdout
