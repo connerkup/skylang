@@ -1666,8 +1666,6 @@ def _syntax_hint(source: str, span: SourceSpan, *, start: str = "program") -> st
             "; hint: use Loom property access (.isNone, .isSome, .unwrap, .length), "
             "unwrapOr(opt, default), or str.len(s)"
         )
-    if re.search(r"[A-Za-z0-9_\)\]]\s*\[[^\]]*\]", line):
-        return "; hint: Loom List values do not support '[]' indexing; iterate with 'for item in xs { ... }'"
     if re.search(r"[\)\]]\.[A-Za-z_][A-Za-z0-9_]*\s*[+\-]?=", line):
         return "; hint: field mutation requires a named entity binding ('row.field = ...')"
     suppress_set_hint = (
