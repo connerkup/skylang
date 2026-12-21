@@ -9,13 +9,14 @@ import os
 import re
 import shutil
 import subprocess
+import time
 import traceback
 from pathlib import Path
 from typing import Any
 
 from benchmarks.agent_invariants.pg_harness import EphemeralPostgres
 from benchmarks.agent_invariants.toolchain import host_command, host_environment, prepare_host_tools
-from benchmarks.agent_invariants.workspace import outside_repo
+from benchmarks.agent_invariants.workspace import IsolationError, outside_repo
 from benchmarks.allocverify.oracle import run_allocverify_oracle
 from benchmarks.drift.clearledger10.run_drift import _invoke_agent
 from benchmarks.frontier_amend.run_amend import (
@@ -357,26 +358,36 @@ def run_trial(
 
     locked_hashes = _hash_locked(ws, arm)
 
-    info, wall_s = _invoke_agent(
-        driver=driver,
-        workspace=ws,
-        pr_dir=trial_dir,
-        tools=tools,
-        prompt=ALLOCVERIFY_PROMPT,
-        model=model,
-        effort=effort,
-        timeout=timeout,
-    )
-    intact = _check_locked_intact(ws, locked_hashes)
+    t_agent = time.monotonic()
+    isolation_ok = True
     try:
-        ci_ok, ci_msg = _ci_gate_allocverify(arm, ws, tools)
-    except Exception as exc:
-        ci_ok, ci_msg = False, f"{exc}\n{traceback.format_exc()}"
+        info, wall_s = _invoke_agent(
+            driver=driver,
+            workspace=ws,
+            pr_dir=trial_dir,
+            tools=tools,
+            prompt=ALLOCVERIFY_PROMPT,
+            model=model,
+            effort=effort,
+            timeout=timeout,
+        )
+    except IsolationError as exc:
+        wall_s = time.monotonic() - t_agent
+        isolation_ok = False
+        info = {"error": f"IsolationError: {exc}"}
+        intact = _check_locked_intact(ws, locked_hashes)
+        ci_ok, ci_msg = False, f"IsolationError: {exc}"
+    else:
+        intact = _check_locked_intact(ws, locked_hashes)
+        try:
+            ci_ok, ci_msg = _ci_gate_allocverify(arm, ws, tools)
+        except Exception as exc:
+            ci_ok, ci_msg = False, f"{exc}\n{traceback.format_exc()}"
 
     boot_ok = False
     boot_err: str | None = None
     ora: dict[str, Any] | None = None
-    if ci_ok and intact:
+    if isolation_ok and ci_ok and intact:
         boot_ok, boot_err, ora = _boot_and_oracle(arm, ws, trial_dir, tools, seed=seed, fuzz_steps=fuzz_steps)
 
     rec = {
@@ -387,6 +398,7 @@ def run_trial(
         "effort": effort,
         "arm": arm,
         "wall_s": round(wall_s, 2),
+        "isolation_ok": isolation_ok,
         "constitution_intact": intact,
         "ci_gate_ok": ci_ok,
         "ci_gate_error": None if ci_ok else ci_msg[:1800],

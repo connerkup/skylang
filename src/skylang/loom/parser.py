@@ -1648,6 +1648,19 @@ def _syntax_hint(source: str, span: SourceSpan, *, start: str = "program") -> st
     if not (1 <= span.line <= len(lines)):
         return ""
     line = _strip_strings_and_line_comment(lines[span.line - 1])
+    prev_line = ""
+    for idx in range(span.line - 2, -1, -1):
+        cand = _strip_strings_and_line_comment(lines[idx])
+        if cand:
+            prev_line = cand
+            break
+    if (
+        prev_line.endswith(")")
+        and prev_line.count("(") == prev_line.count(")")
+        and re.search(r"^[A-Za-z_][A-Za-z0-9_]*\s*=\s*[A-Za-z_][A-Za-z0-9_]*\.get\s*\(", prev_line)
+        and not re.search(r"\belse\b", prev_line)
+    ):
+        return '; hint: Db.get(...) must handle missing rows with \'else reject("NOT_FOUND")\''
     if re.search(r"\.(is_none|is_some|unwrap|len)\s*\(", line):
         return (
             "; hint: use Loom property access (.isNone, .isSome, .unwrap, .length), "

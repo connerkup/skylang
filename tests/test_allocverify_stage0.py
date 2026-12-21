@@ -275,3 +275,34 @@ def test_allocverify_reference_dafny_verifies_and_passes_100pct(tmp_path: Path) 
     assert ora["stage_d"]["server_errors"] == 0, ora["stage_d"]
     assert ora["stage_d"]["headroom_mismatches"] == 0, ora["stage_d"]
     assert ora["all_passed"] is True, ora
+
+
+def test_allocverify_run_trial_catches_isolation_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+
+    from benchmarks.agent_invariants.workspace import IsolationError
+    from benchmarks.allocverify import run_allocverify as rv
+
+    def _boom(**_kwargs):
+        raise IsolationError("Forbidden benchmark marker in agent stdout")
+
+    monkeypatch.setattr(rv, "_prepare_allocverify_tools", lambda _out, _arm: {})
+    monkeypatch.setattr(rv, "_ensure_nm", lambda _arm, _ws, _tools: None)
+    monkeypatch.setattr(rv, "_invoke_agent", _boom)
+
+    rec = rv.run_trial(
+        tmp_path,
+        driver="agy",
+        arm="skylang",
+        label="iso-test",
+        model="gemini-4-hydrogen-low",
+        effort="low",
+        timeout=30.0,
+    )
+    assert rec["isolation_ok"] is False
+    assert rec["ci_gate_ok"] is False
+    assert rec["boot_ok"] is False
+    assert "IsolationError" in (rec["agent_error"] or "")
+    saved = json.loads((tmp_path / "iso-test" / "skylang" / "trial.json").read_text(encoding="utf-8"))
+    assert saved["isolation_ok"] is False
+    assert saved["ci_gate_ok"] is False

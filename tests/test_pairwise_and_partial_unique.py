@@ -341,3 +341,102 @@ def test_where_witness_propagates_pre_relation_for_read_policy():
     )
     assert any(o.invariant == "policy.res_tenant" and o.status == "unsat" for o in res.verify.obligations)
     assert any(o.invariant == "NoOverlap" and o.status == "unsat" for o in res.verify.obligations)
+
+
+def test_reschedule_without_target_lookup_proves_both_with_and_without_tenant_filter():
+    base = """system RelFkCongruenceDemo {
+  principal User {
+    id: UUID
+    tenantId: UUID
+  }
+  entity Cluster {
+    id: UUID
+    tenantId: UUID
+  }
+  entity Reservation {
+    id: UUID
+    tenantId: UUID
+    clusterId: ref<Cluster>
+    startSlot: Int
+    endSlot: Int
+    status: Enum(Active, Released)
+    invariant ValidWindow: startSlot >= 0 && endSlot > startSlot && endSlot <= 100
+    invariant NoOverlap pairwise (a, b): (a.clusterId == b.clusterId && a.status == Active && b.status == Active) ==> (a.endSlot <= b.startSlot || b.endSlot <= a.startSlot)
+  }
+  store Db: Relational<Cluster, Reservation>
+
+  policy res_tenant on Reservation: actor.tenantId == row.tenantId
+  relation res_backing on Reservation(clusterId -> Cluster): row.tenantId == clusterId.tenantId
+
+  contract Reschedule(actor: User, resId: UUID, newStart: Int, newEnd: Int) {
+    guarantee: Atomic
+    onExecute {
+      ensure newStart >= 0 && newEnd > newStart && newEnd <= 100 else reject("BAD_WINDOW")
+      res = Db.get(Reservation, resId) else reject("NF")
+      ensure res.tenantId == actor.tenantId else reject("FORBIDDEN")
+      ensure res.status == Active else reject("NOT_ACTIVE")
+      __WHERE__
+      ensure conflicts.length == 0 else reject("OVERLAP")
+      res.startSlot = newStart
+      res.endSlot = newEnd
+      Db.save(res)
+    }
+  }
+}
+"""
+    for where_stmt in (
+        "conflicts = Db.where(Reservation, r => r.id != resId && r.clusterId == res.clusterId && r.status == Active && r.startSlot < newEnd && newStart < r.endSlot, limit: 4)",
+        "conflicts = Db.where(Reservation, r => r.id != resId && r.tenantId == actor.tenantId && r.clusterId == res.clusterId && r.status == Active && r.startSlot < newEnd && newStart < r.endSlot, limit: 4)",
+    ):
+        res = compile_source(base.replace("__WHERE__", where_stmt), run_surfaces=False, use_cache=False)
+        assert not res.halted, (
+            where_stmt,
+            res.diagnostics,
+            [(o.contract, o.entity, o.invariant, o.status, o.counterexample) for o in res.verify.obligations if o.status != "unsat"],
+        )
+        assert any(o.invariant == "policy.res_tenant" and o.status == "unsat" for o in res.verify.obligations)
+        assert any(o.invariant == "NoOverlap" and o.status == "unsat" for o in res.verify.obligations)
+
+
+def test_reschedule_without_target_lookup_still_fails_closed_when_overlap_unchecked():
+    spec = """system RelFkCongruenceSoundDemo {
+  principal User {
+    id: UUID
+    tenantId: UUID
+  }
+  entity Cluster {
+    id: UUID
+    tenantId: UUID
+  }
+  entity Reservation {
+    id: UUID
+    tenantId: UUID
+    clusterId: ref<Cluster>
+    startSlot: Int
+    endSlot: Int
+    status: Enum(Active, Released)
+    invariant ValidWindow: startSlot >= 0 && endSlot > startSlot && endSlot <= 100
+    invariant NoOverlap pairwise (a, b): (a.clusterId == b.clusterId && a.status == Active && b.status == Active) ==> (a.endSlot <= b.startSlot || b.endSlot <= a.startSlot)
+  }
+  store Db: Relational<Cluster, Reservation>
+
+  policy res_tenant on Reservation: actor.tenantId == row.tenantId
+  relation res_backing on Reservation(clusterId -> Cluster): row.tenantId == clusterId.tenantId
+
+  contract RescheduleUnchecked(actor: User, resId: UUID, newStart: Int, newEnd: Int) {
+    guarantee: Atomic
+    onExecute {
+      ensure newStart >= 0 && newEnd > newStart && newEnd <= 100 else reject("BAD_WINDOW")
+      res = Db.get(Reservation, resId) else reject("NF")
+      ensure res.tenantId == actor.tenantId else reject("FORBIDDEN")
+      ensure res.status == Active else reject("NOT_ACTIVE")
+      res.startSlot = newStart
+      res.endSlot = newEnd
+      Db.save(res)
+    }
+  }
+}
+"""
+    res = compile_source(spec, run_surfaces=False, use_cache=False)
+    assert res.halted is True
+    assert any(o.contract == "RescheduleUnchecked" and o.invariant == "NoOverlap" and o.status == "sat" for o in res.verify.obligations)

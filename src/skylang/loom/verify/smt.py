@@ -728,13 +728,27 @@ def _verify_program_impl(
                 )
             )
 
+        phantom_targets: List[Tuple[str, str, Optional[z3.BoolRef]]] = []
+        phantom_fields: Dict[str, Dict[str, Any]] = {}
+
+        def _all_target_cands(target_entity: str) -> List[Tuple[str, Dict[str, Any], Optional[z3.BoolRef]]]:
+            out_cands: List[Tuple[str, Dict[str, Any], Optional[z3.BoolRef]]] = [
+                (c, pre_fields[c], None) for c, ce in read_lookups if ce == target_entity
+            ]
+            out_cands.extend(
+                (pname, phantom_fields[pname], pguard)
+                for pname, pent, pguard in phantom_targets
+                if pent == target_entity
+            )
+            return out_cands
+
         def _pre_relations_for_row(ent_name: str, row_map: Dict[str, Any]) -> List[z3.BoolRef]:
             out: List[z3.BoolRef] = []
             for rel in relations_by_entity.get(ent_name, []):
                 if getattr(rel, "scope", None) is not None:
                     continue
                 cands_per_binding = [
-                    [c for c, ce in read_lookups if ce == rb.target_entity]
+                    _all_target_cands(rb.target_entity)
                     for rb in rel.bindings
                 ]
                 if not cands_per_binding or not all(cands_per_binding):
@@ -742,24 +756,28 @@ def _verify_program_impl(
                 for combo in itertools.product(*cands_per_binding):
                     id_matches: List[z3.BoolRef] = []
                     opt_guards: List[z3.BoolRef] = []
-                    for rb, cand in zip(rel.bindings, combo):
+                    bound_maps: Dict[str, Dict[str, Any]] = {}
+                    for rb, (_cname, cmap, cguard) in zip(rel.bindings, combo):
+                        if cguard is not None:
+                            opt_guards.append(cguard)
                         fk_val = row_map[rb.fk_field]
                         if isinstance(fk_val, Z3Optional):
                             opt_guards.append(fk_val.is_some)
                             fk_uuid = fk_val.value
                         else:
                             fk_uuid = fk_val
-                        id_matches.append(fk_uuid == pre_fields[cand]["id"])
+                        id_matches.append(fk_uuid == cmap["id"])
+                        bound_maps[rb.fk_field] = cmap
                     rel_names = {
                         **names,
                         **row_map,
                         "row": row_map,
-                        **{rb.fk_field: pre_fields[c] for rb, c in zip(rel.bindings, combo)},
+                        **bound_maps,
                     }
                     rel_fields = {
                         **pre_fields,
                         "row": row_map,
-                        **{rb.fk_field: pre_fields[c] for rb, c in zip(rel.bindings, combo)},
+                        **bound_maps,
                     }
                     rel_z3 = z3_expr(
                         rel.expression,
@@ -1620,12 +1638,74 @@ def _verify_program_impl(
                         premises.append(cong_f)
                         tracked_premises.append((f"pk_congruence:{b1}={b2}", cong_f))
 
+            seen_phantom_keys: set[Tuple[str, str, str]] = set()
+            for read_b, read_ent_name in read_lookups:
+                for rel in relations_by_entity.get(read_ent_name, []):
+                    if getattr(rel, "scope", None) is not None:
+                        continue
+                    for rb in rel.bindings:
+                        if rb.target_entity not in entities:
+                            continue
+                        if any(ce == rb.target_entity for _, ce in read_lookups):
+                            continue
+                        pkey = (read_b, rb.fk_field, rb.target_entity)
+                        if pkey in seen_phantom_keys:
+                            continue
+                        seen_phantom_keys.add(pkey)
+                        target_ent = entities[rb.target_entity]
+                        phantom_name = f"__fk_{read_b}_{rb.fk_field}"
+                        p_map: Dict[str, Any] = {}
+                        p_prems: List[z3.BoolRef] = []
+                        for declared in target_ent.fields:
+                            sym, _fr, fprems = symbolic_alloc(
+                                f"{phantom_name}_{declared.name}",
+                                declared.type_name,
+                                records=records,
+                                principals=principals,
+                                entities=entities,
+                                refinements=refinements,
+                                adts=adts,
+                                type_args=declared.type_args,
+                            )
+                            p_map[declared.name] = sym
+                            p_prems.extend(fprems)
+                        fk_val = pre_fields[read_b][rb.fk_field]
+                        if isinstance(fk_val, Z3Optional):
+                            fk_guard: Optional[z3.BoolRef] = fk_val.is_some
+                            fk_uuid = fk_val.value
+                        else:
+                            fk_guard = None
+                            fk_uuid = fk_val
+                        if "id" in p_map:
+                            p_prems.append(p_map["id"] == fk_uuid)
+                        for inv in target_ent.invariants:
+                            if getattr(inv, "scope", None) is not None:
+                                continue
+                            p_inv = z3_expr(
+                                inv.expression,
+                                {**names, **p_map, "row": p_map},
+                                {**pre_fields, "row": p_map},
+                                enum_values,
+                                fresh,
+                                side=None,
+                                forge_sigs=forge_sigs,
+                                records=records,
+                                adts=adts,
+                            )
+                            p_prems.append(p_inv)
+                        if fk_guard is not None:
+                            premises.extend(z3.Implies(fk_guard, p) for p in p_prems)
+                        else:
+                            premises.extend(p_prems)
+                        phantom_targets.append((phantom_name, rb.target_entity, fk_guard))
+                        phantom_fields[phantom_name] = p_map
+
             for read_b, read_ent_name in read_lookups:
                 for rel in relations_by_entity.get(read_ent_name, []):
                     if getattr(rel, "scope", None) is not None:
                         continue
                     cands_per_binding = [
-                        [c for c, ce in read_lookups if ce == rb.target_entity]
+                        _all_target_cands(rb.target_entity)
                         for rb in rel.bindings
                     ]
                     if not cands_per_binding or not all(cands_per_binding):
@@ -1633,23 +1713,27 @@ def _verify_program_impl(
                     for combo in itertools.product(*cands_per_binding):
                         id_matches: List[z3.BoolRef] = []
                         opt_guards: List[z3.BoolRef] = []
-                        for rb, cand in zip(rel.bindings, combo):
+                        bound_maps: Dict[str, Dict[str, Any]] = {}
+                        for rb, (_cname, cmap, cguard) in zip(rel.bindings, combo):
+                            if cguard is not None:
+                                opt_guards.append(cguard)
                             fk_val = pre_fields[read_b][rb.fk_field]
                             if isinstance(fk_val, Z3Optional):
                                 opt_guards.append(fk_val.is_some)
                                 fk_uuid = fk_val.value
                             else:
                                 fk_uuid = fk_val
-                            id_matches.append(fk_uuid == pre_fields[cand]["id"])
+                            id_matches.append(fk_uuid == cmap["id"])
+                            bound_maps[rb.fk_field] = cmap
                         rel_names = {
                             **names,
                             **pre_fields[read_b],
                             "row": pre_fields[read_b],
-                            **{rb.fk_field: pre_fields[c] for rb, c in zip(rel.bindings, combo)},
+                            **bound_maps,
                         }
                         rel_fields = {
                             **pre_fields,
-                            **{rb.fk_field: pre_fields[c] for rb, c in zip(rel.bindings, combo)},
+                            **bound_maps,
                         }
                         rel_pre_z3 = collect(
                             rel.expression,
