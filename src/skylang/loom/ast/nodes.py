@@ -626,6 +626,10 @@ class FabricDecl:
     functions: List[ForgeFnSig] = field(default_factory=list)
     span: Optional[SourceSpan] = _span_field()
     resolved_meta: Any = field(default=None, compare=False, hash=False, repr=False)
+    # Bridge settings are excluded from the verification cache key.
+    max_payload_kb: int = field(default=1024, compare=False)
+    breaker_failures: int = field(default=5, compare=False)
+    breaker_cooldown_ms: int = field(default=10000, compare=False)
 
 
 @dataclass

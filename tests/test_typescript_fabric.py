@@ -91,7 +91,7 @@ def _build_node(dist, driver):
 
 def test_typescript_fabric_contract_and_manifest(tmp_path, node_build_dir):
     entry = tmp_path / "main.lx"
-    entry.write_text(LOOM.replace("__MANIFEST__", 'manifest "./package.json"'), encoding="utf-8")
+    entry.write_text(LOOM.replace("__MANIFEST__", 'manifest "./package.json" max_payload_kb 1'), encoding="utf-8")
     source = tmp_path / "worker.ts"
     source.write_text(
         """import { identity } from "fabric-test-sdk";
@@ -102,6 +102,7 @@ export async function evaluate(/* Loom argument */ x: number): Promise<number> {
   if (x === 2) return x + 1;
   if (x === 3) await delay(600);
   if (x === 4) throw new Error("SDK failed");
+  if (x === 6) return "x".repeat(1024) as unknown as number;
   return identity(x);
 }
 """,
@@ -151,6 +152,7 @@ async function main() {
       [3, 504, "FABRIC_TIMEOUT"],
       [4, 502, "FABRIC_RUNTIME_ERROR"],
       [5, 200],
+      [6, 502, "FABRIC_PAYLOAD_TOO_LARGE"],
     ]) {
       const id = randomUUID();
       const response = await fetch(url, {

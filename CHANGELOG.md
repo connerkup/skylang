@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Generated services return `FABRIC_PAYLOAD_TOO_LARGE` for fabric payloads above `max_payload_kb` (default 1024), with HTTP 413 for requests and 502 for responses. Server logs include rate-limited child stderr with a `[fabric:<Name>]` prefix, and `/metrics` reports calls by outcome and latency per fabric function. Circuits return HTTP 503 with `FABRIC_CIRCUIT_OPEN` after `breaker_failures` consecutive failures (default 5) and admit one probe after `breaker_cooldown_ms` (default 10000). Unknown fabric options report `LXF001`.
 - Loom `typescript` (or `ts`) fabrics run in the generated Node service with runtime contract guards and async timeouts. Use `manifest "./package.json"` to install npm dependencies in the generated Docker image. Workflow calls pass the stable idempotency key as a final `context?: { idempotencyKey: string }` argument.
 - Durable Loom workflow steps can `call` pure or effect fabric functions outside database transactions, bind their results, retry transient failures, and compensate completed steps on failure. Workflow fabric delivery is at-least-once with a stable idempotency key. Rust fabric functions can read the key with `crate::skylang_idempotency_key()`.
 - Loom fabric functions are pure by default. Mark external effects with `effect fn`. Calls to effect functions from contracts and other verified Loom code halt compilation with `LXF003`. Seam handlers can still call them.

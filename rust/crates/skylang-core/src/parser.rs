@@ -864,22 +864,10 @@ impl Cursor {
                 }
                 self.skip_block_or_line()?;
             } else if self.eat_ident("fabric") {
-                if let Ok((fname, fspan)) = self.expect_ident() {
-                    let mut fpath = String::new();
-                    while !self.at_sym("{") && !self.at_sym(":") && !matches!(self.peek().kind, TokKind::Newline | TokKind::Eof) {
-                        if let TokKind::Str(s) = self.next().kind {
-                            if fpath.is_empty() {
-                                fpath = s;
-                            }
-                        }
-                    }
-                    if self.at_sym("{") || self.at_sym(":") {
-                        self.parse_fn_sigs(&fname, &mut sys.functions)?;
-                    } else {
-                        self.skip_newlines();
-                    }
-                    sys.fabrics.push((fname, fpath, fspan));
-                }
+                let (name, span) = self.expect_ident()?;
+                let path = self.parse_fabric_header()?;
+                self.parse_fn_sigs(&name, &mut sys.functions)?;
+                sys.fabrics.push((name, path, span));
             } else if self.eat_ident("forge") {
                 if let Ok((fname, fspan)) = self.expect_ident() {
                     let mut fpath = String::new();
@@ -1238,6 +1226,52 @@ impl Cursor {
             params,
             return_type,
         })
+    }
+
+    fn parse_fabric_header(&mut self) -> Result<String, ParseError> {
+        self.expect_sym("(")?;
+        self.expect_ident()?;
+        self.expect_sym(")")?;
+        let from = self.next();
+        if !matches!(from.kind, TokKind::Ident(ref s) if s == "from") {
+            return Err(ParseError {
+                code: "LXP001".into(),
+                message: "expected 'from' in fabric declaration".into(),
+                line: from.line,
+                col: from.col,
+            });
+        }
+        let path = self.next();
+        let TokKind::Str(source_path) = path.kind else {
+            return Err(ParseError {
+                code: "LXP001".into(),
+                message: "fabric source must be a string".into(),
+                line: path.line,
+                col: path.col,
+            });
+        };
+        self.skip_newlines();
+        while let TokKind::Ident(key) = self.peek().kind.clone() {
+            let option = self.next();
+            let value = self.next();
+            let message = match key.as_str() {
+                "manifest" if matches!(value.kind, TokKind::Str(_)) => None,
+                "manifest" => Some(("LXP001", "fabric manifest must be a string".into())),
+                "timeout" | "pool_size" | "memory_mb" | "max_payload_kb" | "breaker_failures" | "breaker_cooldown_ms" => {
+                    if matches!(value.kind, TokKind::Int(n) if n > 0) {
+                        None
+                    } else {
+                        Some(("LXP001", format!("fabric {key} must be a positive integer")))
+                    }
+                }
+                _ => Some(("LXF001", format!("unknown fabric option '{key}'"))),
+            };
+            if let Some((code, message)) = message {
+                return Err(ParseError { code: code.into(), message, line: option.line, col: option.col });
+            }
+            self.skip_newlines();
+        }
+        Ok(source_path)
     }
 
     /// The `fn` signatures of a `forge` / `fabric` block (brace or indented). A signature's

@@ -34,8 +34,10 @@ import { resolve as _resolveFabricPath } from "node:path";
 import { pathToFileURL as _fabricFileURL } from "node:url";
 
 async function _invokeTypeScriptFabric(
-  modulePath: string, fnName: string, args: unknown[], timeoutMs: number, idempotencyKey?: string,
+  modulePath: string, fnName: string, args: unknown[], timeoutMs: number,
+  idempotencyKey: string | undefined, options: _FabricTransportOptions,
 ): Promise<unknown> {
+  _checkFabricPayload(JSON.stringify({ idempotency_key: idempotencyKey, fn: fnName, args }), options, 413);
   const source = _fabricFileURL(_resolveFabricPath(__dirname, "..", modulePath)).href;
   let timer: ReturnType<typeof setTimeout>;
   const timeout = new Promise<never>((_, reject) => {
@@ -49,7 +51,15 @@ async function _invokeTypeScriptFabric(
     throw new HttpError(502, "FABRIC_RUNTIME_ERROR");
   });
   try {
-    return await Promise.race([call, timeout]);
+    const value = await Promise.race([call, timeout]);
+    let output: string;
+    try {
+      output = JSON.stringify({ ok: true, value });
+    } catch {
+      throw new HttpError(502, "FABRIC_RETURN_TYPE_MISMATCH");
+    }
+    _checkFabricPayload(output, options, 502);
+    return value;
   } finally {
     clearTimeout(timer);
   }
@@ -145,7 +155,7 @@ class TypeScriptFabricAdapter(FabricAdapter):
             args = ", ".join(p.name for p in sig.params)
             invoke_expr = (
                 f"_invokeTypeScriptFabric({module_path}, {json.dumps(sig.name)}, [{args}], "
-                f"$fabricCall?.timeoutMs ?? {int(decl.timeout_ms)}, $fabricCall?.idempotencyKey)"
+                f"$fabricCall?.timeoutMs ?? {int(decl.timeout_ms)}, $fabricCall?.idempotencyKey, _fabricOptions_{decl.name})"
             )
             lines.append(emit_ts_contract_wrapper(sig, invoke_expr, records, refinements))
         return "\n".join(lines)

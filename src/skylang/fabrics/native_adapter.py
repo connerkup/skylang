@@ -22,8 +22,8 @@ from skylang.fabrics.base import (
 )
 
 NATIVE_BRIDGE_HELPER = '''
-function _invokeNativeFabric(binPath: string, fnName: string, args: unknown[], timeoutMs: number, idempotencyKey?: string): Promise<any> {
-  return _invokeOneShotFabric(binPath, fnName, args, timeoutMs, idempotencyKey);
+function _invokeNativeFabric(binPath: string, fnName: string, args: unknown[], timeoutMs: number, idempotencyKey: string | undefined, options: _FabricTransportOptions): Promise<any> {
+  return _invokeOneShotFabric(binPath, fnName, args, timeoutMs, idempotencyKey, options);
 }
 '''
 
@@ -75,11 +75,11 @@ class NativeFabricAdapter(FabricAdapter):
             args_list = ", ".join(p.name for p in sig.params)
             if persistent:
                 invoke_expr = (
-                    f"_invokePooledFabric({json.dumps(f'{meta.lang}:{decl.name}:' + target)}, _fabric_{decl.name}_bin, [], {{ idempotency_key: $fabricCall?.idempotencyKey, fn: {json.dumps(sig.name)}, args: [{args_list}] }}, $fabricCall?.timeoutMs ?? {int(decl.timeout_ms)}, true)"
+                    f"_invokePooledFabric({json.dumps(f'{meta.lang}:{decl.name}:' + target)}, _fabric_{decl.name}_bin, [], {{ idempotency_key: $fabricCall?.idempotencyKey, fn: {json.dumps(sig.name)}, args: [{args_list}] }}, $fabricCall?.timeoutMs ?? {int(decl.timeout_ms)}, true, undefined, undefined, _fabricOptions_{decl.name})"
                 )
             else:
                 invoke_expr = (
-                    f"_invokeNativeFabric(_fabric_{decl.name}_bin, {json.dumps(sig.name)}, [{args_list}], $fabricCall?.timeoutMs ?? {int(decl.timeout_ms)}, $fabricCall?.idempotencyKey)"
+                    f"_invokeNativeFabric(_fabric_{decl.name}_bin, {json.dumps(sig.name)}, [{args_list}], $fabricCall?.timeoutMs ?? {int(decl.timeout_ms)}, $fabricCall?.idempotencyKey, _fabricOptions_{decl.name})"
                 )
             lines.append(emit_ts_contract_wrapper(sig, invoke_expr, records, refinements))
         return "\n".join(lines)

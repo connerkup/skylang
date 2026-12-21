@@ -123,21 +123,28 @@ async function _resolvePythonBin(): Promise<string> {
   throw new HttpError(502, "FABRIC_RUNTIME_ERROR");
 }
 
-async function _invokePythonFabric(modulePath: string, fnName: string, args: unknown[], timeoutMs: number, poolSize = 1, memoryMb = 256, idempotencyKey?: string): Promise<any> {
+function _pythonFabricBin(): Promise<string> {
   _RESOLVING_PY_BIN ??= _resolvePythonBin().catch((error) => {
     _RESOLVING_PY_BIN = undefined;
     throw error;
   });
-  const bin = await _RESOLVING_PY_BIN;
+  return _RESOLVING_PY_BIN;
+}
+
+function _invokePythonFabric(
+  modulePath: string, fnName: string, args: unknown[], timeoutMs: number, poolSize: number, memoryMb: number,
+  idempotencyKey: string | undefined, options: _FabricTransportOptions,
+): Promise<any> {
   return _invokePooledFabric(
-    "python:" + bin,
-    bin,
+    "python:" + options.name,
+    _pythonFabricBin,
     ["-u", "-c", _PY_PERSISTENT_WORKER],
     { module_path: modulePath, fn: fnName, args, idempotency_key: idempotencyKey },
     timeoutMs,
     true,
     poolSize,
-    memoryMb
+    memoryMb,
+    options
   );
 }
 '''
@@ -233,7 +240,9 @@ class PythonFabricAdapter(FabricAdapter):
             sig._fabric_name = decl.name
             args_list = ", ".join(p.name for p in sig.params)
             invoke_expr = (
-                f"_invokePythonFabric(_fabric_{decl.name}_path, {json.dumps(sig.name)}, [{args_list}], $fabricCall?.timeoutMs ?? {int(decl.timeout_ms)}, {int(getattr(decl, 'pool_size', 1))}, {int(getattr(decl, 'memory_mb', 256))}, $fabricCall?.idempotencyKey)"
+                f"_invokePythonFabric(_fabric_{decl.name}_path, {json.dumps(sig.name)}, [{args_list}], "
+                f"$fabricCall?.timeoutMs ?? {decl.timeout_ms}, {decl.pool_size}, {decl.memory_mb}, "
+                f"$fabricCall?.idempotencyKey, _fabricOptions_{decl.name})"
             )
             lines.append(emit_ts_contract_wrapper(sig, invoke_expr, records, refinements))
         return "\n".join(lines)
