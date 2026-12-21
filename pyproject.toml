@@ -10,7 +10,12 @@ readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
 authors = [{ name = "SkyLang contributors" }]
-dependencies = ["z3-solver", "lark[interegular]>=1.2"]
+dependencies = [
+    "z3-solver",
+    "lark[interegular]>=1.2",
+    "tree-sitter>=0.25,<0.26",
+    "tree-sitter-typescript>=0.23,<0.24",
+]
 
 [project.optional-dependencies]
 dev = ["pytest>=7.0", "build>=1.0"]

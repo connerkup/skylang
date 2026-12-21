@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Loom `typescript` (or `ts`) fabrics run in the generated Node service with runtime contract guards and async timeouts. Use `manifest "./package.json"` to install npm dependencies in the generated Docker image. Workflow calls pass the stable idempotency key as a final `context?: { idempotencyKey: string }` argument.
 - Durable Loom workflow steps can `call` pure or effect fabric functions outside database transactions, bind their results, retry transient failures, and compensate completed steps on failure. Workflow fabric delivery is at-least-once with a stable idempotency key. Rust fabric functions can read the key with `crate::skylang_idempotency_key()`.
 - Loom fabric functions are pure by default. Mark external effects with `effect fn`. Calls to effect functions from contracts and other verified Loom code halt compilation with `LXF003`. Seam handlers can still call them.
 

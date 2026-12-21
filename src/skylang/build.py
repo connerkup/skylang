@@ -1055,18 +1055,28 @@ export function createClient(opts: SkyLangClientOptions) {{
 '''
 
 
-def _emit_package_json(system_name: str) -> str:
+def _emit_package_json(
+    system_name: str,
+    *,
+    has_ts_fabric: bool,
+    ts_manifest_dirs: List[str],
+) -> str:
     pkg_name = f"skylang-{system_name.lower()}-service"
+    scripts = {
+        "build": "tsc && tsc -p tsconfig.fabrics.json" if has_ts_fabric else "tsc",
+        "migrate": "node dist/migrate.js",
+        "start": "node dist/server.js",
+    }
+    if ts_manifest_dirs:
+        scripts["postinstall"] = " && ".join(
+            f"npm --prefix {directory} install" for directory in ts_manifest_dirs
+        )
     return json.dumps(
         {
             "name": pkg_name,
             "version": "0.1.0",
             "private": True,
-            "scripts": {
-                "build": "tsc",
-                "migrate": "node dist/migrate.js",
-                "start": "node dist/server.js",
-            },
+            "scripts": scripts,
             "dependencies": {
                 "express": "^5.2.1",
                 "knex": "^3.3.0",
@@ -1083,34 +1093,50 @@ def _emit_package_json(system_name: str) -> str:
     ) + "\n"
 
 
-def _emit_tsconfig_json() -> str:
+def _emit_tsconfig_json(
+    *,
+    has_ts_fabric: bool,
+    fabric_sources: List[str] | None = None,
+) -> str:
+    options = {
+        "target": "ES2022",
+        "module": "NodeNext" if has_ts_fabric else "commonjs",
+        "moduleResolution": "NodeNext" if has_ts_fabric else "node",
+        "strict": False,
+        "esModuleInterop": True,
+        "skipLibCheck": True,
+        "types": ["node"],
+    }
+    if fabric_sources is not None:
+        # Emit modules beside their copied sources so Node can resolve their package.json and dependencies.
+        return json.dumps({"compilerOptions": options, "files": fabric_sources}, indent=2) + "\n"
+    options["outDir"] = "dist"
     return json.dumps(
         {
-            "compilerOptions": {
-                "target": "ES2022",
-                "module": "commonjs",
-                "moduleResolution": "node",
-                "outDir": "dist",
-                "strict": False,
-                "esModuleInterop": True,
-                "skipLibCheck": True,
-                "types": ["node"],
-            },
+            "compilerOptions": options,
             "include": ["*.ts"],
         },
         indent=2,
     ) + "\n"
 
 
-def _emit_dockerfile(*, has_ui: bool = False, has_py_manifest: bool = False) -> str:
+def _emit_dockerfile(
+    *,
+    has_ui: bool = False,
+    has_py_manifest: bool = False,
+    ts_manifest_dirs: List[str],
+) -> str:
     py_stage = "RUN pip install --no-cache-dir -r fabrics/*/requirements.txt 2>/dev/null || true\n" if has_py_manifest else ""
     ui_copy = "COPY --from=build /app/ui ./ui\n" if has_ui else ""
+    ts_manifests = "".join(
+        f"COPY {directory}/package.json ./{directory}/\n" for directory in ts_manifest_dirs
+    )
     return f"""FROM node:20-alpine AS build
 WORKDIR /app
 COPY package.json tsconfig.json ./
-RUN npm install
+{ts_manifests}RUN npm install
 COPY . .
-RUN npx tsc
+RUN npm run build
 
 FROM node:20-alpine
 WORKDIR /app
@@ -1288,23 +1314,32 @@ def build_project(
         wasm_digests[jname] = "sha256:" + hashlib.sha256(wbytes).hexdigest()
 
     fabric_manifest: List[Dict[str, Any]] = []
+    ts_fabric_sources: List[str] = []
+    ts_manifest_dirs: List[str] = []
     for fd in getattr(system, "fabric_decls", []):
         if fd.lang == "forge":
             continue
         meta = getattr(fd, "resolved_meta", None)
+        is_typescript = getattr(meta, "lang", None) == "typescript"
+        fabric_dir = f"fabrics/{fd.name}"
         if meta is not None and Path(meta.source_path).is_file():
-            frel = f"fabrics/{fd.name}/{Path(meta.source_path).name}"
+            frel = f"{fabric_dir}/{Path(meta.source_path).name}"
             ftarget = out / frel
             ftarget.parent.mkdir(parents=True, exist_ok=True)
             ftarget.write_bytes(Path(meta.source_path).read_bytes())
             written.append(frel)
+            if is_typescript:
+                ts_fabric_sources.append(frel)
         m_path_str = str(getattr(meta, "extra", {}).get("manifest_path", "")) if meta else ""
         if m_path_str and Path(m_path_str).is_file():
-            mrel = f"fabrics/{fd.name}/{Path(m_path_str).name}"
+            mname = "package.json" if is_typescript else Path(m_path_str).name
+            mrel = f"{fabric_dir}/{mname}"
             mtarget = out / mrel
             mtarget.parent.mkdir(parents=True, exist_ok=True)
             mtarget.write_bytes(Path(m_path_str).read_bytes())
             written.append(mrel)
+            if is_typescript:
+                ts_manifest_dirs.append(fabric_dir)
         fabric_manifest.append(
             {
                 "name": fd.name,
@@ -1353,11 +1388,20 @@ main().catch((err) => {
         _emit_server_ts(system, prog_ir, openapi_obj, sorted(wasm_digests.keys())),
     )
     _write("client.ts", _emit_client_ts(system, prog_ir))
-    _write("package.json", _emit_package_json(system.name))
-    _write("tsconfig.json", _emit_tsconfig_json())
+    has_ts_fabric = bool(ts_fabric_sources)
+    _write("package.json", _emit_package_json(
+        system.name, has_ts_fabric=has_ts_fabric, ts_manifest_dirs=ts_manifest_dirs,
+    ))
+    _write("tsconfig.json", _emit_tsconfig_json(has_ts_fabric=has_ts_fabric))
+    if has_ts_fabric:
+        _write("tsconfig.fabrics.json", _emit_tsconfig_json(
+            has_ts_fabric=True, fabric_sources=ts_fabric_sources,
+        ))
     views = getattr(system, "views", [])
     has_py_manifest = any(f.get("lang") == "python" and f.get("manifest_sha256") for f in fabric_manifest)
-    _write("Dockerfile", _emit_dockerfile(has_ui=bool(views), has_py_manifest=has_py_manifest))
+    _write("Dockerfile", _emit_dockerfile(
+        has_ui=bool(views), has_py_manifest=has_py_manifest, ts_manifest_dirs=ts_manifest_dirs,
+    ))
     _write("docker-compose.yml", _emit_docker_compose(bool(getattr(system, "workflows", []))))
     if views:
         from skylang.ui_emitter import emit_reactive_ui_files

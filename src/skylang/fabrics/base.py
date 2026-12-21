@@ -190,8 +190,9 @@ class FabricAdapter(ABC):
 _ADAPTERS: Dict[str, FabricAdapter] = {}
 
 
-def register_adapter(adapter: FabricAdapter) -> None:
-    _ADAPTERS[adapter.lang] = adapter
+def register_adapter(adapter: FabricAdapter, *aliases: str) -> None:
+    for lang in (adapter.lang, *aliases):
+        _ADAPTERS[lang] = adapter
 
 
 def get_adapter(lang: str) -> Optional[FabricAdapter]:
