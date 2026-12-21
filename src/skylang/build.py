@@ -18,7 +18,10 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 from skylang.clay.backend.wasm_compiler import compile_forge_module
+from skylang.loom.emitters.openapi import _reject_codes
+from skylang.loom.emitters.sql import _col
 from skylang.loom.emitters.typescript import (
+    _contract_result_construct,
     _emit_adt_decl,
     _emit_principal_decl,
     _emit_record_decl,
@@ -872,10 +875,6 @@ export function create{joint.name}Wasm(wasmBytes?: Uint8Array) {{
 
 def _emit_client_ts(system: Any, transitions_prog: Any) -> str:
     records = {r.name: r for r in getattr(system, "records", [])}
-    principals = {p.name: p for p in getattr(system, "principals", [])}
-    sys_transitions = [
-        t for t in getattr(transitions_prog, "transitions", []) if t.system == system.name
-    ]
     sys_queries = [
         q for q in getattr(transitions_prog, "queries", []) if q.system == system.name
     ]
@@ -887,6 +886,12 @@ def _emit_client_ts(system: Any, transitions_prog: Any) -> str:
         + [_emit_adt_decl(a, refinements) for a in getattr(system, "adts", [])]
         + [_emit_stitch_decl(st) for st in getattr(system, "stitches", [])]
     )
+    for entity in system.entities:
+        fields = "\n".join(
+            f"  {_col(fld.name)}: {_ts_type(fld.type_name, refinements)};"
+            for fld in entity.fields
+        )
+        type_defs.append(f"export interface {entity.name} {{\n{fields}\n}}")
 
     client_methods: List[str] = []
 
@@ -913,8 +918,9 @@ def _emit_client_ts(system: Any, transitions_prog: Any) -> str:
 
         method_name = _camel_case(op.name)
         if is_query:
+            return_type = _ts_type(op.return_type, refinements)
             client_methods.append(
-                f"""    async {method_name}(input: {arg_type}): Promise<any> {{
+                f"""    async {method_name}(input: {arg_type}): Promise<{return_type}> {{
       const params = new URLSearchParams();
       for (const [k, v] of Object.entries(input ?? {{}})) {{
         if (v !== undefined && v !== null) params.set(k, String(v));
@@ -924,14 +930,41 @@ def _emit_client_ts(system: Any, transitions_prog: Any) -> str:
     }}"""
             )
         else:
+            return_type = f"{op.name}Result"
+            construct = _contract_result_construct(tr.operations)
+            payload_type = construct.entity if construct is not None else "null"
+            if op.outcomes:
+                outcomes = " | ".join(json.dumps(outcome) for outcome in op.outcomes)
+                type_defs.append(f"""export interface {return_type} {{
+  ok: true;
+  outcome: {outcomes};
+  result: {payload_type};
+}}""")
+            elif construct is not None:
+                type_defs.append(f"export interface {return_type} extends {payload_type} {{}}")
+            else:
+                type_defs.append(f"export type {return_type} = null;")
+
+            codes = _reject_codes(system, op.name, transitions_prog)
+            reject_type = f"{op.name}RejectCode"
+            if codes:
+                code_list = f"_{op.name}RejectCodes"
+                type_defs.append(f"""const {code_list} = {json.dumps(codes)} as const;
+export type {reject_type} = (typeof {code_list})[number];
+export function is{op.name}Reject(error: unknown): error is SkyLangApiError<{reject_type}> {{
+  return error instanceof SkyLangApiError && {code_list}.some((code) => code === error.code);
+}}""")
+            else:
+                type_defs.append(f"export type {reject_type} = never;")
+
             client_methods.append(
-                f"""    async {method_name}(input: {arg_type}): Promise<any> {{
+                f"""    async {method_name}(input: {arg_type}): Promise<{return_type}> {{
       return request("POST", "/{op.name.lower()}", input);
     }}"""
             )
 
     for c in system.contracts:
-        tr = next((t for t in sys_transitions if t.contract == c.name), None)
+        tr = transitions_prog.for_contract(c.name, system=system.name)
         _emit_iface_and_method(c, tr, is_query=False)
     for q in getattr(system, "queries", []):
         qt = next((t for t in sys_queries if t.contract == q.name), None)
@@ -940,27 +973,60 @@ def _emit_client_ts(system: Any, transitions_prog: Any) -> str:
         if getattr(s, "binds", None):
             slug = _camel_case(s.name)
             client_methods.append(
-                f"""    async send{s.name}(event: {s.binds}, params?: Record<string, unknown>): Promise<any> {{
+                f"""    async send{s.name}(event: {s.binds}, params?: Record<string, unknown>): Promise<{{ ok: true; seam: {json.dumps(s.name)}; eventType: {s.binds}["type"] }}> {{
       return request("POST", "/api/seams/{slug}", {{ event, params: params ?? {{}} }});
     }}"""
             )
-    for wf in getattr(system, "workflows", []):
+    workflows = getattr(system, "workflows", [])
+    for wf in workflows:
         slug = _camel_case(wf.name)
         wf_fields = "; ".join(f"{p.name}: {_ts_type(p.type_name, refinements)}" for p in wf.params)
         type_defs.append(f"export interface {wf.name}WorkflowInput {{ {wf_fields}; }}")
         client_methods.append(
-            f"""    async run{wf.name}(input: {wf.name}WorkflowInput & {{ runId?: string; crashAfterStep?: string }}): Promise<any> {{
+            f"""    async run{wf.name}(input: {wf.name}WorkflowInput & {{ runId?: string; crashAfterStep?: string }}): Promise<WorkflowRunResult> {{
       return request("POST", "/api/workflows/{slug}", input);
     }}"""
         )
-    if getattr(system, "workflows", []):
+    if workflows:
+        type_defs.append("""export interface WorkflowRunResult {
+  ok: true;
+  runId: string;
+  status: "completed";
+  completedSteps: string[];
+  outcomes: Record<string, string>;
+}
+
+export interface WorkflowRunStatus {
+  run_id: string;
+  workflow_name: string;
+  input_json: Record<string, unknown>;
+  status: "running" | "completed" | "compensating" | "compensated" | "failed";
+  completed_steps: string[];
+  outcomes: Record<string, string>;
+  step_results: Record<string, unknown>;
+  error_code: string | null;
+  locked_by: string | null;
+  locked_until: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface WorkflowStepStatus {
+  run_id: string;
+  step_index: number;
+  step_name: string;
+  status: "completed" | "compensated";
+  outcome: string | null;
+  error_code: string | null;
+  updated_at: string;
+}""")
         client_methods.append(
-            """    async getWorkflowRun(runId: string): Promise<any> {
+            """    async getWorkflowRun(runId: string): Promise<{ ok: true; run: WorkflowRunStatus; steps: WorkflowStepStatus[] }> {
       return request("GET", `/api/workflows/${encodeURIComponent(runId)}`);
     }"""
         )
         client_methods.append(
-            """    async resumeWorkflows(): Promise<any> {
+            """    async resumeWorkflows(): Promise<{ ok: true; resumed: number; completed: number; compensated: number }> {
       return request("POST", "/api/workflows/resume", {});
     }"""
         )
@@ -983,10 +1049,10 @@ def _emit_client_ts(system: Any, transitions_prog: Any) -> str:
 
 {types_block}
 
-export class SkyLangApiError extends Error {{
+export class SkyLangApiError<Code extends string = string> extends Error {{
   readonly status: number;
-  readonly code: string;
-  constructor(status: number, code: string) {{
+  readonly code: Code;
+  constructor(status: number, code: Code) {{
     super(`HTTP ${{status}}: ${{code}}`);
     this.status = status;
     this.code = code;
@@ -1021,11 +1087,28 @@ export interface SkyLangClientOptions {{
   fetchImpl?: typeof fetch;
 }}
 
+export interface SkyLangHealth {{
+  ok: true;
+  system: string;
+  contracts: string[];
+  queries: string[];
+  seams: string[];
+  workflows: string[];
+  wasmModules: string[];
+}}
+
+export interface SkyLangOpenApiDocument {{
+  openapi: string;
+  info: {{ title: string; version: string; description: string }};
+  paths: Record<string, unknown>;
+  components?: {{ schemas: Record<string, unknown> }};
+}}
+
 export function createClient(opts: SkyLangClientOptions) {{
   const baseUrl = opts.baseUrl.replace(/\\/+$/g, "");
   const fetchFn = opts.fetchImpl ?? fetch;
 
-  async function request(method: string, path: string, body?: unknown): Promise<any> {{
+  async function request<T>(method: string, path: string, body?: unknown): Promise<T> {{
     const headers: Record<string, string> = {{}};
     if (opts.getToken) {{
       const tok = await opts.getToken();
@@ -1039,18 +1122,20 @@ export function createClient(opts: SkyLangClientOptions) {{
       headers,
       body: body !== undefined ? JSON.stringify(body) : undefined,
     }});
-    const payload = await res.json().catch(() => ({{}}));
     if (!res.ok) {{
-      throw new SkyLangApiError(res.status, payload?.error || "REQUEST_FAILED");
+      const payload: unknown = await res.json().catch(() => null);
+      const code = typeof payload === "object" && payload !== null && "error" in payload
+        && typeof payload.error === "string" && payload.error;
+      throw new SkyLangApiError(res.status, code || "REQUEST_FAILED");
     }}
-    return payload;
+    return (await res.json()) as T;
   }}
 
   return {{
-    async health(): Promise<any> {{
+    async health(): Promise<SkyLangHealth> {{
       return request("GET", "/api/health");
     }},
-    async openapi(): Promise<any> {{
+    async openapi(): Promise<SkyLangOpenApiDocument> {{
       return request("GET", "/api/openapi.json");
     }},
 {methods_block}
