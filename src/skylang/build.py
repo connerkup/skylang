@@ -577,6 +577,10 @@ def _emit_server_ts(
   });'''
         )
         seam_block += "\n" + "\n".join(workflow_routes)
+    fabric_metrics = ""
+    if any(fd.lang != "forge" for fd in getattr(system, "fabric_decls", [])):
+        router_imports.append("getFabricMetrics")
+        fabric_metrics = " + getFabricMetrics()"
     imports_csv = ", ".join(router_imports)
 
     return f'''/**
@@ -656,7 +660,7 @@ export function createApp(opts?: {{ jwtSecret?: string }}): express.Express {{
       `# TYPE skylang_invariant_rejects_total counter\n` +
       `skylang_invariant_rejects_total ${{metrics.invariantRejects}}\n` +
       `# TYPE skylang_workflow_runs_total counter\n` +
-      `skylang_workflow_runs_total ${{metrics.workflowRuns}}\n`
+      `skylang_workflow_runs_total ${{metrics.workflowRuns}}\n`{fabric_metrics}
     );
   }});
 

@@ -23,7 +23,7 @@ system Payouts:
     id: UUID
     valid: Bool
 
-  fabric Payments (python) from "payments.py":
+  fabric Payments (python) from "payments.py" breaker_failures 6:
     effect fn charge(payoutId: UUID, mode: Int) -> Receipt ensures result.valid
     fn receiptId(receipt: Receipt) -> UUID
 
@@ -166,19 +166,20 @@ def test_workflow_fabric_bridge_emits_key_and_timeout(lang, invoker):
     if persistent:
         assert (
             '{ idempotency_key: $fabricCall?.idempotencyKey, fn: "charge", args: [amount] }, '
-            '$fabricCall?.timeoutMs ?? 7000, true)'
+            '$fabricCall?.timeoutMs ?? 7000, true, undefined, undefined, _fabricOptions_Payments)'
         ) in call
-        assert 'JSON.stringify(reqObj) + "\\n"' in emitted
+        assert 'const input = JSON.stringify(reqObj);' in emitted
+        assert 'const payload = input + "\\n";' in emitted
         assert "_waitForFabricWorker(slot, entry, timeoutMs, payload)" in emitted
     else:
         assert (
             f'{invoker}(_fabric_Payments_bin, "charge", [amount], '
-            '$fabricCall?.timeoutMs ?? 7000, $fabricCall?.idempotencyKey)'
+            '$fabricCall?.timeoutMs ?? 7000, $fabricCall?.idempotencyKey, _fabricOptions_Payments)'
         ) in call
         assert "JSON.stringify({ idempotency_key: idempotencyKey, fn: fnName, args })" in emitted
         assert "setTimeout(() => fail(new HttpError(504, \"FABRIC_TIMEOUT\")), timeoutMs)" in emitted
         if invoker == "_invokeNativeFabric":
-            assert "return _invokeOneShotFabric(binPath, fnName, args, timeoutMs, idempotencyKey)" in emitted
+            assert "return _invokeOneShotFabric(binPath, fnName, args, timeoutMs, idempotencyKey, options)" in emitted
 
 
 @pytest.mark.skipif(not shutil.which("cargo") or not shutil.which("rustc"), reason="Rust toolchain required")

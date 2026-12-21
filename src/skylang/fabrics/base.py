@@ -8,6 +8,7 @@ contracts.
 
 from __future__ import annotations
 
+import json
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -135,7 +136,12 @@ def emit_ts_contract_wrapper(
         + post_checks
         + ["  return result;"]
     )
-    return f"async function {fn_ident}({params_ts}): Promise<{ret_ts}> {{\n" + "\n".join(body_parts) + "\n}"
+    return (
+        f"async function {fn_ident}({params_ts}): Promise<{ret_ts}> {{\n"
+        f"  return _runFabricCall(_fabricOptions_{sig._fabric_name}, {json.dumps(sig.name)}, async () => {{\n"
+        + "\n".join(f"  {line}" for line in body_parts)
+        + "\n  });\n}"
+    )
 
 
 class FabricValidationError(Exception):

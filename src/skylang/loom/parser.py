@@ -463,47 +463,35 @@ class LanguageXTransformer(Transformer):
 
     def fabric_opt(self, meta, items):
         key = str(items[0])
-        raw_tok = items[1]
+        raw = str(items[1])
         if key == "manifest":
-            return ("manifest", _unquote(str(raw_tok)))
-        if key not in {"timeout", "pool_size", "memory_mb"}:
-            raise ParseError(f"unknown fabric option {key!r}; expected 'timeout', 'manifest', 'pool_size', or 'memory_mb'")
-        raw = str(raw_tok)
+            if not raw.startswith('"'):
+                raise ParseError("fabric manifest must be a string", span=_meta_span(meta))
+            return ("manifest_path", _unquote(raw))
+        if key not in {"timeout", "pool_size", "memory_mb", "max_payload_kb", "breaker_failures", "breaker_cooldown_ms"}:
+            raise ParseError(f"unknown fabric option {key!r}", code="LXF001", span=_meta_span(meta))
         if "." in raw or raw.startswith('"') or int(raw) <= 0:
-            raise ParseError(f"fabric {key} must be a positive integer, got {raw!r}")
-        return (key, int(raw))
+            raise ParseError(f"fabric {key} must be a positive integer, got {raw!r}", span=_meta_span(meta))
+        return ("timeout_ms" if key == "timeout" else key, int(raw))
 
     def fabric_decl(self, meta, items):
         name = str(items[0])
         lang = str(items[1])
         path = _unquote(str(items[2]))
-        timeout_ms = 5000
-        manifest_path: Optional[str] = None
-        pool_size = 1
-        memory_mb = 256
+        options = {}
         sigs: List[ForgeFnSig] = []
         for item in items[3:]:
             if isinstance(item, tuple):
-                if item[0] == "timeout":
-                    timeout_ms = int(item[1])
-                elif item[0] == "manifest":
-                    manifest_path = str(item[1])
-                elif item[0] == "pool_size":
-                    pool_size = int(item[1])
-                elif item[0] == "memory_mb":
-                    memory_mb = int(item[1])
+                options[item[0]] = item[1]
             elif isinstance(item, ForgeFnSig):
                 sigs.append(item)
         return FabricDecl(
             name=name,
             lang=lang,
             path=path,
-            timeout_ms=timeout_ms,
-            manifest_path=manifest_path,
-            pool_size=pool_size,
-            memory_mb=memory_mb,
             functions=sigs,
             span=_meta_span(meta),
+            **options,
         )
 
     def workflow_comp(self, meta, items):

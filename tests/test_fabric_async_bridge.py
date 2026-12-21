@@ -270,12 +270,16 @@ main().catch((error) => {
         )
 
 
-def test_one_shot_fabric_yields_and_maps_timeout_and_exit(tmp_path: Path) -> None:
+def test_one_shot_fabric_yields_and_maps_timeout_exit_and_payload(tmp_path: Path) -> None:
     worker = tmp_path / "worker.cjs"
     worker.write_text(
         """const fs = require("node:fs");
 const { args: [mode] } = JSON.parse(fs.readFileSync(0, "utf8"));
 if (mode === "fail") process.exit(1);
+if (mode === "large") {
+  process.stdout.write(JSON.stringify({ ok: true, value: "x".repeat(1024) }));
+  return;
+}
 setTimeout(() => console.log(JSON.stringify({ ok: true, value: 42 })), 500);
 """,
         encoding="utf-8",
@@ -295,13 +299,16 @@ class HttpError extends Error {
             + """
 async function main() {
   const call = (mode: string, timeout: number) =>
-    _invokeOneShotFabric(process.execPath, process.env.FABRIC_WORKER!, [mode], timeout);
+    _invokeOneShotFabric(process.execPath, process.env.FABRIC_WORKER!, [mode], timeout, undefined,
+      { name: "OneShot", maxPayloadBytes: 1024 });
   const slow = call("slow", 3000);
   const first = await Promise.race([slow, delay(50, "timer")]);
   assert.equal(first, "timer");
   assert.equal(await slow, 42);
   await assert.rejects(call("slow", 100), { status: 504, code: "FABRIC_TIMEOUT" });
   await assert.rejects(call("fail", 3000), { status: 502, code: "FABRIC_RUNTIME_ERROR" });
+  await assert.rejects(call("large", 3000), { status: 502, code: "FABRIC_PAYLOAD_TOO_LARGE" });
+  await assert.rejects(call("é".repeat(600), 3000), { status: 413, code: "FABRIC_PAYLOAD_TOO_LARGE" });
 }
 
 main().catch((error) => {

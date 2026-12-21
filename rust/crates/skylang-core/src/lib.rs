@@ -45,6 +45,23 @@ system WalletApp:
     }
 
     #[test]
+    fn fabric_hardening_options_are_recognized() {
+        let src = r#"
+system Shop {
+  fabric Worker (python) from "worker.py" max_payload_kb 64 breaker_failures 3 breaker_cooldown_ms 500 {
+    fn run(x: Int) -> Int
+  }
+}
+"#;
+        let program = parse_source(src).expect("should parse fabric runtime options");
+        assert_eq!(program.systems[0].fabrics[0].1, "worker.py");
+        let invalid = src.replace("max_payload_kb", "max_payload");
+        let error = parse_source(&invalid).unwrap_err();
+        assert_eq!(error.code, "LXF001");
+        assert_eq!(error.message, "unknown fabric option 'max_payload'");
+    }
+
+    #[test]
     fn effect_fabric_call_never_passes_native_verification() {
         let src = r#"
 system Shop {

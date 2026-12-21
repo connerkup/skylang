@@ -1938,6 +1938,11 @@ def _emit_fabrics_for_system(
         if adapter is not None and meta is not None:
             bridge = adapter.emit_ts_bridge(fd, meta, records, refinements)
             if bridge:
+                out.append(
+                    f"const _fabricOptions_{fd.name}: _FabricOptions = {{ "
+                    f"name: {json.dumps(fd.name)}, maxPayloadBytes: {fd.max_payload_kb * 1024}, "
+                    f"breakerFailures: {fd.breaker_failures}, breakerCooldownMs: {fd.breaker_cooldown_ms} }};"
+                )
                 out.append(bridge)
     return out
 
