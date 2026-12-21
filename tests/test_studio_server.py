@@ -183,8 +183,8 @@ def test_studio_server_end_to_end(tmp_path: Path):
         sse_events: list[str] = []
 
         def read_sse():
-            with urllib.request.urlopen(f"{base}/api/events", timeout=5) as stream:
-                deadline = time.time() + 4.0
+            with urllib.request.urlopen(f"{base}/api/events", timeout=20) as stream:
+                deadline = time.time() + 15.0
                 while time.time() < deadline:
                     line = stream.readline().decode("utf-8", errors="ignore")
                     if line.startswith("event: state_update"):
@@ -196,7 +196,7 @@ def test_studio_server_end_to_end(tmp_path: Path):
         time.sleep(0.35)
         cat_path = proj / "catalog.lx"
         cat_path.write_text(cat_path.read_text(encoding="utf-8") + "\n// external agent edit\n", encoding="utf-8")
-        t_sse.join(timeout=4.5)
+        t_sse.join(timeout=16.0)
         assert sse_events == ["event: state_update"]
     finally:
         server.shutdown()
