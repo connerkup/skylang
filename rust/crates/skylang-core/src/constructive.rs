@@ -14,6 +14,38 @@ pub use domain::{type_bounds, AbstractEnv, Interval};
 use domain::*;
 use predicates::*;
 
+fn body_writes_saved(stmts: &[Stmt], saved: &BTreeSet<String>) -> Option<String> {
+    if saved.is_empty() {
+        return None;
+    }
+    for st in stmts {
+        if let Some(binding) = st.written_binding().filter(|b| saved.contains(*b)) {
+            return Some(binding.to_string());
+        }
+        match st {
+            Stmt::If { then_body, else_body, .. } => {
+                if let Some(b) = body_writes_saved(then_body, saved).or_else(|| body_writes_saved(else_body, saved)) {
+                    return Some(b);
+                }
+            }
+            Stmt::For { body, .. } | Stmt::While { body, .. } => {
+                if let Some(b) = body_writes_saved(body, saved) {
+                    return Some(b);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn is_opaque_expr(e: &Expr) -> bool {
+    matches!(
+        e,
+        Expr::Call(_, _) | Expr::IfExpr { .. } | Expr::Index(_, _) | Expr::Quantifier { .. } | Expr::Comprehension { .. }
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn exec_paths(
     stmts: &[Stmt],
@@ -83,7 +115,7 @@ fn exec_paths(
                         env.intervals.insert(binding.clone(), v);
                     } else if matches!(value, Expr::NullLit) {
                         env.known_none.insert(binding.clone());
-                    } else if matches!(value, Expr::Call(_, _)) {
+                    } else if is_opaque_expr(value) {
                         needs_z3.push(source.clone());
                     } else {
                         env.intervals.remove(binding);
@@ -211,7 +243,7 @@ fn exec_paths(
                             let base_t = resolve_base(&tname, refs);
                             let base_h = base_head(&base_t);
                             if matches!(base_h, "Int" | "Quantity" | "Currency" | "Timestamp")
-                                || matches!(&rhs_expr, Expr::Call(_, _))
+                                || is_opaque_expr(&rhs_expr)
                             {
                                 needs_z3.push(format!("{key} = {source}"));
                             }
@@ -294,7 +326,7 @@ fn exec_paths(
                                     let base_h = base_head(&base_t);
                                     if (!fty.is_empty()
                                         && matches!(base_h, "Int" | "Quantity" | "Currency" | "Timestamp"))
-                                        || matches!(fval, Expr::Call(_, _))
+                                        || is_opaque_expr(fval)
                                     {
                                         needs_z3.push(format!("{key} := {fsrc}"));
                                     }
@@ -346,6 +378,24 @@ fn exec_paths(
                             )?);
                         }
                     }
+                }
+                Stmt::For { body, .. } => {
+                    if let Some(binding) = body_writes_saved(body, &env.saved) {
+                        return Err(format!("cannot mutate binding {binding} after save"));
+                    }
+                    needs_z3.push("ForStatement".to_string());
+                    nxt.push(env);
+                }
+                Stmt::While { body, .. } => {
+                    if let Some(binding) = body_writes_saved(body, &env.saved) {
+                        return Err(format!("cannot mutate binding {binding} after save"));
+                    }
+                    needs_z3.push("WhileStatement".to_string());
+                    nxt.push(env);
+                }
+                Stmt::Emit { .. } => {
+                    needs_z3.push("EmitStatement".to_string());
+                    nxt.push(env);
                 }
                 Stmt::Save { bindings, .. } => {
                     let targets: Vec<_> = if bindings.is_empty() {
@@ -939,6 +989,52 @@ pub fn verify_program_constructive(prog: &Program) -> NativeCheckReport {
 
     if !sys.forges.is_empty() || !sys.workflows.is_empty() {
         all_ok = false;
+        total_obs += 1;
+        results.push(ob(&sys.name, &sys.name, "e3.external_boundary", "needs_z3", TIER_REQUIRES_Z3));
+        diags.push(Diagnostic {
+            code: "LXE301".to_string(),
+            message: format!("System {} uses forge/workflow boundaries requiring Z3 ({})", sys.name, TIER_REQUIRES_Z3),
+            line: sys.span.line,
+            col: sys.span.col,
+        });
+    }
+    for st in &sys.streams {
+        if st.kind != "EventQueue" {
+            all_ok = false;
+            diags.push(Diagnostic {
+                code: "LXR002".to_string(),
+                message: format!(
+                    "unknown or unsupported stream kind '{}' on {}; only EventQueue is supported",
+                    st.kind, st.name
+                ),
+                line: st.span.line,
+                col: st.span.col,
+            });
+        } else if !st.payload.is_empty() && !entities.contains_key(&st.payload) {
+            all_ok = false;
+            diags.push(Diagnostic {
+                code: "LXR001".to_string(),
+                message: format!(
+                    "stream {} references unknown payload {}",
+                    st.name, st.payload
+                ),
+                line: st.span.line,
+                col: st.span.col,
+            });
+        }
+    }
+    for sm in &sys.seams {
+        if let Some(ref st_name) = sm.binds {
+            if !sys.stitches.iter().any(|s| &s.name == st_name) {
+                all_ok = false;
+                diags.push(Diagnostic {
+                    code: "LXR001".to_string(),
+                    message: format!("seam {} binds unknown stitch {}", sm.name, st_name),
+                    line: sm.span.line,
+                    col: sm.span.col,
+                });
+            }
+        }
     }
     for st in &sys.stores {
         if st.kind != "Relational" {

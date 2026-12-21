@@ -47,6 +47,9 @@ pub fn expr_ir(e: &Expr) -> JsonValue {
         Expr::Unary(o, inner) => arr(vec![s("un"), op(o), expr_ir(inner)]),
         Expr::Binary(l, o, r) => arr(vec![s("bin"), op(o), expr_ir(l), expr_ir(r)]),
         Expr::Call(name, args) => arr(vec![s("call"), s(name), arr(args.iter().map(expr_ir).collect())]),
+        Expr::IfExpr { .. } | Expr::Index(_, _) | Expr::Quantifier { .. } | Expr::Comprehension { .. } => {
+            arr(vec![s("other")])
+        }
     }
 }
 
@@ -85,7 +88,7 @@ pub fn stmt_ir(st: &Stmt) -> JsonValue {
         Stmt::Save { .. } => arr(vec![s("save")]), // filtered out by `body`
         Stmt::Return { value, .. } => arr(vec![s("return"), expr_ir(value)]),
         Stmt::Outcome { .. } => arr(vec![s("outcome")]),
-        Stmt::Other { .. } => arr(vec![s("other")]),
+        Stmt::For { .. } | Stmt::While { .. } | Stmt::Emit { .. } | Stmt::Other { .. } => arr(vec![s("other")]),
     }
 }
 

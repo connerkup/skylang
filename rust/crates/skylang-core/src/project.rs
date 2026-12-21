@@ -549,6 +549,9 @@ fn empty_system(name: String, span: Span) -> System {
         defs: Vec::new(),
         queries: Vec::new(),
         stores: Vec::new(),
+        streams: Vec::new(),
+        stitches: Vec::new(),
+        seams: Vec::new(),
         principals: Vec::new(),
         contracts: Vec::new(),
         workflows: Vec::new(),
@@ -664,6 +667,18 @@ fn merge_systems(
         claim_decl(claimed, origin_file, symbol_spans, sys_name, "store", &st.name, rel_file, st.span)?;
         target.stores.push(st.clone());
     }
+    for sm in &addition.streams {
+        claim_decl(claimed, origin_file, symbol_spans, sys_name, "stream", &sm.name, rel_file, sm.span)?;
+        target.streams.push(sm.clone());
+    }
+    for sx in &addition.stitches {
+        claim_decl(claimed, origin_file, symbol_spans, sys_name, "stitch", &sx.name, rel_file, sx.span)?;
+        target.stitches.push(sx.clone());
+    }
+    for se in &addition.seams {
+        claim_decl(claimed, origin_file, symbol_spans, sys_name, "seam", &se.name, rel_file, se.span)?;
+        target.seams.push(se.clone());
+    }
     for pr in &addition.principals {
         claim_decl(claimed, origin_file, symbol_spans, sys_name, "principal", &pr.name, rel_file, pr.span)?;
         target.principals.push(pr.clone());
@@ -699,6 +714,7 @@ fn merge_ordered_modules(
 ) -> Result<LoadedProject, ProjectError> {
     let mut systems: Vec<System> = Vec::new();
     let mut sys_index: BTreeMap<String, usize> = BTreeMap::new();
+    let mut all_fabrics: Vec<String> = Vec::new();
     let mut all_transitions: Vec<String> = Vec::new();
     let mut all_unsupported: Vec<Unsupported> = Vec::new();
     let mut claimed: BTreeMap<(String, &'static str, String), String> = BTreeMap::new();
@@ -733,12 +749,18 @@ fn merge_ordered_modules(
                 &mut symbol_spans,
             )?;
         }
+        for f in &prog.fabrics {
+            if !all_fabrics.contains(f) {
+                all_fabrics.push(f.clone());
+            }
+        }
         all_transitions.extend(prog.transitions.iter().cloned());
         all_unsupported.extend(prog.unsupported.iter().cloned());
         module_programs.insert(rel_file, prog);
     }
 
     let merged_prog = Program {
+        fabrics: all_fabrics,
         imports: Vec::new(),
         systems,
         transitions: all_transitions,
@@ -920,7 +942,7 @@ system V2 {
         let mut files = BTreeMap::new();
         files.insert(
             "sub.lx".to_string(),
-            "system S {\n  stream Events: Outbox<Item>\n  entity Item {\n    id: UUID\n    n: Quantity\n    invariant nonneg: n >= 0\n  }\n}\n".to_string(),
+            "system S {\n  query ListItems() -> Int { return 1 }\n  entity Item {\n    id: UUID\n    n: Quantity\n    invariant nonneg: n >= 0\n  }\n}\n".to_string(),
         );
         files.insert(
             "main.lx".to_string(),
@@ -931,6 +953,26 @@ system V2 {
         let rep = verify_program_constructive(&loaded.program);
         assert!(!rep.passed && rep.halted);
         assert!(rep.diagnostics.iter().any(|d| d.code == "LXE303"));
+    }
+
+    #[test]
+    fn imported_stream_stitch_and_fabrics_merge_cleanly() {
+        let mut files = BTreeMap::new();
+        files.insert(
+            "sub.lx".to_string(),
+            "fabrics TypeScript\nsystem S {\n  entity Item {\n    id: UUID\n    n: Quantity\n    invariant nonneg: n >= 0\n  }\n  stream Events: EventQueue<Item>\n  stitch ItemEvents {\n    Created(id: UUID)\n  }\n}\n".to_string(),
+        );
+        files.insert(
+            "main.lx".to_string(),
+            "import \"./sub.lx\"\nsystem S {\n  store Db: Relational<Item>\n}\n".to_string(),
+        );
+        let loaded = load_project_from_map("main.lx", &files).expect("load");
+        assert_eq!(loaded.program.fabrics, vec!["TypeScript".to_string()]);
+        assert_eq!(loaded.program.systems[0].streams.len(), 1);
+        assert_eq!(loaded.program.systems[0].stitches.len(), 1);
+        assert!(loaded.program.unsupported.is_empty(), "{:?}", loaded.program.unsupported);
+        let rep = verify_program_constructive(&loaded.program);
+        assert!(rep.passed, "{:?}", rep.diagnostics);
     }
 
     #[test]
