@@ -25,6 +25,7 @@ from skylang.fabrics.python_adapter import (
     PythonFabricAdapter,
 )
 from skylang.fabrics.rust_adapter import RustFabricAdapter
+from skylang.fabrics.typescript_adapter import TYPESCRIPT_BRIDGE_HELPER, TypeScriptFabricAdapter
 
 register_adapter(PythonFabricAdapter())
 register_adapter(NativeFabricAdapter())
@@ -33,6 +34,7 @@ register_adapter(RustFabricAdapter())
 register_adapter(GoFabricAdapter())
 register_adapter(JavaFabricAdapter())
 register_adapter(ForgeFabricAdapter())
+register_adapter(TypeScriptFabricAdapter(), "ts")
 
 __all__ = [
     "CppFabricAdapter",
@@ -49,6 +51,8 @@ __all__ = [
     "PYTHON_BRIDGE_HELPER",
     "PythonFabricAdapter",
     "RustFabricAdapter",
+    "TYPESCRIPT_BRIDGE_HELPER",
+    "TypeScriptFabricAdapter",
     "get_adapter",
     "list_adapters",
     "register_adapter",

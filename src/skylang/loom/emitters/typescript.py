@@ -1912,6 +1912,7 @@ def _emit_fabrics_for_system(
         FABRIC_POOL_HELPER,
         NATIVE_BRIDGE_HELPER,
         PYTHON_BRIDGE_HELPER,
+        TYPESCRIPT_BRIDGE_HELPER,
         get_adapter,
     )
 
@@ -1923,13 +1924,16 @@ def _emit_fabrics_for_system(
         out.append(FABRIC_POOL_HELPER.strip())
         helpers.add("pool")
     for fd in decls:
+        adapter = get_adapter(fd.lang)
         if fd.lang == "python" and "python" not in helpers:
             out.append(PYTHON_BRIDGE_HELPER.strip())
             helpers.add("python")
         elif fd.lang in {"native", "cpp", "rust", "go"} and "native" not in helpers:
             out.append(NATIVE_BRIDGE_HELPER.strip())
             helpers.add("native")
-        adapter = get_adapter(fd.lang)
+        elif adapter is not None and adapter.lang == "typescript" and "typescript" not in helpers:
+            out.append(TYPESCRIPT_BRIDGE_HELPER.strip())
+            helpers.add("typescript")
         meta = getattr(fd, "resolved_meta", None)
         if adapter is not None and meta is not None:
             bridge = adapter.emit_ts_bridge(fd, meta, records, refinements)

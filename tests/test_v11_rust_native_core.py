@@ -525,6 +525,26 @@ system MultiApp:
             proc.wait(timeout=5)
 
 
+def test_native_parse_typescript_fabric(tmp_path: Path) -> None:
+    entry = tmp_path / "main.lx"
+    entry.write_text(
+        'system Payouts {\n'
+        '  fabric Payments (typescript) from "./payments.ts" manifest "./package.json" {\n'
+        '    effect fn charge(payoutId: UUID, amount: Currency(USD)) -> String\n'
+        '  }\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    parsed = subprocess.run(
+        [str(_ensure_rust_native()), "parse", str(entry), "--json"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert parsed.returncode == 0, parsed.stderr + parsed.stdout
+    assert json.loads(parsed.stdout)["systems"][0]["fabrics"] == ["Payments"]
+
+
 def test_native_lxe303_boundaries_and_allocverify_parse() -> None:
     native_bin = _ensure_rust_native()
     allowed_prefixes = ("query `", "relation `", "migration `transition ", "seam `")
