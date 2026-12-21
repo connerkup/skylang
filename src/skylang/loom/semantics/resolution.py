@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields, is_dataclass
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from skylang.forge.ast.z_nodes import ZFnDecl
 from skylang.forge.parser import parse_z_source
 from skylang.loom.ast.nodes import (
     AssignmentStatement,
+    CallExpr,
     ConstructStatement,
     Contract,
     EmitStatement,
@@ -422,9 +423,78 @@ def _validate_type_ref(
         )
 
 
+def _effect_fabric_functions(*systems: System) -> set[str]:
+    return {
+        f"{fabric.name}.{sig.name}"
+        for system in systems
+        for fabric in system.fabric_decls
+        for sig in fabric.functions
+        if sig.is_effect
+    }
+
+
+def _reject_effect_calls(node: Any, effects: set[str], context: str) -> None:
+    if isinstance(node, CallExpr) and node.function in effects:
+        name = node.function
+        raise ResolutionError(
+            f"effect fabric call is forbidden here; hint: effect fabric function {name} "
+            f"cannot run inside {context}; call it from a workflow step: 'step s: call {name}(...) -> r'",
+            code="LXF003",
+            span=node.span,
+        )
+    # Walk the AST fields, including expression dictionaries such as constructor arguments.
+    if isinstance(node, dict):
+        children = node.values()
+    elif isinstance(node, (list, tuple)):
+        children = node
+    elif is_dataclass(node):
+        children = (getattr(node, f.name) for f in fields(node) if f.compare)
+    else:
+        return
+    for child in children:
+        _reject_effect_calls(child, effects, context)
+
+
+def _validate_effect_functions(system: System) -> None:
+    for joint in system.forge_joints:
+        for sig in joint.functions:
+            if sig.is_effect:
+                raise ResolutionError(
+                    "effect functions are only allowed in fabric declarations",
+                    code="LXF001",
+                    span=sig.span or joint.span,
+                )
+
+    effects = _effect_fabric_functions(system)
+    if not effects:
+        return
+    for contract in system.contracts:
+        context = f"contract {contract.name}"
+        if "Atomic" in contract.guarantees:
+            context += " (Atomic transaction)"
+        _reject_effect_calls(contract, effects, context)
+
+    for kind, declarations in (
+        ("abstract contract", system.abstract_contracts),
+        ("query", system.queries),
+        ("def", system.defs),
+        ("entity", system.entities),
+        ("policy", system.policies),
+        ("relation", system.relations),
+        ("refinement", system.refinements),
+        ("forge", system.forge_joints),
+        ("fabric", system.fabric_decls),
+        ("workflow", system.workflows),
+    ):
+        for decl in declarations:
+            _reject_effect_calls(decl, effects, f"{kind} {decl.name}")
+
+
 def resolve_system(system: System, *, source_dir: Optional[Path] = None) -> ResolvedSystem:
     resolved = ResolvedSystem(system=system)
     local: Dict[str, object] = {}
+
+    _validate_effect_functions(system)
 
     if getattr(system, "dof_spec", None) == 0:
         raise ResolutionError(
@@ -974,7 +1044,6 @@ def resolve_system(system: System, *, source_dir: Optional[Path] = None) -> Reso
         # Validate invoke parameters, stitch match exhaustiveness (LXS001), and fabric calls
         from skylang.loom.ast.nodes import (
             BinaryExpr,
-            CallExpr,
             FieldExpr,
             NameExpr,
             SeamIfStatement,
@@ -1597,6 +1666,9 @@ def resolve_transition(transition: TransitionDecl, resolved_systems: Dict[str, R
         )
     from_sys = resolved_systems[transition.from_system]
     to_sys = resolved_systems[transition.to_system]
+    effects = _effect_fabric_functions(from_sys.system, to_sys.system)
+    if effects:
+        _reject_effect_calls(transition.body, effects, f"transition {transition.name}")
     bindings: Dict[str, str] = {}
 
     def resolve_stmt(stmt) -> None:

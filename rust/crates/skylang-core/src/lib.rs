@@ -45,6 +45,35 @@ system WalletApp:
     }
 
     #[test]
+    fn effect_fabric_call_never_passes_native_verification() {
+        let src = r#"
+system Shop {
+  entity Order {
+    id: UUID
+    total: Int
+  }
+  store Db: Relational<Order>
+  fabric Payments (python) from "payments.py" {
+    effect fn charge(amount: Int) -> Int
+  }
+  contract Place(id: UUID, amount: Int) {
+    guarantee: Atomic
+    onExecute {
+      o = Order(id: id, total: Payments.charge(amount))
+      Db.save(o)
+    }
+  }
+}
+"#;
+        let prog = parse_source(src).expect("effect signatures should parse");
+        assert_eq!(prog.systems[0].functions[0].name, "Payments.charge");
+        let rep = verify_program_constructive(&prog);
+        assert!(!rep.passed && rep.halted);
+        assert!(rep.proof_certificate.is_none());
+        assert!(rep.diagnostics.iter().any(|d| d.code == "LXE303" && d.message.contains("`effect`")));
+    }
+
+    #[test]
     fn native_e3_catches_underflow() {
         let src = r#"
 system WalletApp {

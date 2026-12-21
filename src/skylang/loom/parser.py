@@ -661,12 +661,17 @@ class LanguageXTransformer(Transformer):
     def unbounded_kw(self, _meta, _items):
         return ("unbounded", True)
 
+    def effect_kw(self, _meta, _items):
+        return ("effect", True)
+
     def forge_fn_sig(self, meta, items):
         items = [i for i in items if i is not None]
         idx = 0
-        is_unbounded = False
-        if idx < len(items) and items[idx] == ("unbounded", True):
-            is_unbounded = True
+        is_unbounded = items[idx] == ("unbounded", True)
+        if is_unbounded:
+            idx += 1
+        is_effect = items[idx] == ("effect", True)
+        if is_effect:
             idx += 1
         name = str(items[idx])
         idx += 1
@@ -693,6 +698,7 @@ class LanguageXTransformer(Transformer):
             ensures=ensures,
             is_unbounded=is_unbounded,
             span=_meta_span(meta),
+            is_effect=is_effect,
         )
 
     def forge_joint_decl(self, meta, items):

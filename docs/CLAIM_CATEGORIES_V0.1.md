@@ -41,6 +41,11 @@ real target (Postgres / TypeScript). **Not** Z3 theorems.
 
 Admissible `guarantee:` names today: **only these two**.
 
+Fabric functions are pure by default. Pure fabric calls still run inside
+the `Atomic` transaction and are bounded by the fabric's `timeout_ms`.
+Declare functions that perform network effects with `effect fn`. Loom
+rejects calls to those functions inside contracts (`LXF003`).
+
 ### 3. Runtime notes (not `guarantee:` names)
 
 Facts about emitted infrastructure that craftsmen must know, but that must not

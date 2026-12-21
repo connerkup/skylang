@@ -88,8 +88,9 @@ query_meta: "ensures" expression -> query_ensures
 forge_joint_decl: "forge" IDENT "from" STRING "{" forge_fn_sig* "}"
 fabric_decl: "fabric" IDENT "(" IDENT ")" "from" STRING fabric_opt* "{" forge_fn_sig* "}"
 fabric_opt: IDENT NUMBER | IDENT STRING
-forge_fn_sig: [unbounded_kw] "fn" IDENT "(" [param ("," param)*] ")" "->" type_ref forge_clause*
+forge_fn_sig: [unbounded_kw] [effect_kw] "fn" IDENT "(" [param ("," param)*] ")" "->" type_ref forge_clause*
 unbounded_kw: "unbounded"
+effect_kw: "effect"
 forge_clause: "requires" expression -> forge_requires
             | "ensures" expression  -> forge_ensures
 

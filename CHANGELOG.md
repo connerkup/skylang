@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Loom fabric functions are pure by default. Mark external effects with `effect fn`. Calls to effect functions from contracts and other verified Loom code halt compilation with `LXF003`. Seam handlers can still call them.
+
 ### Changed
 
 - Fabric calls await asynchronous child processes, so slow calls no longer block other requests to the generated Node server.
