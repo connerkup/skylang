@@ -1,0 +1,9 @@
+import "./domain.lx"
+
+system PayoutRail {
+  workflow Pay(actor: Tenant, payoutId: UUID, attemptId: UUID, amount: Int, mode: Int) {
+    charge: call Payments.charge(payoutId: payoutId, amount: amount, mode: mode) -> accepted timeout 1000
+    reserve: invoke Reserve(actor: actor, payoutId: payoutId, runId: attemptId, amount: amount, mode: mode)
+    settle: invoke Settle(actor: actor, payoutId: payoutId, runId: attemptId, accepted: accepted)
+  }
+}
