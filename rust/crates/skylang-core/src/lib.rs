@@ -381,6 +381,16 @@ system Shop:
   query Open() -> Page<Order, 16>:
     rows = Db.where(Order, row => row.status == Open, order_by: [id desc], include: [owner])
     return rows
+  query Count() -> Int {
+    total = Db.count(Order, row => row.status == Open)
+    return total
+  }
+  query Amounts() -> List<Totals, 3>:
+    total = Db.sum(Order, row => row.total, row => row.status == Open)
+    low = Db.min(Order, row => row.total, row => row.status == Open)
+    high = Db.max(Order, row => row.total, row => row.status == Open)
+    groups = Db.group(Order, row => row.status == Open, by: row.owner, limit: 3, count: true, sum: row.total)
+    return groups
 
 transition V1toV2(from: Shop, to: Shop):
   onMigrate:
@@ -404,7 +414,7 @@ transition V1toV2(from: Shop, to: Shop):
         );
         assert_eq!(sys.policies[0].field.as_deref(), Some("status"));
         assert_eq!(sys.relations[0].bindings, vec![("id".to_string(), "Order".to_string())]);
-        assert_eq!(sys.queries, vec!["Open".to_string()]);
+        assert_eq!(sys.queries, vec!["Open", "Count", "Amounts"]);
         assert_eq!(prog.transitions, vec!["V1toV2".to_string()]);
 
         let kinds: Vec<&str> = prog.unsupported.iter().map(|u| u.construct.as_str()).collect();
@@ -413,12 +423,14 @@ transition V1toV2(from: Shop, to: Shop):
             vec![
                 "relation `same_org` is verified only by the Python compiler",
                 "query `Open` is verified only by the Python compiler",
+                "query `Count` is verified only by the Python compiler",
+                "query `Amounts` is verified only by the Python compiler",
                 "migration `transition V1toV2` is verified only by the Python compiler",
             ]
         );
         let rep = verify_program_constructive(&prog);
         assert!(!rep.passed && rep.halted);
-        assert_eq!(rep.diagnostics.len(), 3);
+        assert_eq!(rep.diagnostics.len(), 5);
         assert!(rep.diagnostics.iter().all(|d| d.code == "LXE303"));
     }
 

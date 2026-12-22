@@ -363,6 +363,20 @@ class WhereStatement:
 
 
 @dataclass(frozen=True)
+class AggregateStatement:
+    binding: str
+    store: str
+    method: str
+    entity: str
+    row_var: str
+    predicate: Expression
+    field: Optional[str] = None
+    group_by: Optional[str] = None
+    limit: Optional[int] = None
+    span: Optional[SourceSpan] = _span_field()
+
+
+@dataclass(frozen=True)
 class ReturnStatement:
     value: Expression
     span: Optional[SourceSpan] = _span_field()
@@ -377,6 +391,7 @@ class OutcomeStatement:
 Statement = Union[
     LookupStatement,
     WhereStatement,
+    AggregateStatement,
     EnsureStatement,
     OutcomeStatement,
     AssignmentStatement,

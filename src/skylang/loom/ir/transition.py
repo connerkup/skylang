@@ -5,12 +5,14 @@ from decimal import Decimal
 from typing import Any, Dict, List, Optional, Tuple
 
 from skylang.loom.ast.nodes import (
+    AggregateStatement,
     ArrayAccess,
     AssignmentStatement,
     BinaryExpr,
     CallExpr,
     ConstructStatement,
     EmitStatement,
+    Entity,
     EnsureStatement,
     Expression,
     FieldExpr,
@@ -372,7 +374,7 @@ def inline_defs_in_program(program: Program) -> None:
                             span=s.span,
                         )
                     )
-                elif isinstance(s, WhereStatement):
+                elif isinstance(s, (WhereStatement, AggregateStatement)):
                     out.append(replace(s, predicate=_rewrite_expr(s.predicate)))
                 else:
                     out.append(s)
@@ -1042,6 +1044,43 @@ def _return_values(ops: List[Statement]):
             yield from _return_values(op.body)
 
 
+def _aggregate_type(operation: AggregateStatement, entity: Entity, return_type: str, records: dict, refinements: dict) -> str:
+    fields = {declared.name: declared for declared in entity.fields}
+    for field_name in (operation.field, operation.group_by):
+        if field_name is not None and field_name not in fields:
+            raise TransitionLoweringError(f"unknown field {entity.name}.{field_name} in Db.{operation.method}")
+    number_type = "Int"
+    if operation.field is not None:
+        field_type = fields[operation.field].type_name
+        number_type = _resolve_base_type(_unwrap_optional(field_type) or field_type, refinements)
+        if number_type not in NUMERIC_TYPES:
+            raise TransitionLoweringError(f"Db.{operation.method} requires a numeric field, got {entity.name}.{operation.field}: {field_type}")
+    if operation.method in {"min", "max"}:
+        return f"Optional<{number_type}>"
+    if operation.group_by is None:
+        return "Quantity" if number_type == "Int" and return_type == "Quantity" else number_type
+
+    key = fields[operation.group_by]
+    key_type = _resolve_base_type(_unwrap_optional(key.type_name) or key.type_name, refinements)
+    if key_type not in NUMERIC_TYPES | {"String", "Bool", "Enum", "Email", "UUID", "Timestamp"} and not _unwrap_ref(key_type):
+        raise TransitionLoweringError(f"Db.group requires a scalar key, got {entity.name}.{key.name}: {key.type_name}")
+    list_type = _unwrap_list(return_type)
+    if not list_type or list_type[0] not in records or list_type[1] != operation.limit:
+        raise TransitionLoweringError("Db.group requires a List<Record, N> query return type with N equal to its limit")
+    group_fields = {declared.name: declared for declared in records[list_type[0]].fields}
+    if (
+        group_fields.keys() != {"key", "count", "sum"}
+        or group_fields["key"].type_name != key.type_name
+        or group_fields["key"].type_args != key.type_args
+        or group_fields["count"].type_name not in {"Int", "Quantity"}
+        or not _compatible(group_fields["sum"].type_name, number_type)
+    ):
+        raise TransitionLoweringError(
+            f"Db.group record {list_type[0]} requires key: {key.type_name}, count: Int or Quantity, and sum: {number_type}"
+        )
+    return return_type
+
+
 def _lower_system_execs(system: System, *, is_query: bool) -> List[Transition]:
     entities = {entity.name: entity for entity in system.entities}
     records = {record.name: record for record in getattr(system, "records", [])}
@@ -1154,6 +1193,33 @@ def _lower_system_execs(system: System, *, is_query: bool) -> List[Transition]:
                         f"{operation.binding}: {expression_to_source(inv.expression)}"
                         for inv in entity.invariants
                     )
+                elif isinstance(operation, AggregateStatement):
+                    store = stores.get(operation.store)
+                    entity = entities.get(operation.entity)
+                    method = f"{operation.store}.{operation.method}"
+                    if store is None or entity is None or operation.entity not in store.entities:
+                        raise TransitionLoweringError(f"{contract.name}: invalid aggregate {method}({operation.entity})")
+                    if operation.binding in scope or operation.binding in transition.bindings:
+                        raise TransitionLoweringError(f"{contract.name}: duplicate binding {operation.binding}")
+                    if transition.principal_param is None:
+                        raise TransitionLoweringError(f"{contract.name}: {method}({entity.name}) requires a principal parameter")
+                    if not any(
+                        pol.entity == entity.name and pol.field_name is None and pol.action in (None, "read")
+                        for pol in system.policies
+                    ):
+                        raise TransitionLoweringError(f"{contract.name}: {method}({entity.name}) requires a read policy")
+                    pred_type = _expression_type(
+                        operation.predicate, {**scope, operation.row_var: entity.name},
+                        {k: v for k, v in transition.bindings.items() if k != operation.row_var},
+                        entities, enum_values, records, forge_sigs, principals, refinements, adts,
+                    )
+                    if pred_type != "Bool":
+                        raise TransitionLoweringError(f"{contract.name}: aggregate predicate must be Bool, got {pred_type}")
+                    result_type = _aggregate_type(operation, entity, transition.return_type, records, refinements)
+                    scope[operation.binding] = result_type
+                    locals_set.add(operation.binding)
+                    transition.local_types[operation.binding] = result_type
+                    transition.reads.append(ResourceAccess(operation.store, entity.name, operation.binding, "__aggregate__"))
                 elif isinstance(operation, WhereStatement):
                     if in_branch or in_loop:
                         raise TransitionLoweringError(

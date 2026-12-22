@@ -10,6 +10,7 @@ from skylang.clay.backend.wasm_compiler import compile_forge_module
 
 from skylang.loom.ast.nodes import (
     ADTDecl,
+    AggregateStatement,
     WorkflowCallStep,
     ArrayAccess,
     AssignmentStatement,
@@ -62,10 +63,11 @@ from skylang.loom.ir.transition import (
     _unwrap_optional,
     _unwrap_page,
     _unwrap_ref,
+    expression_type_resolver,
     lower_system,
 )
 from skylang.loom.emitters.sql import _col
-from skylang.loom.semantics.numeric import TIMESTAMP_MAX, to_minor_units
+from skylang.loom.semantics.numeric import NUMERIC_TYPES, TIMESTAMP_MAX, bounds, to_minor_units
 
 
 def _table(entity: str) -> str:
@@ -623,16 +625,28 @@ def _scalar_validation(
     type_name: str,
     reject_code: str,
     refinements: dict | None = None,
+    *,
+    exact_numeric: bool = False,
 ) -> list[str]:
     if refinements and type_name in refinements:
         ref = refinements[type_name]
-        checks = _scalar_validation(expr_js, ref.base_type, reject_code, refinements)
+        checks = _scalar_validation(expr_js, ref.base_type, reject_code, refinements, exact_numeric=exact_numeric)
         if ref.predicate is not None:
             cond_js = _ts_expr(ref.predicate, set(), set(), name_map={"self": expr_js})
             checks.append(
                 f'  if (!({cond_js})) throw new HttpError(400, "{reject_code}");'
             )
         return checks
+    if exact_numeric:
+        if inner := _unwrap_optional(type_name):
+            checks = _scalar_validation(expr_js, inner, reject_code, refinements, exact_numeric=True)
+            return [f"  if ({expr_js} != null) {{\n  {line}\n  }}" for line in checks]
+        if type_name in NUMERIC_TYPES:
+            low, high = bounds(type_name)
+            return [
+                f'  if (typeof {expr_js} !== "number" || !Number.isSafeInteger({expr_js}) '
+                f'|| {expr_js} < {low} || {expr_js} > {high}) throw new HttpError(400, "{reject_code}");'
+            ]
     if type_name == "UUID" or (type_name.startswith("Ref<") and type_name.endswith(">")):
         return [f'  if (typeof {expr_js} !== "string" || !UUID_RE.test({expr_js})) throw new HttpError(400, "{reject_code}");']
     if type_name == "Email":
@@ -737,6 +751,118 @@ def _emit_where_filters(
                 continue
         raise ValueError(f"unsupported Db.where predicate clause {type(clause).__name__}")
     return lines
+
+
+def _aggregate_predicate_sql(
+    expr: Expression, row: str, type_of, refinements: dict, entity_bindings: set[str], enum_names: set[str],
+) -> tuple[str, list[str]]:
+    if isinstance(expr, BinaryExpr):
+        op = {
+            "&&": "AND", "||": "OR", "==": "IS NOT DISTINCT FROM", "!=": "IS DISTINCT FROM",
+            "<": "<", "<=": "<=", ">": ">", ">=": ">=",
+        }.get(expr.op)
+        if op:
+            left, left_args = _aggregate_predicate_sql(expr.left, row, type_of, refinements, entity_bindings, enum_names)
+            right, right_args = _aggregate_predicate_sql(expr.right, row, type_of, refinements, entity_bindings, enum_names)
+            return f"({left} {op} {right})", left_args + right_args
+    if isinstance(expr, UnaryExpr) and expr.op in {"!", "-"}:
+        operand, args = _aggregate_predicate_sql(expr.operand, row, type_of, refinements, entity_bindings, enum_names)
+        return f"({'NOT ' if expr.op == '!' else '-'}{operand})", args
+    if isinstance(expr, FieldExpr) and expr.field in {"isSome", "isNone"} and _unwrap_optional(type_of(expr.target)):
+        operand, args = _aggregate_predicate_sql(expr.target, row, type_of, refinements, entity_bindings, enum_names)
+        return f"({operand} IS {'NOT ' if expr.field == 'isSome' else ''}NULL)", args
+    if isinstance(expr, LiteralExpr) and expr.value is None:
+        return "NULL", []
+    if isinstance(expr, (NameExpr, LiteralExpr)) or (isinstance(expr, FieldExpr) and isinstance(expr.target, NameExpr)):
+        declared = type_of(expr)
+        kind = _resolve_base_type(_unwrap_optional(declared) or declared, refinements)
+        is_row_field = isinstance(expr, FieldExpr) and expr.target.name == row
+        placeholder = "??" if is_row_field else "?"
+        if kind == "Bool":
+            sql = f"{placeholder}::boolean"
+        elif kind in NUMERIC_TYPES or kind == "Timestamp":
+            sql = f"{placeholder}::numeric"
+            if is_row_field and kind == "Currency":
+                sql = "(?? * 100)"
+            elif is_row_field and kind == "Timestamp":
+                sql = "floor(extract(epoch FROM ??) * 1000)"
+        elif kind in {"String", "Email", "Enum", "UUID"} or _unwrap_ref(kind):
+            sql = f'{placeholder}::text COLLATE "C"'
+        else:
+            raise ValueError(f"unsupported aggregate predicate value of type {declared}")
+        if is_row_field:
+            arg = json.dumps(_col(expr.field))
+        elif isinstance(expr, LiteralExpr) and kind in NUMERIC_TYPES:
+            arg = json.dumps(_ts_expr(expr))
+        else:
+            arg = _ts_expr(expr, entity_bindings, enum_names)
+        if not is_row_field and _unwrap_optional(declared):
+            arg = f"({arg} ?? null)"
+        return sql, [arg]
+    raise ValueError(f"unsupported aggregate predicate {type(expr).__name__}")
+
+
+def _aggregate_number(value: str, type_name: str) -> str:
+    low, high = bounds(type_name)
+    return f"$aggregateNumber({value}, {low}, {high})"
+
+
+def _emit_aggregate(operation: AggregateStatement, selected: Transition, system: System, enum_names: set[str], pad: str) -> list[str]:
+    entity = next(entity for entity in system.entities if entity.name == operation.entity)
+    declared = {field.name: field.type_name for field in entity.fields}
+    refinements = {r.name: r for r in system.refinements}
+    type_of = expression_type_resolver(selected, system, extra_scope={operation.row_var: entity.name})
+    sql, args = _aggregate_predicate_sql(
+        operation.predicate, operation.row_var, type_of, refinements,
+        set(selected.bindings), enum_names - selected.params.keys() - selected.local_types.keys(),
+    )
+    source = f'trx("{_table(entity.name)}").whereRaw({json.dumps(sql)}, [{", ".join(args)}])'
+    result_type = selected.local_types[operation.binding]
+    raw = f"$aggregate_{operation.binding}"
+
+    def numeric_sql(method: str) -> str:
+        if method == "count":
+            return '.select(trx.raw("count(*)::text as count"))'
+        field_type = declared[operation.field]
+        kind = _resolve_base_type(_unwrap_optional(field_type) or field_type, refinements)
+        value = "(?? * 100)::bigint" if kind == "Currency" else "??::bigint"
+        expression = f"{method}({value})"
+        if method == "sum":
+            expression = f"coalesce({expression}, 0)"
+        return f'.select(trx.raw("{expression}::text as {method}", [{json.dumps(_col(operation.field))}]))'
+
+    if operation.group_by is None:
+        method = operation.method
+        value = f"{raw}.{method}"
+        converted = _aggregate_number(value, _unwrap_optional(result_type) or result_type)
+        if method in {"min", "max"}:
+            converted = f"{value} === null ? null : {converted}"
+        return [
+            f"{pad}const {raw} = await {source}{numeric_sql(method)}.first();",
+            f"{pad}const {operation.binding} = {converted};",
+        ]
+
+    record_name, _ = _unwrap_list(result_type)
+    record = next(record for record in system.records if record.name == record_name)
+    result_fields = {field.name: field.type_name for field in record.fields}
+    key_col = json.dumps(f"{_table(entity.name)}.{_col(operation.group_by)}")
+    key_type = result_fields["key"]
+    key_kind = _resolve_base_type(_unwrap_optional(key_type) or key_type, refinements)
+    key_sql = {"Currency": "(?? * 100)::text", "Timestamp": "floor(extract(epoch FROM ??) * 1000)::text"}.get(
+        key_kind, "??::text" if key_kind in NUMERIC_TYPES else "??",
+    )
+    key = "$row.key"
+    if bounds(key_kind):
+        key = _aggregate_number(key, key_kind)
+        if _unwrap_optional(key_type):
+            key = f"$row.key === null ? null : {key}"
+    count = _aggregate_number("$row.count", result_fields["count"])
+    total = _aggregate_number("$row.sum", result_fields["sum"])
+    return [
+        f'{pad}const {raw} = await {source}.select(trx.raw("{key_sql} as key", [{key_col}]))'
+        f'{numeric_sql("count")}{numeric_sql("sum")}.groupBy({key_col}).orderBy({key_col}).limit({operation.limit});',
+        f"{pad}const {operation.binding} = {raw}.map(($row: any) => ({{ key: {key}, count: {count}, sum: {total} }}));",
+    ]
 
 
 _PAGE_HELPERS = r'''
@@ -957,6 +1083,11 @@ def _emit_router_body(
     iface_fields = []
     extract_lines = []
     validations = []
+    has_aggregates = any(isinstance(op, AggregateStatement) for op in selected.operations)
+
+    def validate_input(expr: str, type_name: str, reject: str) -> list[str]:
+        return _scalar_validation(expr, type_name, reject, refinements, exact_numeric=has_aggregates)
+
     for param in contract.params:
         reject = f"INVALID_{param.name.upper()}"
         opt_inner = _unwrap_optional(param.type_name)
@@ -970,7 +1101,7 @@ def _emit_router_body(
                 )
             else:
                 extract_lines.append(f"  const {param.name} = input.{param.name} ?? null;")
-            for check_line in _scalar_validation(param.name, opt_inner, reject, refinements):
+            for check_line in validate_input(param.name, opt_inner, reject):
                 validations.append(f"  if ({param.name} !== null) {{\n  {check_line}\n  }}")
         elif list_info is not None:
             elem_t, bound = list_info
@@ -985,12 +1116,12 @@ def _emit_router_body(
                 validations.append(f"  for (const _item of {param.name}) {{")
                 validations.append(f'    if (!_item || typeof _item !== "object") throw new HttpError(400, "{reject}");')
                 for fld in rec.fields:
-                    for check_line in _scalar_validation(f"_item.{fld.name}", fld.type_name, reject, refinements):
+                    for check_line in validate_input(f"_item.{fld.name}", fld.type_name, reject):
                         validations.append("  " + check_line)
                 validations.append("  }")
             else:
                 validations.append(f"  for (const _item of {param.name}) {{")
-                for check_line in _scalar_validation("_item", elem_t, reject, refinements):
+                for check_line in validate_input("_item", elem_t, reject):
                     validations.append("  " + check_line)
                 validations.append("  }")
         elif param.type_name in principals:
@@ -1005,7 +1136,7 @@ def _emit_router_body(
             )
             for fld in pr.fields:
                 validations.extend(
-                    _scalar_validation(f"{param.name}.{fld.name}", fld.type_name, reject, refinements)
+                    validate_input(f"{param.name}.{fld.name}", fld.type_name, reject)
                 )
                 if fld.type_name == "UUID" or (fld.type_name.startswith("Ref<") and fld.type_name.endswith(">")):
                     validations.append(
@@ -1025,7 +1156,7 @@ def _emit_router_body(
                 )
             else:
                 extract_lines.append(f"  const {param.name} = input.{param.name};")
-            validations.extend(_scalar_validation(param.name, param.type_name, reject, refinements))
+            validations.extend(validate_input(param.name, param.type_name, reject))
 
     page = _unwrap_page(selected.return_type)
     if page:
@@ -1308,6 +1439,9 @@ def _emit_router_body(
                         f'{pad}if (_seenMutPk_{_ltbl}.has({_lpk})) throw new HttpError(409, "ALIASED_ROW_MUTATION");'
                     )
                     operation_lines.append(f"{pad}_seenMutPk_{_ltbl}.add({_lpk});")
+            elif isinstance(operation, AggregateStatement):
+                operation_lines.extend(_emit_aggregate(operation, selected, system, enum_names, pad))
+                value_names.add(operation.binding)
             elif isinstance(operation, WhereStatement):
                 joins = selected.query_includes.get(operation.binding, [])
                 table = _table(operation.entity)
@@ -2716,6 +2850,16 @@ def emit_typescript_program(
         return ""
     if any("$decodePageCursor(input.cursor" in body for body in bodies):
         bodies.insert(0, _PAGE_HELPERS)
+    if any("$aggregateNumber(" in body for body in bodies):
+        bodies.insert(0, '''
+function $aggregateNumber(value: string | number, low: number, high: number): number {
+  const number = Number(value);
+  if (!Number.isSafeInteger(number) || number < low || number > high) {
+    throw new HttpError(400, "AGGREGATE_OVERFLOW");
+  }
+  return number;
+}
+''')
     if any("$policyEqual(" in body for body in bodies):
         bodies.insert(0, '''import { isDeepStrictEqual } from "node:util";
 const $policyEqual = (left: unknown, right: unknown): boolean => left === right || isDeepStrictEqual(left, right);

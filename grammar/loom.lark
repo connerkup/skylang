@@ -88,7 +88,7 @@ principal_decl: "principal" IDENT "{" field_decl* "}"
 policy_decl: "policy" IDENT (ON_POLICY_ACTION | "on") IDENT ["." IDENT] ":" expression
 relation_decl: "relation" IDENT (ON_SCOPE | "on") IDENT "(" relation_binding ("," relation_binding)* ")" ":" expression
 relation_binding: IDENT "->" IDENT
-query_decl: "query" IDENT "(" [param ("," param)*] ")" "->" query_type query_meta* "{" statement* "}"
+query_decl: "query" IDENT "(" [param ("," param)*] ")" "->" query_type query_meta* "{" (statement | aggregate_stmt)* "}"
 ?query_type: type_ref | _PAGE_TYPE "<" IDENT "," NUMBER ">" -> type_page
 _PAGE_TYPE.2: /Page(?=\s*<)/
 query_meta: "ensures" expression -> query_ensures
@@ -236,6 +236,15 @@ where_order_key: IDENT ORDER_DIRECTION
 ORDER_DIRECTION: "asc" | "desc"
 where_includes: "[" [where_include ("," where_include)*] "]"
 where_include: dotted_name [":" where_includes | where_includes]
+aggregate_stmt: IDENT "=" IDENT ".count" "(" IDENT "," IDENT "=>" expression ")" -> aggregate_count
+              | IDENT "=" IDENT AGGREGATE_METHOD "(" IDENT "," IDENT "=>" aggregate_field "," IDENT "=>" expression ")" -> aggregate_numeric
+              | IDENT "=" IDENT ".group" "(" IDENT "," IDENT "=>" expression ("," group_option)+ ")" -> aggregate_group
+AGGREGATE_METHOD: ".sum" | ".min" | ".max"
+aggregate_field: IDENT "." IDENT
+group_option: "by" ":" aggregate_field -> group_by
+            | "limit" ":" NUMBER       -> group_limit
+            | "count" ":" "true"        -> group_count
+            | "sum" ":" aggregate_field -> group_sum
 return_stmt: "return" expression
 
 block: "{" statement* "}"
