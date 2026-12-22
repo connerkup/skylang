@@ -4,6 +4,7 @@ system Payouts {
     amount: Int
     mode: Int
     paid: Bool
+    available_funds: Int
     invariant ValidAmount: amount >= 1 && amount <= 10000
   }
 
@@ -14,7 +15,7 @@ system Payouts {
     onExecute {
       ensure amount >= 1 && amount <= 10000 else reject("BAD_AMOUNT")
       ensure mode > 0 else reject("BAD_MODE")
-      payout = Payout(id: UUID.generate(), amount: amount, mode: mode, paid: false)
+      payout = Payout(id: UUID.generate(), amount: amount, mode: mode, paid: false, available_funds: 7500)
       Db.save(payout)
     }
   }
@@ -24,6 +25,7 @@ system Payouts {
     onExecute {
       row = Db.get(Payout, payout) else reject("NOT_FOUND")
       ensure !row.paid else reject("ALREADY_PAID")
+      ensure row.amount <= row.available_funds else reject("INSUFFICIENT_FUNDS")
       ensure payout != attempt else reject("BAD_ATTEMPT")
       row.paid = true
       Db.save(row)
@@ -48,11 +50,13 @@ system Payouts {
     state amount: Int = 0
     state creating: Bool = false
     state paying: Bool = false
+    state pay_attempt: UUID = UUID.generate()
     state tenant: String = ""
     state error: String = ""
 
     derive can_confirm: Bool = vendor_set && amount >= 1 && amount <= 10000
     invariant ValidConfirmation: step == Confirm ==> vendor_set && amount >= 1 && amount <= 10000
+    invariant ValidVendor: vendor_set ==> mode > 0
     invariant CreateInConfirmation: creating ==> step == Confirm
 
     route step {
@@ -97,8 +101,10 @@ system Payouts {
     }
     on Pay(payout) {
       ensure step == List && !paying else reject("BUSY")
+      pay_attempt = UUID.generate()
+      ensure payout != pay_attempt else reject("BAD_ATTEMPT")
       paying = true
-      send PayPayout(payout: payout, attempt: UUID.generate())
+      send PayPayout(payout: payout, attempt: pay_attempt)
     }
     on SwitchTenant(next_tenant) {
       ensure !creating && !paying else reject("BUSY")

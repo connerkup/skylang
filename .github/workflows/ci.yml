@@ -118,6 +118,7 @@ jobs:
             tests/test_fabric_effects.py \
             tests/test_live_seams_and_stitches.py \
             tests/test_screen_decl.py \
+            tests/test_screen_verifier.py \
             tests/test_pythonic_loom_and_adts.py \
             tests/test_v06_wasm_workflows_ui.py \
             tests/test_v07_polyglot_fabrics.py \

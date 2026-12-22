@@ -43,6 +43,7 @@ class CompileResult:
     halted: bool
     surfaces: Optional[SurfacePipelineResult] = None
     diagnostics: list[dict] = field(default_factory=list)
+    ui_ir: dict | None = None
 
     def as_dict(self) -> dict:
         emissions_summary = {}
@@ -69,6 +70,8 @@ class CompileResult:
         }
         if self.surfaces is not None:
             payload["surfaces"] = self.surfaces.as_dict()
+        if self.ui_ir is not None:
+            payload["ui_ir"] = self.ui_ir
         return payload
 
 
@@ -164,7 +167,7 @@ def _compile_parsed_program(
     # in place (for example, inlining pure `def` helpers).
     source_ir = contract_ir(program)
     try:
-        resolve_program(program, source_dir=source_dir)
+        resolved = resolve_program(program, source_dir=source_dir)
         verify_patches(program)
         transitions = lower_program(program)
     except (ValueError, TransitionLoweringError, ResolutionError, PatchVerificationError) as exc:
@@ -200,6 +203,30 @@ def _compile_parsed_program(
     graph = GraphIR()
     emissions: Dict[str, Any] = {}
     halted = not guarantees.passed or not verify.passed
+    screens = None
+    if any(system.screens for system in program.systems):
+        from skylang.loom.ir.ui_ir import ui_ir
+
+        if no_z3:
+            screen_statuses = [
+                {"system": system.name, "screen": screen.name, "status": "undecided"}
+                for system in program.systems for screen in system.screens
+            ]
+            verification = {
+                "status": "undecided", "screens": screen_statuses, "server_checked": [],
+                "diagnostics": [{
+                    "stage": "screen_verify", "code": "LXU202", "severity": "warning",
+                    "message": "screen verification requires Z3",
+                }],
+            }
+        else:
+            from skylang.loom.verify.screens import verify_screens
+
+            verification = verify_screens(resolved, transitions)
+        screens = ui_ir(program)
+        screens["verification"] = verification
+        diagnostics.extend(verification["diagnostics"])
+        halted |= verification["status"] == "failed"
     if no_z3 and any(o.status == "needs_z3" for o in verify.obligations):
         diagnostics.append(
             {
@@ -349,6 +376,7 @@ def _compile_parsed_program(
         halted=halted,
         surfaces=surfaces,
         diagnostics=diagnostics,
+        ui_ir=screens,
     )
 
 
@@ -437,6 +465,10 @@ def write_artifacts(result: CompileResult, out_dir: str | Path) -> None:
     (out / "compile_report.json").write_text(
         json.dumps(result.as_dict(), indent=2) + "\n", encoding="utf-8"
     )
+    if result.ui_ir is not None:
+        from skylang.loom.ir.ui_ir import ui_ir_json
+
+        (out / "ui_ir.json").write_text(ui_ir_json(result.ui_ir), encoding="utf-8", newline="\n")
     if result.verify.proof_certificate is not None:
         (out / "proof_cert.json").write_text(
             json.dumps(result.verify.proof_certificate, indent=2) + "\n", encoding="utf-8"

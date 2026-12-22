@@ -248,6 +248,11 @@ def _cmd_check(args: argparse.Namespace) -> int:
     from skylang.project import compile_project, load_project
 
     res, loaded = compile_project(args.target, run_surfaces=False, no_z3=no_z3, require_e3=require_e3)
+    if args.out is not None and res.ui_ir is not None:
+        from skylang.loom.ir.ui_ir import ui_ir_json
+
+        args.out.mkdir(parents=True, exist_ok=True)
+        (args.out / "ui_ir.json").write_text(ui_ir_json(res.ui_ir), encoding="utf-8", newline="\n")
     rep = None
     if loaded is not None and not no_z3:
         from skylang.project import diff_against_lock
@@ -289,9 +294,15 @@ def _cmd_check(args: argparse.Namespace) -> int:
             f"halted={res.halted} obligations={len(v.obligations)} "
             f"cache_hits={v.cache_hits} cache_misses={v.cache_misses} solve_ms={v.solve_ms}"
             + (f" tiers=[{tier_str}]" if tier_str else "")
+            + (f" screen_verification={res.ui_ir['verification']['status']}" if res.ui_ir else "")
         )
         for d in res.diagnostics:
-            print(f"  {d.get('stage')}:{d.get('code')} {d.get('message')}")
+            severity = f"{d['severity']} " if d.get("stage") == "screen_verify" else ""
+            print(f"  {severity}{d.get('stage')}:{d.get('code')} {d.get('message')}")
+            if d.get("trace"):
+                events = [step["event"] + "(" + ", ".join(f"{key}={value!r}" for key, value in step["args"].items()) + ")"
+                          for step in d["trace"]]
+                print(f"    trace: {' -> '.join(events)}")
         for ob in v.obligations:
             if ob.status != "unsat":
                 ce_str = ", ".join(f"{k}={val}" for k, val in sorted(ob.counterexample.items()))
@@ -688,6 +699,7 @@ def main(argv: list[str] | None = None) -> int:
     check_parser.add_argument("--no-z3", action="store_true", help="Run E3 constructive kernel only without importing Z3")
     check_parser.add_argument("--require-e3", action="store_true", help="Fail closed if any obligation relies on proved_by_z3_oracle")
     check_parser.add_argument("--json", action="store_true", help="Print JSON report")
+    check_parser.add_argument("--out", type=Path, help="Write ui_ir.json for projects with screens")
     check_parser.set_defaults(func=_cmd_check)
 
     cert_parser = sub.add_parser("verify-cert", help="Independently verify a proof_cert.json without Z3")

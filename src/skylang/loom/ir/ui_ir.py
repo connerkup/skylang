@@ -1,5 +1,7 @@
 """Emit the canonical UI IR for resolved Loom screens."""
 
+import json
+
 from skylang.loom.ast import nodes as ast
 from skylang.loom.ir.transition import expression_to_source
 
@@ -60,3 +62,7 @@ def ui_ir(program: ast.Program) -> dict | None:
                 "sends": sorted(sends),
             })
     return {"schema": SCHEMA, "screens": screens} if screens else None
+
+
+def ui_ir_json(ir: dict) -> str:
+    return json.dumps(ir, ensure_ascii=False, sort_keys=True, indent=2) + "\n"

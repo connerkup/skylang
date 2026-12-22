@@ -148,14 +148,17 @@ def test_screen_build_matches_golden_and_preserves_contract_artifacts(tmp_path):
     # Move the screen ahead of the contracts to exercise shifted source spans.
     featured = tmp_path / "featured.lx"
     featured.write_text(head.replace("  entity Payout", screen + "\n  entity Payout", 1) + "}\n", encoding="utf-8")
+    original = tmp_path / "original.lx"
+    original.write_text(source, encoding="utf-8")
 
     before = canonical_json(contract_ir(parse_file(baseline))).encode("utf-8")
     after = canonical_json(contract_ir(parse_file(featured))).encode("utf-8")
     assert before == after
 
     baseline_out = tmp_path / "baseline"
+    golden_out = tmp_path / "original"
     out = tmp_path / "screen"
-    for path, destination in [(baseline, baseline_out), (featured, out)]:
+    for path, destination in [(baseline, baseline_out), (original, golden_out), (featured, out)]:
         result = subprocess.run(
             [sys.executable, "-m", "skylang", "build", str(path), "--out", str(destination)],
             env={**os.environ, "SKYLANG_CACHE_DIR": str(tmp_path / f"{path.stem}_cache")},
@@ -163,7 +166,7 @@ def test_screen_build_matches_golden_and_preserves_contract_artifacts(tmp_path):
         )
         assert result.returncode == 0, result.stderr + result.stdout
     assert not (baseline_out / "ui_ir.json").exists()
-    actual = (out / "ui_ir.json").read_bytes()
+    actual = (golden_out / "ui_ir.json").read_bytes()
     assert actual == FIXTURE.with_name("ui_ir.json").read_bytes().replace(b"\r\n", b"\n")
     assert "ui_ir.json" in json.loads((out / "build_manifest.json").read_bytes())["files"]
     assert (out / "proof_cert.json").read_bytes() == (baseline_out / "proof_cert.json").read_bytes()

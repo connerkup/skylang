@@ -238,12 +238,22 @@
             },
             {
               "kind": "assign",
+              "target": "pay_attempt",
+              "value": "UUID.generate()"
+            },
+            {
+              "condition": "(payout != pay_attempt)",
+              "kind": "ensure",
+              "reject": "BAD_ATTEMPT"
+            },
+            {
+              "kind": "assign",
               "target": "paying",
               "value": "true"
             },
             {
               "args": {
-                "attempt": "UUID.generate()",
+                "attempt": "pay_attempt",
                 "payout": "payout"
               },
               "kind": "send",
@@ -326,6 +336,10 @@
           "name": "ValidConfirmation"
         },
         {
+          "expression": "(vendor_set ==> (mode > 0))",
+          "name": "ValidVendor"
+        },
+        {
           "expression": "(creating ==> (step == Confirm))",
           "name": "CreateInConfirmation"
         }
@@ -376,6 +390,11 @@
           "type": "Bool"
         },
         {
+          "init": "UUID.generate()",
+          "name": "pay_attempt",
+          "type": "UUID"
+        },
+        {
           "init": "''",
           "name": "tenant",
           "type": "String"
@@ -389,5 +408,124 @@
       "stitch": "PayoutConsoleUI",
       "system": "Payouts"
     }
-  ]
+  ],
+  "verification": {
+    "diagnostics": [
+      {
+        "code": "LXU204",
+        "message": "screen PayoutConsole: PayPayout checks Db.get(Payout, payout) on the server",
+        "screen": "PayoutConsole",
+        "severity": "warning",
+        "span": {
+          "column": 6,
+          "end": 706,
+          "end_column": 59,
+          "end_line": 26,
+          "line": 26,
+          "start": 653
+        },
+        "stage": "screen_verify",
+        "system": "Payouts"
+      },
+      {
+        "code": "LXU204",
+        "message": "screen PayoutConsole: PayPayout checks !row.paid on the server",
+        "screen": "PayoutConsole",
+        "severity": "warning",
+        "span": {
+          "column": 6,
+          "end": 757,
+          "end_column": 50,
+          "end_line": 27,
+          "line": 27,
+          "start": 713
+        },
+        "stage": "screen_verify",
+        "system": "Payouts"
+      },
+      {
+        "code": "LXU204",
+        "message": "screen PayoutConsole: PayPayout checks (row.amount <= row.available_funds) on the server",
+        "screen": "PayoutConsole",
+        "severity": "warning",
+        "span": {
+          "column": 6,
+          "end": 838,
+          "end_column": 80,
+          "end_line": 28,
+          "line": 28,
+          "start": 764
+        },
+        "stage": "screen_verify",
+        "system": "Payouts"
+      }
+    ],
+    "screens": [
+      {
+        "screen": "PayoutConsole",
+        "status": "passed",
+        "system": "Payouts"
+      }
+    ],
+    "server_checked": [
+      {
+        "code": "LXU204",
+        "contract": "PayPayout",
+        "expression": "Db.get(Payout, payout)",
+        "message": "screen PayoutConsole: PayPayout checks Db.get(Payout, payout) on the server",
+        "reject_code": "NOT_FOUND",
+        "screen": "PayoutConsole",
+        "severity": "warning",
+        "span": {
+          "column": 6,
+          "end": 706,
+          "end_column": 59,
+          "end_line": 26,
+          "line": 26,
+          "start": 653
+        },
+        "stage": "screen_verify",
+        "system": "Payouts"
+      },
+      {
+        "code": "LXU204",
+        "contract": "PayPayout",
+        "expression": "!row.paid",
+        "message": "screen PayoutConsole: PayPayout checks !row.paid on the server",
+        "reject_code": "ALREADY_PAID",
+        "screen": "PayoutConsole",
+        "severity": "warning",
+        "span": {
+          "column": 6,
+          "end": 757,
+          "end_column": 50,
+          "end_line": 27,
+          "line": 27,
+          "start": 713
+        },
+        "stage": "screen_verify",
+        "system": "Payouts"
+      },
+      {
+        "code": "LXU204",
+        "contract": "PayPayout",
+        "expression": "(row.amount <= row.available_funds)",
+        "message": "screen PayoutConsole: PayPayout checks (row.amount <= row.available_funds) on the server",
+        "reject_code": "INSUFFICIENT_FUNDS",
+        "screen": "PayoutConsole",
+        "severity": "warning",
+        "span": {
+          "column": 6,
+          "end": 838,
+          "end_column": 80,
+          "end_line": 28,
+          "line": 28,
+          "start": 764
+        },
+        "stage": "screen_verify",
+        "system": "Payouts"
+      }
+    ],
+    "status": "passed"
+  }
 }

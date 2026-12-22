@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `skylang check` verifies Loom screen invariants, send guards, reject handling, and single-flight behavior. Diagnostics include event traces and server-checked preconditions. Use `check --out` or `build` to write the results to `ui_ir.json` (#87).
+
 - Loom supports brace-form `screen Name via Stitch { ... }` declarations with typed UI state, routes, and handlers. `skylang build` emits a separate `ui_ir.json` artifact for projects with screens (#86).
 - `skylang build` generates matching TypeScript SDK types and OpenAPI schemas for joined rows, cursor pages, and scalar and grouped aggregates. SDK type guards expose `INVALID_CURSOR` and `AGGREGATE_OVERFLOW` on the queries that can return them (#98).
 - Loom queries support policy-checked `Db.count`, `Db.sum`, `Db.min`, `Db.max`, and `Db.group`. Declare grouped results as a bounded list of records with `key`, `count`, and `sum` fields. Empty counts and sums return zero, empty minima and maxima return `null`, and results outside the Loom numeric range return HTTP 400 `AGGREGATE_OVERFLOW` (#97).
