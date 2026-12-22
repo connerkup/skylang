@@ -62,6 +62,12 @@ from skylang.loom.ast.nodes import (
     RelationDecl,
     ReturnStatement,
     SaveStatement,
+    ScreenDecl,
+    ScreenHandler,
+    ScreenIf,
+    ScreenRoute,
+    ScreenSend,
+    ScreenValue,
     SetStatement,
     SourceSpan,
     Store,
@@ -302,6 +308,8 @@ class LanguageXTransformer(Transformer):
                 system.views.append(item)
             elif isinstance(item, StitchDecl):
                 system.stitches.append(item)
+            elif isinstance(item, ScreenDecl):
+                system.screens.append(item)
             elif isinstance(item, SeamDecl):
                 system.seams.append(item)
             elif isinstance(item, ImportPatchDecl):
@@ -1028,6 +1036,63 @@ class LanguageXTransformer(Transformer):
         name = str(items[0])
         params = list(items[1:])
         return StitchItem(name=name, params=params, span=_meta_span(meta))
+
+    def screen_decl(self, meta, items):
+        screen = ScreenDecl(str(items[0]), str(items[1]), span=_meta_span(meta))
+        for kind, item in items[2:]:
+            getattr(screen, kind).append(item)
+        return screen
+
+    def screen_state(self, meta, items):
+        name, (type_name, type_args), expression = items
+        return "state", ScreenValue(str(name), type_name, type_args, expression, span=_meta_span(meta))
+
+    def screen_derive(self, meta, items):
+        return "derives", self.screen_state(meta, items)[1]
+
+    def screen_invariant(self, meta, items):
+        return "invariants", Invariant(str(items[0]), items[1], span=_meta_span(meta))
+
+    def screen_route(self, meta, items):
+        return "routes", ScreenRoute(str(items[0]), list(items[1:]), span=_meta_span(meta))
+
+    def route_arm(self, meta, items):
+        return str(items[0]), _unquote(str(items[1]))
+
+    def screen_on_stitch(self, meta, items):
+        return self._screen_handler("stitch", meta, items)
+
+    def screen_on_navigate(self, meta, items):
+        return self._screen_handler("navigate", meta, ["navigate", *items])
+
+    def screen_on_accept(self, meta, items):
+        return self._screen_handler("accept", meta, items)
+
+    def screen_on_reject(self, meta, items):
+        return self._screen_handler("reject", meta, items)
+
+    def _screen_handler(self, kind, meta, items):
+        name, *params, body = items
+        return "handlers", ScreenHandler(kind, str(name), list(map(str, params)), body, span=_meta_span(meta))
+
+    def screen_block(self, meta, items):
+        return list(items)
+
+    def screen_send_target(self, meta, items):
+        return "send"
+
+    def screen_assign(self, meta, items):
+        return SeamAssignStatement(str(items[0]), "=", items[1], span=_meta_span(meta))
+
+    def screen_if(self, meta, items):
+        condition, then_body, *other = items
+        return ScreenIf(condition, then_body, other[0] if other else [], span=_meta_span(meta))
+
+    def screen_ensure(self, meta, items):
+        return SeamEnsureStatement(items[0], _unquote(str(items[1])), span=_meta_span(meta))
+
+    def screen_send(self, meta, items):
+        return ScreenSend(str(items[0]), list(items[1:]), span=_meta_span(meta))
 
     def seam_on_run(self, meta, items):
         return ("onRun", list(items))

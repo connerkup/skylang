@@ -70,6 +70,9 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
 
+      - name: Set up Rust for the native screen check
+        uses: dtolnay/rust-toolchain@stable
+
       - name: Fast Plane B, Z3, WorldDiff, Golden Medusa, Clay/Z, Honesty & Showcase suite
         run: |
           pytest -q \
@@ -114,6 +117,7 @@ jobs:
             tests/test_polyglot_fabrics.py \
             tests/test_fabric_effects.py \
             tests/test_live_seams_and_stitches.py \
+            tests/test_screen_decl.py \
             tests/test_pythonic_loom_and_adts.py \
             tests/test_v06_wasm_workflows_ui.py \
             tests/test_v07_polyglot_fabrics.py \

@@ -536,6 +536,61 @@ class SeamIfStatement:
     span: Optional[SourceSpan] = _span_field()
 
 
+@dataclass
+class ScreenValue:
+    name: str
+    type_name: str
+    type_args: List[str]
+    expression: Expression
+    span: Optional[SourceSpan] = _span_field()
+
+
+@dataclass
+class ScreenRoute:
+    field: str
+    arms: List[Tuple[str, str]]
+    span: Optional[SourceSpan] = _span_field()
+
+
+@dataclass
+class ScreenSend:
+    target: str
+    args: List[Tuple[str, Expression]]
+    span: Optional[SourceSpan] = _span_field()
+
+
+@dataclass
+class ScreenIf:
+    condition: Expression
+    then_body: List["ScreenStatement"]
+    else_body: List["ScreenStatement"]
+    span: Optional[SourceSpan] = _span_field()
+
+
+ScreenStatement = Union[SeamAssignStatement, SeamEnsureStatement, ScreenIf, ScreenSend]
+
+
+@dataclass
+class ScreenHandler:
+    kind: str
+    name: str
+    params: List[str]
+    body: List[ScreenStatement]
+    span: Optional[SourceSpan] = _span_field()
+
+
+@dataclass
+class ScreenDecl:
+    name: str
+    stitch: str
+    state: List[ScreenValue] = field(default_factory=list)
+    derives: List[ScreenValue] = field(default_factory=list)
+    invariants: List[Invariant] = field(default_factory=list)
+    routes: List[ScreenRoute] = field(default_factory=list)
+    handlers: List[ScreenHandler] = field(default_factory=list)
+    span: Optional[SourceSpan] = _span_field()
+
+
 @dataclass(frozen=True)
 class SeamMatchArm:
     pattern_kind: str  # "ctor" | "wildcard" | "bare"
@@ -770,6 +825,7 @@ class System:
     collapses: List[CollapseDecl] = field(default_factory=list)
     queries: List[QueryDecl] = field(default_factory=list)
     span: Optional[SourceSpan] = _span_field()
+    screens: List[ScreenDecl] = field(default_factory=list)
 
 
 @dataclass(frozen=True)

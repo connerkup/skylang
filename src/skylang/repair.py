@@ -339,7 +339,7 @@ def _choose_action(items: List[Dict[str, Any]], *, ok: bool) -> str:
         return "fix_refinement"
     if "world_merge" in stages or any(c.startswith("LXW") for c in codes):
         return "resolve_semantic_merge"
-    if "LXP001" in codes or "LXS001" in codes or "LXR001" in codes:
+    if codes & {"LXP001", "LXS001", "LXR001"} or any(c.startswith("LXU1") for c in codes):
         return "fix_parse_or_syntax"
     if "LXV002" in codes:
         return "resolve_dof_conflict"

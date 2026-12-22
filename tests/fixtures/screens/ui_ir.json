@@ -1,0 +1,393 @@
+{
+  "schema": "skylang.ui_ir.v0.1",
+  "screens": [
+    {
+      "derives": [
+        {
+          "expression": "((vendor_set && (amount >= 1)) && (amount <= 10000))",
+          "name": "can_confirm",
+          "type": "Bool"
+        }
+      ],
+      "handlers": [
+        {
+          "body": [
+            {
+              "kind": "assign",
+              "target": "creating",
+              "value": "false"
+            },
+            {
+              "kind": "assign",
+              "target": "step",
+              "value": "List"
+            }
+          ],
+          "kind": "accept",
+          "name": "CreatePayout",
+          "params": []
+        },
+        {
+          "body": [
+            {
+              "kind": "assign",
+              "target": "paying",
+              "value": "false"
+            }
+          ],
+          "kind": "accept",
+          "name": "PayPayout",
+          "params": []
+        },
+        {
+          "body": [
+            {
+              "condition": "(!creating && !paying)",
+              "kind": "ensure",
+              "reject": "BUSY"
+            },
+            {
+              "condition": "((t != Amount) || vendor_set)",
+              "kind": "ensure",
+              "reject": "MISSING_VENDOR"
+            },
+            {
+              "condition": "((t != Confirm) || can_confirm)",
+              "kind": "ensure",
+              "reject": "NOT_READY"
+            },
+            {
+              "kind": "assign",
+              "target": "step",
+              "value": "t"
+            }
+          ],
+          "kind": "navigate",
+          "name": "navigate",
+          "params": [
+            "t"
+          ]
+        },
+        {
+          "body": [
+            {
+              "kind": "assign",
+              "target": "creating",
+              "value": "false"
+            },
+            {
+              "kind": "assign",
+              "target": "error",
+              "value": "code"
+            }
+          ],
+          "kind": "reject",
+          "name": "CreatePayout",
+          "params": [
+            "code"
+          ]
+        },
+        {
+          "body": [
+            {
+              "kind": "assign",
+              "target": "paying",
+              "value": "false"
+            },
+            {
+              "kind": "assign",
+              "target": "error",
+              "value": "code"
+            }
+          ],
+          "kind": "reject",
+          "name": "PayPayout",
+          "params": [
+            "code"
+          ]
+        },
+        {
+          "body": [
+            {
+              "condition": "!creating",
+              "kind": "ensure",
+              "reject": "BUSY"
+            },
+            {
+              "kind": "assign",
+              "target": "step",
+              "value": "List"
+            }
+          ],
+          "kind": "stitch",
+          "name": "Cancel",
+          "params": []
+        },
+        {
+          "body": [
+            {
+              "condition": "(((step == Confirm) && can_confirm) && !creating)",
+              "kind": "ensure",
+              "reject": "NOT_READY"
+            },
+            {
+              "kind": "assign",
+              "target": "creating",
+              "value": "true"
+            },
+            {
+              "args": {
+                "amount": "amount",
+                "mode": "mode"
+              },
+              "kind": "send",
+              "target": "CreatePayout"
+            }
+          ],
+          "kind": "stitch",
+          "name": "Create",
+          "params": []
+        },
+        {
+          "body": [
+            {
+              "condition": "(step == Amount)",
+              "kind": "ensure",
+              "reject": "WRONG_STEP"
+            },
+            {
+              "kind": "assign",
+              "target": "amount",
+              "value": "cents"
+            }
+          ],
+          "kind": "stitch",
+          "name": "EnterAmount",
+          "params": [
+            "cents"
+          ]
+        },
+        {
+          "body": [
+            {
+              "condition": "(step == Vendor)",
+              "else": [
+                {
+                  "condition": "((step == Amount) && can_confirm)",
+                  "kind": "ensure",
+                  "reject": "BAD_AMOUNT"
+                },
+                {
+                  "kind": "assign",
+                  "target": "step",
+                  "value": "Confirm"
+                }
+              ],
+              "kind": "if",
+              "then": [
+                {
+                  "condition": "vendor_set",
+                  "kind": "ensure",
+                  "reject": "MISSING_VENDOR"
+                },
+                {
+                  "kind": "assign",
+                  "target": "step",
+                  "value": "Amount"
+                }
+              ]
+            }
+          ],
+          "kind": "stitch",
+          "name": "Next",
+          "params": []
+        },
+        {
+          "body": [
+            {
+              "condition": "((step == List) && !paying)",
+              "kind": "ensure",
+              "reject": "BUSY"
+            },
+            {
+              "kind": "assign",
+              "target": "vendor_set",
+              "value": "false"
+            },
+            {
+              "kind": "assign",
+              "target": "amount",
+              "value": "0"
+            },
+            {
+              "kind": "assign",
+              "target": "step",
+              "value": "Vendor"
+            }
+          ],
+          "kind": "stitch",
+          "name": "OpenNew",
+          "params": []
+        },
+        {
+          "body": [
+            {
+              "condition": "((step == List) && !paying)",
+              "kind": "ensure",
+              "reject": "BUSY"
+            },
+            {
+              "kind": "assign",
+              "target": "paying",
+              "value": "true"
+            },
+            {
+              "args": {
+                "attempt": "UUID.generate()",
+                "payout": "payout"
+              },
+              "kind": "send",
+              "target": "PayPayout"
+            }
+          ],
+          "kind": "stitch",
+          "name": "Pay",
+          "params": [
+            "payout"
+          ]
+        },
+        {
+          "body": [
+            {
+              "condition": "((step == Vendor) && (selected > 0))",
+              "kind": "ensure",
+              "reject": "BAD_MODE"
+            },
+            {
+              "kind": "assign",
+              "target": "mode",
+              "value": "selected"
+            },
+            {
+              "kind": "assign",
+              "target": "vendor_set",
+              "value": "true"
+            }
+          ],
+          "kind": "stitch",
+          "name": "SelectVendor",
+          "params": [
+            "selected"
+          ]
+        },
+        {
+          "body": [
+            {
+              "condition": "(!creating && !paying)",
+              "kind": "ensure",
+              "reject": "BUSY"
+            },
+            {
+              "kind": "assign",
+              "target": "tenant",
+              "value": "next_tenant"
+            },
+            {
+              "kind": "assign",
+              "target": "step",
+              "value": "List"
+            },
+            {
+              "kind": "assign",
+              "target": "vendor_set",
+              "value": "false"
+            },
+            {
+              "kind": "assign",
+              "target": "amount",
+              "value": "0"
+            },
+            {
+              "kind": "assign",
+              "target": "error",
+              "value": "''"
+            }
+          ],
+          "kind": "stitch",
+          "name": "SwitchTenant",
+          "params": [
+            "next_tenant"
+          ]
+        }
+      ],
+      "invariants": [
+        {
+          "expression": "((step == Confirm) ==> ((vendor_set && (amount >= 1)) && (amount <= 10000)))",
+          "name": "ValidConfirmation"
+        },
+        {
+          "expression": "(creating ==> (step == Confirm))",
+          "name": "CreateInConfirmation"
+        }
+      ],
+      "name": "PayoutConsole",
+      "route": {
+        "arms": {
+          "Amount": "#/payouts/new/amount",
+          "Confirm": "#/payouts/new/confirm",
+          "List": "#/payouts",
+          "Vendor": "#/payouts/new/vendor"
+        },
+        "field": "step"
+      },
+      "sends": [
+        "CreatePayout",
+        "PayPayout"
+      ],
+      "state": [
+        {
+          "init": "List",
+          "name": "step",
+          "type": "Enum(List,Vendor,Amount,Confirm)"
+        },
+        {
+          "init": "false",
+          "name": "vendor_set",
+          "type": "Bool"
+        },
+        {
+          "init": "0",
+          "name": "mode",
+          "type": "Int"
+        },
+        {
+          "init": "0",
+          "name": "amount",
+          "type": "Int"
+        },
+        {
+          "init": "false",
+          "name": "creating",
+          "type": "Bool"
+        },
+        {
+          "init": "false",
+          "name": "paying",
+          "type": "Bool"
+        },
+        {
+          "init": "''",
+          "name": "tenant",
+          "type": "String"
+        },
+        {
+          "init": "''",
+          "name": "error",
+          "type": "String"
+        }
+      ],
+      "stitch": "PayoutConsoleUI",
+      "system": "Payouts"
+    }
+  ]
+}
