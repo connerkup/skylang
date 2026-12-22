@@ -17,6 +17,12 @@ from skylang.loom.pythonic import is_pythonic_loom
 
 REPAIR_SCHEMA = "skylang.repair.v1"
 
+UI_MEMBRANE_HINTS = {
+    "LXU301": "Route API calls through the generated screen using `createScreen` or `useScreen` and `dispatch`.",
+    "LXU302": "Use a Loom screen `send` handler or an allow-listed transport adapter bound to `createScreen`.",
+    "LXU303": "Use `bindHistory(screen, window)` and dispatch stitch or navigate events.",
+}
+
 _HINT_SPLIT = "; hint: "
 
 _GENERIC_VERIFY_MESSAGES = {
@@ -274,6 +280,8 @@ def _synthesize_obligation_hint(
 
 
 def _diagnostic_hint(code: str, message: str) -> str:
+    if code in UI_MEMBRANE_HINTS:
+        return UI_MEMBRANE_HINTS[code]
     if code == "LXD002":
         return "Run `skylang collapse <target> --defaults --out impl.lx` or concretize the open/abstract declaration before building."
     if code == "LXG001":
