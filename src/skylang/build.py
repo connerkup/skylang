@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 from skylang.clay.backend.wasm_compiler import compile_forge_module
-from skylang.loom.emitters.openapi import _reject_codes
+from skylang.loom.emitters.openapi import _query_included_fields, _query_reject_codes, _reject_codes
 from skylang.loom.emitters.sql import _col
 from skylang.loom.emitters.typescript import (
     _contract_result_construct,
@@ -875,9 +875,7 @@ export function create{joint.name}Wasm(wasmBytes?: Uint8Array) {{
 
 def _emit_client_ts(system: Any, transitions_prog: Any) -> str:
     records = {r.name: r for r in getattr(system, "records", [])}
-    sys_queries = [
-        q for q in getattr(transitions_prog, "queries", []) if q.system == system.name
-    ]
+    sys_queries = {q.contract: q for q in transitions_prog.queries if q.system == system.name}
 
     refinements = {r.name: r for r in getattr(system, "refinements", [])}
     type_defs: List[str] = (
@@ -895,6 +893,18 @@ def _emit_client_ts(system: Any, transitions_prog: Any) -> str:
 
     client_methods: List[str] = []
 
+    def _emit_reject_types(name: str, codes: list[str]) -> None:
+        reject_type = f"{name}RejectCode"
+        if codes:
+            code_list = f"_{name}RejectCodes"
+            type_defs.append(f"""const {code_list} = {json.dumps(codes)} as const;
+export type {reject_type} = (typeof {code_list})[number];
+export function is{name}Reject(error: unknown): error is SkyLangApiError<{reject_type}> {{
+  return error instanceof SkyLangApiError && {code_list}.some((code) => code === error.code);
+}}""")
+        else:
+            type_defs.append(f"export type {reject_type} = never;")
+
     def _emit_iface_and_method(op: Any, tr: Any, is_query: bool) -> None:
         iface_name = f"{op.name}Input"
         client_iface = f"{op.name}ClientInput"
@@ -906,8 +916,8 @@ def _emit_client_ts(system: Any, transitions_prog: Any) -> str:
                 fields_lines.append(f"  {param.name}?: {_ts_type(opt_inner, refinements)} | null;")
             else:
                 fields_lines.append(f"  {param.name}: {_ts_type(param.type_name, refinements)};")
-        if is_query and _unwrap_page(op.return_type):
-            fields_lines.extend(["  cursor?: string | null;", "  limit?: number;"])
+        if is_query and tr.query_page_binding:
+            fields_lines.extend(["  cursor?: string;", "  limit?: number;"])
         iface_body = "\n".join(fields_lines)
         type_defs.append(f"export interface {iface_name} {{\n{iface_body}\n}}")
         if p_param:
@@ -920,11 +930,7 @@ def _emit_client_ts(system: Any, transitions_prog: Any) -> str:
 
         method_name = _camel_case(op.name)
         if is_query:
-            included_types: dict[str, dict[str, str]] = {}
-            for binding, joins in tr.query_includes.items() if tr else ():
-                entity, _ = _unwrap_list(tr.local_types[binding])
-                fields = included_types.setdefault(entity, {})
-                fields.update((join.field, join.target) for join in joins)
+            included_types = _query_included_fields(tr)
 
             def response_type(type_name: str) -> str:
                 if page := _unwrap_page(type_name):
@@ -939,6 +945,7 @@ def _emit_client_ts(system: Any, transitions_prog: Any) -> str:
                 return _ts_type(type_name, refinements)
 
             return_type = response_type(op.return_type)
+            _emit_reject_types(op.name, _query_reject_codes(tr))
             client_methods.append(
                 f"""    async {method_name}(input: {arg_type}): Promise<{return_type}> {{
       const params = new URLSearchParams();
@@ -965,17 +972,7 @@ def _emit_client_ts(system: Any, transitions_prog: Any) -> str:
             else:
                 type_defs.append(f"export type {return_type} = null;")
 
-            codes = _reject_codes(system, op.name, transitions_prog)
-            reject_type = f"{op.name}RejectCode"
-            if codes:
-                code_list = f"_{op.name}RejectCodes"
-                type_defs.append(f"""const {code_list} = {json.dumps(codes)} as const;
-export type {reject_type} = (typeof {code_list})[number];
-export function is{op.name}Reject(error: unknown): error is SkyLangApiError<{reject_type}> {{
-  return error instanceof SkyLangApiError && {code_list}.some((code) => code === error.code);
-}}""")
-            else:
-                type_defs.append(f"export type {reject_type} = never;")
+            _emit_reject_types(op.name, _reject_codes(system, op.name, transitions_prog))
 
             client_methods.append(
                 f"""    async {method_name}(input: {arg_type}): Promise<{return_type}> {{
@@ -987,8 +984,7 @@ export function is{op.name}Reject(error: unknown): error is SkyLangApiError<{rej
         tr = transitions_prog.for_contract(c.name, system=system.name)
         _emit_iface_and_method(c, tr, is_query=False)
     for q in getattr(system, "queries", []):
-        qt = next((t for t in sys_queries if t.contract == q.name), None)
-        _emit_iface_and_method(q, qt, is_query=True)
+        _emit_iface_and_method(q, sys_queries[q.name], is_query=True)
     for s in getattr(system, "seams", []):
         if getattr(s, "binds", None):
             slug = _camel_case(s.name)

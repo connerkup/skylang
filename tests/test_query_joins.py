@@ -1,5 +1,7 @@
 """Compiler coverage for policy-checked FK query includes."""
 
+import json
+
 import pytest
 
 from skylang.build import build_project
@@ -105,7 +107,7 @@ def test_includes_require_z3():
     assert any(ob.invariant == "query.include" and ob.status == "needs_z3" for ob in res.verify.obligations)
 
 
-def test_client_types_expose_nullable_joined_rows(tmp_path):
+def test_build_describes_nullable_joined_rows(tmp_path):
     src = tmp_path / "main.lx"
     src.write_text(JOIN_SPEC, encoding="utf-8")
     out = tmp_path / "dist"
@@ -115,3 +117,24 @@ def test_client_types_expose_nullable_joined_rows(tmp_path):
         "Promise<Array<JoinOrder & { included?: { customer?: JoinCustomer | null; backup?: JoinCustomer | null } }>>"
         in (out / "client.ts").read_text(encoding="utf-8")
     )
+    spec = json.loads((out / "openapi.json").read_text(encoding="utf-8"))
+    endpoint = spec["paths"]["/findorders"]["get"]
+    assert endpoint["parameters"] == []
+    response = endpoint["responses"]["200"]["content"]["application/json"]["schema"]
+    assert response == {"$ref": "#/components/schemas/FindOrders.Response"}
+    schemas = spec["components"]["schemas"]
+    result = schemas["FindOrders.Response"]
+    assert result["type"] == "array" and result["maxItems"] == 4
+    base, projection = result["items"]["allOf"]
+    assert base == {"$ref": "#/components/schemas/JoinOrder"}
+    assert schemas["JoinOrder"]["properties"]["customer"]["format"] == "uuid"
+    assert "required" not in projection
+    included = projection["properties"]["included"]
+    assert "required" not in included
+    assert included["additionalProperties"] is False
+    target = {"anyOf": [
+        {"$ref": "#/components/schemas/JoinCustomer"},
+        {"type": "object", "nullable": True, "enum": [None]},
+    ]}
+    assert included["properties"] == {"customer": target, "backup": target}
+    assert schemas["JoinCustomer"]["properties"]["private_note"] == {"type": "string"}
