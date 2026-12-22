@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Run headless UIVerify Stage 1 React trials with `python -m benchmarks.uiverify.run_uiverify stage1`. The runner scores agent or mock submissions against the full oracle and writes trial results and a Markdown summary (#94).
 - UIVerify Stage 0 now scores eight deterministic UI trapdoors and 200 seeded two-window fuzz sequences, with a plain React starter and a reference console (#84).
 - UIVerify Stage 0 benchmark with a jsdom driver, deterministic two-tab observations, and a React payout console backed by the PayoutRail reference (#83).
 - PayoutRail Stage 0 benchmark for vendor payouts, with Python, TypeScript, and SkyLang starters, a verified Loom reference with fee and payment fabrics, and a seeded PostgreSQL 16 oracle for retries, crash recovery, and concurrent payouts (#71).

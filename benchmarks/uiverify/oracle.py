@@ -5,10 +5,14 @@ from __future__ import annotations
 import json
 import random
 import subprocess
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from queue import Empty, Queue
+from tempfile import TemporaryFile
 from threading import Thread
+from typing import TextIO
 
 from benchmarks.payoutrail.oracle import DEFAULT_SEED, Client
 
@@ -23,6 +27,21 @@ AMOUNT_ROUTE = "#/payouts/new/amount"
 CONFIRM_ROUTE = "#/payouts/new/confirm"
 BUCKETS = ("available", "reserved", "spent")
 FUZZ_SEQUENCES = 200
+_UNCAUGHT_LOG: ContextVar[TextIO | None] = ContextVar("uncaught_log", default=None)
+_UNCAUGHT_PREFIX = "[uiverify uncaught] "
+
+
+@contextmanager
+def collect_uncaught_errors():
+    errors: list[str] = []
+    with TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as log:
+        token = _UNCAUGHT_LOG.set(log)
+        try:
+            yield errors
+        finally:
+            _UNCAUGHT_LOG.reset(token)
+            log.seek(0)
+            errors.extend(json.loads(line[len(_UNCAUGHT_PREFIX):]) for line in log if line.startswith(_UNCAUGHT_PREFIX))
 
 
 class Driver:
@@ -45,8 +64,10 @@ class Driver:
         self.replies: Queue = Queue()
 
     def __enter__(self):
+        log = _UNCAUGHT_LOG.get()
+        command = self.command if log is None else [*self.command, "--report-uncaught"]
         self.process = subprocess.Popen(
-            self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding="utf-8",
+            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, encoding="utf-8",
         )
         self.reader = Thread(target=self._read_replies, daemon=True)
         self.reader.start()
