@@ -14,7 +14,10 @@ from benchmarks.uiverify.run_uiverify import ARMS, backend, build_frontend, prep
 
 
 def test_uiverify_contract_is_byte_identical():
-    canonical = {path.name: path.read_bytes() for path in (ROOT / "docs").iterdir()}
+    canonical = {
+        path.name: path.read_bytes() for path in (ROOT / "docs").iterdir()
+        if path.name != "TICKET_UIVERIFY_PRODUCT.md"
+    }
     assert canonical.keys() == {"TICKET_UIVERIFY.md", "ui_contract.md", "policies.md"}
     for arm in ARMS.values():
         assert {path.name: path.read_bytes() for path in (arm / "docs").iterdir()} == canonical

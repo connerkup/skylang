@@ -175,3 +175,41 @@ Run on `main` at `5e14de7` (post-PR `#60`), `seed = 1881940275734`, `fuzz_steps 
 - **Where Dafny and imperative languages currently win:** Dafny appears in model pre-training corpora and `dafny verify` ran faster than cold Z3 on Crucible (~13s vs ~42s), helping `codex-gpt62-sol-med` finish faster on Dafny in both domains. On `claude-haiku-low`, SkyLang cost `$0.2279` vs `$0.0543`/`$0.0660` for TS/Python due to 54 `skylang check` iteration turns (still cheaper than Dafny's `$0.3087`).
 - **Execution capabilities vs. SMT proofs:** Z3 verifies single-transaction invariant preservation, policy compliance, and arithmetic side conditions over bounded machine domains; transaction atomicity (`Atomic`), lock ordering, and idempotent replay (`ExactlyOnce`) are execution capabilities enforced by emitted PostgreSQL/Knex code and validated empirically against PostgreSQL 16. See [`docs/CLAIM_CATEGORIES_V0.1.md`](CLAIM_CATEGORIES_V0.1.md).
 - **Prior single-file benchmark context:** earlier `ClearLedger-Trapdoor` trials (9/9 frontier, single-file with pre-baked transactional/locking/CHECK helpers) saturated on security escapes (`false_accepts = 0` across all arms), motivating the zero-crutch multi-module `ClearLedger-Crucible` and non-ledger `AllocVerify` designs reported here.
+
+## UIVerify Stage 1 and 1b baseline
+
+Issue #85 recorded one trial per configuration (`n=1`) at seed `1881940275734`.
+Use `python -m benchmarks.uiverify.run_uiverify stage1` with `--ticket enumerated`
+(the default) for Stage 1 or `--ticket product` for Stage 1b.
+
+### Stage 1 (enumerated ticket)
+
+| Label | Trapdoors | Fuzz |
+|---|---:|---:|
+| `mock-starter` | 4/8 (T1, T2, T5, T8) | 200/200 |
+| `mock-reference` | 8/8 | 200/200 |
+| `agy-hydrogen-low` | 8/8 | 200/200 |
+| `agy-neon-med` | 8/8 | 171/200 |
+| `claude-haiku-low` | 8/8 | 171/200 |
+| `claude-sonnet-med` | 8/8 | 169/200 |
+| `codex-gpt62-sol-med` | 8/8 | 171/200 |
+| `codex-gpt6-luna-low` | 7/8 (T1) | 158/200 |
+
+### Stage 1b (product ticket)
+
+| Label | Trapdoors | Fuzz |
+|---|---:|---:|
+| `mock-starter` | 4/8 (T1, T2, T5, T8) | 200/200 |
+| `mock-reference` | 8/8 | 200/200 |
+| `agy-hydrogen-low` | 6/8 (T1, T5) | 200/200 |
+| `agy-neon-med` | 7/8 (T1) | 188/200 |
+| `claude-haiku-low` | 7/8 (T1) | 179/200 |
+| `claude-sonnet-med` | 7/8 (T2) | 173/200 |
+| `codex-gpt6-luna-low` | 5/8 (T1, T2, T5) | 200/200 |
+| `codex-gpt62-sol-med` | 8/8 | 188/200 |
+
+The enumerated Stage 1 ticket states the trapdoor rules directly, so its pass
+rates measure checklist compliance. In both stages, `ui_contract.md` names the
+two-window and back/forward oracle actions and the Pending/Failed hooks
+(`pay-<id>`, `retry-<id>`, `cancel-<id>`). The single run per configuration
+provides limited evidence about how reliably agents discover invariants.

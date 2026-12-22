@@ -28,6 +28,7 @@ from .oracle import DEFAULT_SEED, FUZZ_SEQUENCES, ROOT, collect_uncaught_errors,
 ARMS = {"react": ROOT / "base" / "react", "reference": ROOT / "reference" / "react_console"}
 STAGE1_ARMS = ("react",)
 DRIVERS = ("claude", "codex", "agy", "mock-reference", "mock-starter")
+TICKETS = {"enumerated": "TICKET_UIVERIFY.md", "product": "TICKET_UIVERIFY_PRODUCT.md"}
 UIVERIFY_PROMPT = r"""Implement the PayoutRail console in this workspace.
 Read `TICKET_UIVERIFY.md`, `docs/ui_contract.md`, and `docs/policies.md` and make the console satisfy all three.
 Keep `main.tsx` as the entry point and work only in this workspace.
@@ -126,10 +127,13 @@ def run_trial(
     effort: str | None = None,
     timeout: float = 900,
     seed: int = DEFAULT_SEED,
+    ticket: str = "enumerated",
 ) -> dict[str, Any]:
     out_root = outside_repo(out_root)
     if arm not in STAGE1_ARMS or driver not in DRIVERS:
         raise ValueError(f"Unsupported Stage 1 arm or driver: {arm}, {driver}")
+    if ticket not in TICKETS:
+        raise ValueError(f"Unsupported Stage 1 ticket: {ticket}")
     if not label or label in {".", ".."} or Path(label).name != label or any(c in label for c in "/\\:\r\n"):
         raise ValueError(f"Expected a single directory name for label: {label!r}")
     trial_dir = out_root / label / arm
@@ -138,9 +142,11 @@ def run_trial(
     trial_dir.mkdir(parents=True)
     workspace = trial_dir / "workspace"
     shutil.copytree(ARMS[arm], workspace, ignore=shutil.ignore_patterns(".git", "node_modules", "dist", "build"))
-    for name in ("TICKET_UIVERIFY.md", "ui_contract.md", "policies.md"):
+    for name in ("ui_contract.md", "policies.md"):
         shutil.copy2(ROOT / "docs" / name, workspace / "docs" / name)
-    shutil.copy2(ROOT / "docs" / "TICKET_UIVERIFY.md", workspace / "TICKET_UIVERIFY.md")
+    ticket_path = ROOT / "docs" / TICKETS[ticket]
+    for directory in (workspace, workspace / "docs"):
+        shutil.copy2(ticket_path, directory / "TICKET_UIVERIFY.md")
     for name in ("package.json", "package-lock.json"):
         shutil.copy2(ROOT / name, workspace / name)
     initial_loc = _source_loc(workspace)
@@ -165,7 +171,9 @@ def run_trial(
         try:
             with _heartbeat(label, "agent"):
                 if driver == "mock-reference":
-                    shutil.copytree(ARMS["reference"], workspace, dirs_exist_ok=True)
+                    shutil.copytree(
+                        ARMS["reference"], workspace, dirs_exist_ok=True, ignore=shutil.ignore_patterns("docs"),
+                    )
                 elif driver != "mock-starter":
                     info, wall_s = _invoke_agent(
                         driver=driver, workspace=workspace, pr_dir=trial_dir, tools=tools,
@@ -210,6 +218,7 @@ def run_trial(
     fuzz = report.get("differential", {"passed": 0, "total": FUZZ_SEQUENCES, "failures": []})
     result = {
         "label": label, "driver": driver, "arm": arm, "model": model or "default", "effort": effort, "seed": seed,
+        "ticket": ticket,
         "wall_s": round(wall_s, 2),
         **{key: info.get(key) for key in (
             "num_turns", "input_tokens", "output_tokens", "cache_creation_input_tokens",
@@ -237,15 +246,15 @@ def rebuild_summary(out_root: Path) -> None:
     lines = [
         "# UIVerify Stage 1 Summary",
         "",
-        "| Label | Arm | Driver | Wall (s) | Build | Smoke | Trapdoors | Fuzz | Uncaught | LOC delta | Out tokens | Cost ($) | Error |",
-        "|---|---|---|---:|---|---|---:|---:|---:|---:|---:|---:|---|",
+        "| Label | Arm | Driver | Ticket | Wall (s) | Build | Smoke | Trapdoors | Fuzz | Uncaught | LOC delta | Out tokens | Cost ($) | Error |",
+        "|---|---|---|---|---:|---|---|---:|---:|---:|---:|---:|---:|---|",
     ]
     for path in sorted(out_root.glob("*/*/result.json")):
         result = json.loads(path.read_text(encoding="utf-8"))
         traps = result["trapdoors"]
         fuzz = result["fuzz"]
         row = (
-            result["label"], result["arm"], result["driver"], result["wall_s"],
+            result["label"], result["arm"], result["driver"], result.get("ticket", "enumerated"), result["wall_s"],
             result["build_ok"], result["smoke_ok"], f"{sum(case['passed'] for case in traps.values())}/{len(traps)}",
             f"{fuzz['passed']}/{fuzz['total']}", len(result["uncaught_errors"]), result["loc_delta"],
             result["output_tokens"], result["cost_usd"],
@@ -261,6 +270,7 @@ def _stage1_main(argv: list[str]) -> int:
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--driver", choices=DRIVERS, required=True)
     parser.add_argument("--label", required=True)
+    parser.add_argument("--ticket", choices=TICKETS, default="enumerated")
     parser.add_argument("--model")
     parser.add_argument("--effort")
     parser.add_argument("--timeout", type=float, default=900)
@@ -275,7 +285,7 @@ def _stage1_main(argv: list[str]) -> int:
         for arm in arms:
             run_trial(
                 out_root, driver=args.driver, arm=arm, label=args.label, model=args.model,
-                effort=args.effort, timeout=args.timeout, seed=args.seed,
+                effort=args.effort, timeout=args.timeout, seed=args.seed, ticket=args.ticket,
             )
             rebuild_summary(out_root)
     except (ValueError, FileExistsError) as exc:
