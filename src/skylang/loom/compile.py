@@ -22,7 +22,7 @@ from skylang.loom.ir.transition import (
     lower_program,
 )
 from skylang.loom.parser import ParseError, parse_source
-from skylang.loom.semantics import ResolutionError, resolve_program
+from skylang.loom.semantics import ResolutionError, ResolvedProgram, resolve_program
 from skylang.loom.surfaces.pipeline import SurfacePipelineResult, run_surface_pipeline
 from skylang.loom.verify.report import VerifyReport
 from skylang.loom.verify.guarantees import GuaranteeReport, verify_guarantees
@@ -44,6 +44,7 @@ class CompileResult:
     surfaces: Optional[SurfacePipelineResult] = None
     diagnostics: list[dict] = field(default_factory=list)
     ui_ir: dict | None = None
+    resolved: ResolvedProgram | None = field(default=None, repr=False, compare=False)
 
     def as_dict(self) -> dict:
         emissions_summary = {}
@@ -377,6 +378,7 @@ def _compile_parsed_program(
         surfaces=surfaces,
         diagnostics=diagnostics,
         ui_ir=screens,
+        resolved=resolved if screens else None,
     )
 
 

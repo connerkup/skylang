@@ -1919,13 +1919,15 @@ def _ts_type(type_name: str, refinements: dict | None = None) -> str:
     return type_name
 
 
-def _emit_stitch_decl(stitch: StitchDecl) -> str:
+def _emit_stitch_decl(stitch: StitchDecl, refinements: dict | None = None) -> str:
+    if not stitch.items:
+        return f"export type {stitch.name} = never;"
     lines = []
     lines.append(f"export type {stitch.name} =")
     for item in stitch.items:
         props = []
         for param in item.params:
-            props.append(f"{param.name}: {_ts_type(param.type_name)}")
+            props.append(f"{param.name}: {_ts_type(param.type_name, refinements)}")
         props_str = "; ".join(props)
         if props_str:
             lines.append(f'  | {{ type: "{item.name}"; {props_str} }}')

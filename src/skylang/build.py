@@ -882,7 +882,7 @@ def _emit_client_ts(system: Any, transitions_prog: Any) -> str:
         [_emit_record_decl(rec, refinements) for rec in getattr(system, "records", [])]
         + [_emit_principal_decl(p, refinements) for p in getattr(system, "principals", [])]
         + [_emit_adt_decl(a, refinements) for a in getattr(system, "adts", [])]
-        + [_emit_stitch_decl(st) for st in getattr(system, "stitches", [])]
+        + [_emit_stitch_decl(st, refinements) for st in getattr(system, "stitches", [])]
     )
     for entity in system.entities:
         fields = "\n".join(
@@ -947,13 +947,13 @@ export function is{name}Reject(error: unknown): error is SkyLangApiError<{reject
             return_type = response_type(op.return_type)
             _emit_reject_types(op.name, _query_reject_codes(tr))
             client_methods.append(
-                f"""    async {method_name}(input: {arg_type}): Promise<{return_type}> {{
+                f"""    async {method_name}(input: {arg_type}, options?: SkyLangRequestOptions): Promise<{return_type}> {{
       const params = new URLSearchParams();
       for (const [k, v] of Object.entries(input ?? {{}})) {{
         if (v !== undefined && v !== null) params.set(k, String(v));
       }}
       const qs = params.toString();
-      return request("GET", "/{op.name.lower()}" + (qs ? "?" + qs : ""));
+      return request("GET", "/{op.name.lower()}" + (qs ? "?" + qs : ""), undefined, options);
     }}"""
             )
         else:
@@ -975,8 +975,8 @@ export function is{name}Reject(error: unknown): error is SkyLangApiError<{reject
             _emit_reject_types(op.name, _reject_codes(system, op.name, transitions_prog))
 
             client_methods.append(
-                f"""    async {method_name}(input: {arg_type}): Promise<{return_type}> {{
-      return request("POST", "/{op.name.lower()}", input);
+                f"""    async {method_name}(input: {arg_type}, options?: SkyLangRequestOptions): Promise<{return_type}> {{
+      return request("POST", "/{op.name.lower()}", input, options);
     }}"""
             )
 
@@ -1076,7 +1076,8 @@ export class SkyLangApiError<Code extends string = string> extends Error {{
 }}
 
 function _decodeBase64(b64: string): Uint8Array {{
-  if (typeof Buffer !== "undefined") {{
+  const {{ Buffer }} = globalThis as {{ Buffer?: {{ from(value: string, encoding: "base64"): Uint8Array }} }};
+  if (Buffer !== undefined) {{
     return new Uint8Array(Buffer.from(b64, "base64"));
   }}
   const bin = atob(b64);
@@ -1103,6 +1104,10 @@ export interface SkyLangClientOptions {{
   fetchImpl?: typeof fetch;
 }}
 
+export interface SkyLangRequestOptions {{
+  idempotencyKey?: string;
+}}
+
 export interface SkyLangHealth {{
   ok: true;
   system: string;
@@ -1124,7 +1129,7 @@ export function createClient(opts: SkyLangClientOptions) {{
   const baseUrl = opts.baseUrl.replace(/\\/+$/g, "");
   const fetchFn = opts.fetchImpl ?? fetch;
 
-  async function request<T>(method: string, path: string, body?: unknown): Promise<T> {{
+  async function request<T>(method: string, path: string, body?: unknown, options?: SkyLangRequestOptions): Promise<T> {{
     const headers: Record<string, string> = {{}};
     if (opts.getToken) {{
       const tok = await opts.getToken();
@@ -1132,6 +1137,9 @@ export function createClient(opts: SkyLangClientOptions) {{
     }}
     if (body !== undefined) {{
       headers["content-type"] = "application/json";
+    }}
+    if (options?.idempotencyKey !== undefined) {{
+      headers["Idempotency-Key"] = options.idempotencyKey;
     }}
     const res = await fetchFn(`${{baseUrl}}${{path}}`, {{
       method,
@@ -1493,6 +1501,12 @@ main().catch((err) => {
         _emit_server_ts(system, prog_ir, openapi_obj, sorted(wasm_digests.keys())),
     )
     _write("client.ts", _emit_client_ts(system, prog_ir))
+    if system.screens:
+        from skylang.screen_emitter import emit_screen_files
+
+        assert res.resolved is not None
+        for screen_rel, screen_content in emit_screen_files(res.resolved.system(system.name), prog_ir).items():
+            _write(screen_rel, screen_content)
     has_ts_fabric = bool(ts_fabric_sources)
     _write("package.json", _emit_package_json(
         system.name, has_ts_fabric=has_ts_fabric, ts_manifest_dirs=ts_manifest_dirs,
