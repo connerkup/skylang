@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Loom queries support policy-checked `Db.count`, `Db.sum`, `Db.min`, `Db.max`, and `Db.group`. Declare grouped results as a bounded list of records with `key`, `count`, and `sum` fields. Empty counts and sums return zero, empty minima and maxima return `null`, and results outside the Loom numeric range return HTTP 400 `AGGREGATE_OVERFLOW` (#97).
 - Loom queries can order indexed fields with `Db.where(..., order_by: [field asc, id desc])`, ending with a unique, non-null field. A `Page<Entity, N>` query returns `items` and an opaque `next_cursor`. Pass that value as `cursor` to continue, and use `limit` to request between 1 and N items per page. Invalid cursors return HTTP 400 `INVALID_CURSOR` (#96).
 - Loom queries support depth-one FK joins with `Db.where(..., limit: N, include: [field])`. The original FK stays on the base row, and `included.field` contains the joined row or `null` when it is missing or any target read policy denies access (#95).
 

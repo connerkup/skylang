@@ -48,6 +48,7 @@ from skylang.loom.verify.cache import (
     compute_transition_key,
 )
 from skylang.loom.ast.nodes import (
+    AggregateStatement,
     AssignmentStatement,
     BinaryExpr,
     CallExpr,
@@ -793,6 +794,101 @@ def _verify_program_impl(
                     out.append(z3.Implies(z3.And(*id_matches, *opt_guards), rel_z3))
             return out
 
+        def prove_read_policies(operation, cur_names, cur_types, cur_fields, guard):
+            entity = entities[operation.entity]
+            method = operation.method if isinstance(operation, AggregateStatement) else "where"
+            ent_policies = [
+                pol
+                for pol in policies_by_entity.get(operation.entity, [])
+                if pol.field_name is None and getattr(pol, "action", None) in (None, "read")
+            ]
+            if ent_policies:
+                # Witness row to check policy holds for EVERY matching row
+                rw_map: Dict[str, Any] = {}
+                rw_prems: List[z3.BoolRef] = []
+                for fld in entity.fields:
+                    sym, _f, pr = symbolic_alloc(
+                        f"where_witness_{operation.binding}_{fld.name}",
+                        fld.type_name,
+                        records=records,
+                        principals=principals,
+                        entities=entities,
+                        type_args=fld.type_args,
+                    )
+                    rw_map[fld.name] = sym
+                    rw_prems.extend(pr)
+                w_names = dict(cur_names)
+                w_names[operation.row_var] = rw_map
+                w_types = dict(cur_types)
+                w_types[operation.row_var] = operation.entity
+                w_fields = dict(cur_fields)
+                w_fields[operation.row_var] = rw_map
+                for inv in entity.invariants:
+                    if getattr(inv, "scope", None) is not None:
+                        continue
+                    rw_inv_names = {**cur_names, **rw_map}
+                    rw_prems.append(
+                        z3_expr(
+                            inv.expression,
+                            rw_inv_names,
+                            w_fields,
+                            enum_values,
+                            fresh,
+                            side=None,
+                        )
+                    )
+                rw_prems.extend(_pre_relations_for_row(operation.entity, rw_map))
+                rw_prems.append(
+                    collect(
+                        operation.predicate,
+                        guard=guard,
+                        active_names=w_names,
+                        active_types=w_types,
+                        active_fields=w_fields,
+                    )
+                )
+                scope = list(premises) + rw_prems + ([guard] if guard is not None else [])
+                for pol in ent_policies:
+                    if transition.principal_param is None:
+                        pending.append(
+                            (
+                                SideCondition(
+                                    f"policy.{pol.name}",
+                                    z3.BoolVal(False),
+                                    f"{pol.name}: Db.{method}({operation.entity}) requires a principal parameter",
+                                    entity=operation.entity,
+                                ),
+                                scope,
+                            )
+                        )
+                    else:
+                        actor_name, actor_t = transition.principal_param
+                        p_names = dict(w_names)
+                        p_names["actor"] = cur_names[actor_name]
+                        p_names["row"] = rw_map
+                        p_types = dict(w_types)
+                        p_types["actor"] = actor_t
+                        p_types["row"] = operation.entity
+                        p_fields = {k: v for k, v in w_fields.items() if k not in ("row", "actor")}
+                        pol_z3 = collect(
+                            pol.expression,
+                            guard=guard,
+                            active_names=p_names,
+                            active_types=p_types,
+                            active_fields=p_fields,
+                        )
+                        pending.append(
+                            (
+                                SideCondition(
+                                    f"policy.{pol.name}",
+                                    pol_z3,
+                                    f"{pol.name} across Db.{method}({operation.entity})",
+                                    entity=operation.entity,
+                                ),
+                                scope,
+                            )
+                        )
+
         def exec_smt_block(
             ops: List[Statement],
             cur_names: Dict[str, Any],
@@ -1348,6 +1444,19 @@ def _verify_program_impl(
                     construct_guards.setdefault(operation.binding, []).append(
                         guard if guard is not None else z3.BoolVal(True)
                     )
+                elif isinstance(operation, AggregateStatement):
+                    prove_read_policies(operation, cur_names, cur_types, cur_fields, eff_guard)
+                    result_type = transition.local_types[operation.binding]
+                    # SQL computes the value. Only results that fit their Loom type continue.
+                    value, _, result_prems = symbolic_alloc(
+                        f"aggregate_{operation.binding}", result_type, records=records,
+                        refinements=refinements,
+                    )
+                    if operation.method == "count":
+                        result_prems.append(value >= 0)
+                    premises.extend(result_prems)
+                    cur_names[operation.binding] = value
+                    cur_types[operation.binding] = result_type
                 elif isinstance(operation, WhereStatement):
                     list_type = transition.local_types[operation.binding]
                     w_val, _w_free, w_prems = symbolic_alloc(
@@ -1390,97 +1499,7 @@ def _verify_program_impl(
                         premises.append(z3.Implies(idx_row < w_val.length, pred_z3))
                     cur_names[operation.binding] = w_val
                     cur_types[operation.binding] = list_type
-                    ent_policies = [
-                        pol
-                        for pol in policies_by_entity.get(operation.entity, [])
-                        if pol.field_name is None and getattr(pol, "action", None) in (None, "read")
-                    ]
-                    if ent_policies:
-                        # Witness row to check policy holds for EVERY matching row
-                        rw_map: Dict[str, Any] = {}
-                        rw_prems: List[z3.BoolRef] = []
-                        for fld in w_ent.fields:
-                            sym, _f, pr = symbolic_alloc(
-                                f"where_witness_{operation.binding}_{fld.name}",
-                                fld.type_name,
-                                records=records,
-                                principals=principals,
-                                entities=entities,
-                                type_args=fld.type_args,
-                            )
-                            rw_map[fld.name] = sym
-                            rw_prems.extend(pr)
-                        w_names = dict(cur_names)
-                        w_names[operation.row_var] = rw_map
-                        w_types = dict(cur_types)
-                        w_types[operation.row_var] = operation.entity
-                        w_fields = dict(cur_fields)
-                        w_fields[operation.row_var] = rw_map
-                        for inv in w_ent.invariants:
-                            if getattr(inv, "scope", None) is not None:
-                                continue
-                            rw_inv_names = {**cur_names, **rw_map}
-                            rw_prems.append(
-                                z3_expr(
-                                    inv.expression,
-                                    rw_inv_names,
-                                    w_fields,
-                                    enum_values,
-                                    fresh,
-                                    side=None,
-                                )
-                            )
-                        rw_prems.extend(_pre_relations_for_row(operation.entity, rw_map))
-                        rw_prems.append(
-                            collect(
-                                operation.predicate,
-                                guard=guard,
-                                active_names=w_names,
-                                active_types=w_types,
-                                active_fields=w_fields,
-                            )
-                        )
-                        scope = list(premises) + rw_prems + ([guard] if guard is not None else [])
-                        for pol in ent_policies:
-                            if transition.principal_param is None:
-                                pending.append(
-                                    (
-                                        SideCondition(
-                                            f"policy.{pol.name}",
-                                            z3.BoolVal(False),
-                                            f"{pol.name}: Db.where({operation.entity}) requires a principal parameter",
-                                            entity=operation.entity,
-                                        ),
-                                        scope,
-                                    )
-                                )
-                            else:
-                                actor_name, actor_t = transition.principal_param
-                                p_names = dict(w_names)
-                                p_names["actor"] = cur_names[actor_name]
-                                p_names["row"] = rw_map
-                                p_types = dict(w_types)
-                                p_types["actor"] = actor_t
-                                p_types["row"] = operation.entity
-                                p_fields = {k: v for k, v in w_fields.items() if k not in ("row", "actor")}
-                                pol_z3 = collect(
-                                    pol.expression,
-                                    guard=guard,
-                                    active_names=p_names,
-                                    active_types=p_types,
-                                    active_fields=p_fields,
-                                )
-                                pending.append(
-                                    (
-                                        SideCondition(
-                                            f"policy.{pol.name}",
-                                            pol_z3,
-                                            f"{pol.name} across Db.where({operation.entity})",
-                                            entity=operation.entity,
-                                        ),
-                                        scope,
-                                    )
-                                )
+                    prove_read_policies(operation, cur_names, cur_types, cur_fields, guard)
                     for join_index, include in enumerate(transition.query_includes.get(operation.binding, [])):
                         if not include.policies:
                             continue
@@ -1635,7 +1654,7 @@ def _verify_program_impl(
             pre_names_snap: Dict[str, Any] = dict(names)
             read_lookups: List[Tuple[str, str]] = []
             for access in transition.reads:
-                if access.field == "__where__":
+                if access.field in {"__where__", "__aggregate__"}:
                     continue
                 read_lookups.append((access.binding, access.entity))
                 entity = entities[access.entity]

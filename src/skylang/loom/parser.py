@@ -21,6 +21,7 @@ from lark.exceptions import (
 
 from skylang.loom.ast.nodes import (
     AbstractContractDecl,
+    AggregateStatement,
     ArrayAccess,
     AssignmentStatement,
     BinaryExpr,
@@ -706,6 +707,55 @@ class LanguageXTransformer(Transformer):
             span=_meta_span(meta),
             includes=options.get("include", ()),
             order_by=options.get("order_by", ()),
+        )
+
+    def aggregate_field(self, meta, items):
+        return str(items[0]), str(items[1])
+
+    def aggregate_count(self, meta, items):
+        binding, store, entity, row = map(str, items[:4])
+        return AggregateStatement(binding, store, "count", entity, row, items[4], span=_meta_span(meta))
+
+    def aggregate_numeric(self, meta, items):
+        binding, store, method, entity, selector = map(str, items[:5])
+        owner, field = items[5]
+        if owner != selector:
+            raise ParseError(f"{method[1:]} selector must use {selector}.{field}", span=_meta_span(meta))
+        return AggregateStatement(
+            binding, store, method[1:], entity, str(items[6]), items[7], field=field, span=_meta_span(meta),
+        )
+
+    def group_by(self, meta, items):
+        return "by", items[0]
+
+    def group_limit(self, meta, items):
+        bound = str(items[0])
+        if not bound.isdecimal() or not 1 <= int(bound) <= 32:
+            raise ParseError("Db.group limit must be an integer in 1..32", span=_meta_span(meta))
+        return "limit", int(bound)
+
+    def group_count(self, meta, items):
+        return "count", True
+
+    def group_sum(self, meta, items):
+        return "sum", items[0]
+
+    def aggregate_group(self, meta, items):
+        binding, store, entity, row = map(str, items[:4])
+        options = {}
+        for name, value in items[5:]:
+            if name in options:
+                raise ParseError(f"duplicate Db.group option {name}", span=_meta_span(meta))
+            options[name] = value
+        if options.keys() != {"by", "limit", "count", "sum"}:
+            raise ParseError("Db.group requires by, limit, count: true, and sum", span=_meta_span(meta))
+        by_owner, key = options["by"]
+        sum_owner, field = options["sum"]
+        if by_owner != row or sum_owner != row:
+            raise ParseError(f"Db.group selectors must use the row variable {row}", span=_meta_span(meta))
+        return AggregateStatement(
+            binding, store, "group", entity, row, items[4], field=field,
+            group_by=key, limit=options["limit"], span=_meta_span(meta),
         )
 
     def return_stmt(self, meta, items):
