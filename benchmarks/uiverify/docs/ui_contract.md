@@ -5,7 +5,8 @@ Load the arm's bundle into the provided `#root` element. The starting hash is
 of `{ id, label, token }` objects and can provide `window.UIVERIFY.payoutIds`
 as an object mapping tenant IDs to fixture payout UUID arrays. Select the first
 tenant on startup. Use relative same-origin requests and `crypto.randomUUID()`
-for new payout and attempt IDs.
+for new payout and attempt IDs. The optional `window.UIVERIFY.inactiveVendors`
+array lists fixture provider modes that cannot be selected for a new payout.
 
 Use the following `data-testid` values exactly. Roles can come from native
 elements. Expose values as visible text except for form controls, which use
@@ -27,7 +28,8 @@ their native value. Use native disabled controls for unavailable actions.
 | `payout-fee-<id>` | cell | Fee in integer cents |
 | `payout-status-<id>` | cell | Pending, Charging, Paid or Failed |
 | `pay-<id>` | button | Pay a Pending payout |
-| `retry-<id>` | button | Retry a Charging payout or rejected Pay request |
+| `retry-<id>` | button | Repeat payment for a Failed payout |
+| `cancel-<id>` | button | Optional payout cancel affordance for Pending rows only |
 | `wizard-vendor` | heading | Vendor step at `#/payouts/new/vendor` |
 | `vendor` | combobox | Provider mode as the option value |
 | `wizard-amount` | heading | Amount step at `#/payouts/new/amount` |
@@ -45,4 +47,11 @@ The vendor options are Acme Supplies (`0`, accepts), Beacon Logistics
 (`1`, transient failure), Cedar Services (`2`, declines) and Delta Tools
 (`3`, timeout after accepting). No vendor is selected in a new draft.
 
+The differential oracle uses two windows. Its actions are tenant selection,
+refresh, opening a draft, vendor selection, amount entry, Next, Create payout,
+Pay, Retry, draft cancellation, direct wizard links, Back, Forward and
+observation. Each window refreshes its own view of the shared backend.
+
 Layout, styling, component structure and details outside this contract are free.
+PayoutRail has no payout cancellation endpoint. Its terminal payment operation
+returns the existing result, including for Failed payouts.

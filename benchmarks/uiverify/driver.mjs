@@ -28,7 +28,9 @@ class Tab {
   constructor({ backend, seed, tab, config }) {
     this.pending = new Set();
     this.mutations = [];
+    this.requests = [];
     this.errors = [];
+    this.held = [];
     const virtualConsole = new VirtualConsole();
     virtualConsole.on("jsdomError", error => this.errors.push(error.message));
     const { window } = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>", {
@@ -39,7 +41,8 @@ class Tab {
     });
     this.window = window;
     window.UIVERIFY = window.JSON.parse(JSON.stringify(config));
-    Object.defineProperty(window.crypto, "randomUUID", { value: seededUUID(seed, tab) });
+    const namespace = config.tenants.map(tenant => tenant.token).join(":");
+    Object.defineProperty(window.crypto, "randomUUID", { value: seededUUID(seed, `${namespace}:${tab}`) });
     window.fetch = (input, init) => {
       const url = new URL(input instanceof Request ? input.url : String(input), window.location.href);
       if (url.origin !== window.location.origin) {
@@ -48,18 +51,41 @@ class Tab {
       const request = input instanceof Request ? input : url;
       const signal = init?.signal ?? (request instanceof Request ? request.signal : null);
       const deadline = AbortSignal.timeout(20_000);
-      const response = fetch(request, {
-        ...init,
-        signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
-        redirect: "error",
-      }).then(async result => {
-        // Keep the request pending through body delivery as well as headers.
-        await result.clone().arrayBuffer();
-        return result;
+      const headers = new Headers(init?.headers ?? request.headers);
+      const entry = {
+        path: url.pathname,
+        token: headers.get("Authorization")?.replace(/^Bearer /, ""),
+      };
+      this.requests.push(entry);
+      return new Promise((resolve, reject) => {
+        const send = async () => {
+          const body = init?.body ?? (request instanceof Request ? await request.clone().text() : "");
+          entry.body = JSON.parse(body || "{}");
+          const result = await fetch(request, {
+            ...init,
+            signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
+            redirect: "error",
+          });
+          // Deliver a complete body so the UI and the recorder resolve in the same turn.
+          const bytes = await result.arrayBuffer();
+          entry.status = result.status;
+          entry.payload = JSON.parse(new TextDecoder().decode(bytes));
+          return new Response(bytes, { status: result.status, headers: result.headers });
+        };
+        const start = () => {
+          const response = send();
+          this.pending.add(response);
+          response.then(
+            result => { this.pending.delete(response); resolve(result); },
+            error => { this.pending.delete(response); reject(error); },
+          );
+        };
+        if (this.hold?.path === entry.path && (!this.hold.token || this.hold.token === entry.token)) {
+          this.held.push(start);
+        } else {
+          start();
+        }
       });
-      this.pending.add(response);
-      response.then(() => this.pending.delete(response), () => this.pending.delete(response));
-      return response;
     };
     window.Request = class extends Request {
       constructor(input, init) {
@@ -75,7 +101,10 @@ class Tab {
       const state = this.snapshot();
       const encoded = JSON.stringify(state);
       if (encoded !== this.last) {
-        this.mutations.push(state);
+        this.mutations.push({
+          ...state,
+          responses: this.requests.flatMap((request, index) => request.payload ? [index] : []),
+        });
         this.last = encoded;
       }
     });
@@ -103,7 +132,7 @@ class Tab {
         disabled: element.matches(":disabled") || element.getAttribute("aria-disabled") === "true",
       });
     }
-    return { hash: location.hash, elements };
+    return { hash: location.hash, elements, blank: !document.getElementById("root")?.firstElementChild };
   }
 
   element(testid) {
@@ -113,28 +142,43 @@ class Tab {
     return matches[0];
   }
 
-  async settle() {
-    // Allow jsdom history traversal and React work to run before sampling.
+  async settle({ frame = false } = {}) {
+    // Give history traversal and scheduled rendering a chance to commit.
+    if (frame) await new Promise(resolve => this.window.requestAnimationFrame(resolve));
     for (let idle = 0; idle < 3;) {
+      const changes = this.mutations.length;
       await tick(0);
       if (this.pending.size) {
         await Promise.allSettled(this.pending);
         idle = 0;
       } else {
-        idle++;
+        idle = this.mutations.length === changes ? idle + 1 : 0;
       }
     }
     if (this.errors.length) throw new Error(this.errors.join("\n"));
     const snapshot = this.snapshot();
     this.last = JSON.stringify(snapshot);
-    return { snapshot, mutations: this.mutations.splice(0) };
+    const requests = this.requests.map(request => ({ ...request }));
+    this.requests = this.requests.filter(request => !request.payload);
+    return { snapshot, mutations: this.mutations.splice(0), requests };
   }
 
-  async run({ op, testid, value, hash }) {
+  async run({ op, testid, value, hash, hold }) {
     const { window } = this;
+    if (hold) this.hold = hold;
     switch (op) {
       case "click":
         this.element(testid).click();
+        break;
+      case "double-click": {
+        const element = this.element(testid);
+        element.click();
+        element.click();
+        break;
+      }
+      case "release":
+        this.hold = null;
+        for (const start of this.held.splice(0)) start();
         break;
       case "type": {
         const element = this.element(testid);
@@ -163,7 +207,7 @@ class Tab {
       default:
         throw new Error(`Unknown operation: ${op}`);
     }
-    return this.settle();
+    return this.settle({ frame: testid === "tenant-switcher" });
   }
 
   close() {

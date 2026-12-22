@@ -16,7 +16,7 @@ from benchmarks.payoutrail.run_payoutrail import TSCHECK, Stage0Service, prepare
 
 from .oracle import DEFAULT_SEED, ROOT, run_oracle
 
-ARMS = {"reference": ROOT / "reference" / "react_console"}
+ARMS = {"react": ROOT / "base" / "react", "reference": ROOT / "reference" / "react_console"}
 
 
 def build_frontend(arm: Path, bundle: Path) -> Path:
@@ -67,8 +67,8 @@ def main() -> int:
         bundle = build_frontend(ARMS[args.arm], work / "bundle.js")
         with backend(artifacts, work) as service:
             report = run_oracle(service, bundle, seed=args.seed, two_tabs=args.two_tabs)
-    print(json.dumps(report, indent=2))
-    return 0
+    print(json.dumps({"arm": args.arm, **report}, indent=2))
+    return 0 if report["all_passed"] else 1
 
 
 if __name__ == "__main__":
