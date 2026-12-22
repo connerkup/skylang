@@ -918,7 +918,23 @@ def _emit_client_ts(system: Any, transitions_prog: Any) -> str:
 
         method_name = _camel_case(op.name)
         if is_query:
-            return_type = _ts_type(op.return_type, refinements)
+            included_types: dict[str, dict[str, str]] = {}
+            for binding, joins in tr.query_includes.items() if tr else ():
+                entity, _ = _unwrap_list(tr.local_types[binding])
+                fields = included_types.setdefault(entity, {})
+                fields.update((join.field, join.target) for join in joins)
+
+            def response_type(type_name: str) -> str:
+                if inner := _unwrap_optional(type_name):
+                    return f"{response_type(inner)} | null"
+                if list_info := _unwrap_list(type_name):
+                    return f"Array<{response_type(list_info[0])}>"
+                if fields := included_types.get(type_name):
+                    props = "; ".join(f"{name}?: {target} | null" for name, target in fields.items())
+                    return f"{type_name} & {{ included?: {{ {props} }} }}"
+                return _ts_type(type_name, refinements)
+
+            return_type = response_type(op.return_type)
             client_methods.append(
                 f"""    async {method_name}(input: {arg_type}): Promise<{return_type}> {{
       const params = new URLSearchParams();

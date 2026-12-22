@@ -1481,6 +1481,50 @@ def _verify_program_impl(
                                         scope,
                                     )
                                 )
+                    for join_index, include in enumerate(transition.query_includes.get(operation.binding, [])):
+                        if not include.policies:
+                            continue
+                        assert transition.principal_param is not None
+                        actor_name, actor_type = transition.principal_param
+                        label = f"where_join_{operation.binding}_{join_index}"
+                        target_row = {}
+                        target_prems = []
+                        for fld in entities[include.target].fields:
+                            target_row[fld.name], _, fld_prems = symbolic_alloc(
+                                f"{label}_{fld.name}", fld.type_name, records=records,
+                                principals=principals, entities=entities, type_args=fld.type_args,
+                            )
+                            target_prems.extend(fld_prems)
+                        matched = z3.Bool(f"{label}_matched")
+                        present = z3.Bool(f"{label}_present")
+                        predicates = []
+                        for policy in include.policies:
+                            predicates.append(
+                                collect(
+                                    policy.expression,
+                                    guard=z3.And(*([guard] if guard is not None else []), matched, *target_prems, *predicates),
+                                    active_names={"actor": cur_names[actor_name], "row": target_row},
+                                    active_types={"actor": actor_type, "row": include.target},
+                                    active_fields={},
+                                )
+                            )
+                        # A LEFT JOIN projection is present exactly when a matching
+                        # target exists and passes the generated policy condition.
+                        projection = present == z3.And(matched, *predicates)
+                        scope = list(premises) + target_prems + [projection, present]
+                        if guard is not None:
+                            scope.append(guard)
+                        for policy, predicate in zip(include.policies, predicates):
+                            pending.append(
+                                (
+                                    SideCondition(
+                                        f"policy.{policy.name}", predicate,
+                                        f"{policy.name} on included {operation.entity}.{include.field}",
+                                        entity=include.target,
+                                    ),
+                                    scope,
+                                )
+                            )
                     executed_wheres.append(
                         (
                             operation,

@@ -1019,6 +1019,11 @@ def verify_program_constructive(program: ast.Program, transitions: TransitionPro
         passed = passed and tr_ok
     unmodelled = _unmodelled_obligations(sys0)
     for tr in list(transitions.transitions) + list(getattr(transitions, "queries", [])):
+        if tr.query_includes:
+            obs.append(Obligation(tr.contract, tr.contract, "query.include", "query includes require Z3",
+                                  "needs_z3", proof_tier=TIER_REQUIRES_Z3))
+            tiers[f"{tr.contract}/{tr.contract}/query.include"] = TIER_REQUIRES_Z3
+            passed = False
         for ename in _bound_entities(tr.operations):
             for name in unmodelled.get(ename, []):
                 obs.append(Obligation(tr.contract, ename, name, f"{name} is not modelled by the E3 kernel", "needs_z3", proof_tier=TIER_REQUIRES_Z3))

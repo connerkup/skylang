@@ -663,6 +663,18 @@ class LanguageXTransformer(Transformer):
             span=_meta_span(meta),
         )
 
+    def where_include(self, meta, items):
+        name = items[0]
+        if "." in name or len(items) > 1:
+            raise ParseError(
+                "Db.where include depth cannot exceed 1; hint: list only direct FK fields in include: [field]",
+                span=_meta_span(meta),
+            )
+        return name
+
+    def where_includes(self, meta, items):
+        return tuple(items)
+
     def where_stmt(self, meta, items):
         return WhereStatement(
             binding=str(items[0]),
@@ -672,6 +684,7 @@ class LanguageXTransformer(Transformer):
             predicate=items[4],
             limit=int(items[5].value if isinstance(items[5], Token) else items[5]),
             span=_meta_span(meta),
+            includes=items[6] if len(items) > 6 else (),
         )
 
     def return_stmt(self, meta, items):

@@ -364,18 +364,23 @@ system Shop:
 
   entity Order:
     id: UUID
+    owner: ref<User>
     status: Enum(Open, Shipped, Closed)
     transitions status:
       Open -> Shipped | Closed
       Shipped -> Closed
     invariant ok: true
 
-  store Db: Relational<Order>
+  entity User:
+    id: UUID
+
+  store Db: Relational<Order, User>
   policy owner_only on Order.status: actor.id == row.id
   relation same_org on Order(id -> Order):
     row.id == id.id
   query Open(limit: Int) -> List<Order, 16>:
-    return Db.where(Order, status == Open, limit: 16)
+    rows = Db.where(Order, row => row.status == Open, limit: 16, include: [owner])
+    return rows
 
 transition V1toV2(from: Shop, to: Shop):
   onMigrate:
@@ -387,7 +392,7 @@ transition V1toV2(from: Shop, to: Shop):
         assert_eq!(sys.refinements[0].name, "Pct");
         assert_eq!(sys.adts[0].variants.len(), 2);
         assert_eq!(sys.defs[0].name, "fee");
-        assert_eq!(sys.entities.len(), 1, "indented members must not swallow the system");
+        assert_eq!(sys.entities.len(), 2, "indented members must not swallow the system");
         let st = &sys.entities[0].transitions[0];
         assert_eq!(st.field, "status");
         assert_eq!(

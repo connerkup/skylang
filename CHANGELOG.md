@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Loom queries support depth-one FK joins with `Db.where(..., limit: N, include: [field])`. The original FK stays on the base row, and `included.field` contains the joined row or `null` when it is missing or any target read policy denies access (#95).
+
 - Run headless UIVerify Stage 1 React trials with `python -m benchmarks.uiverify.run_uiverify stage1`. The runner scores agent or mock submissions against the full oracle and writes trial results and a Markdown summary (#94).
 - UIVerify Stage 0 now scores eight deterministic UI trapdoors and 200 seeded two-window fuzz sequences, with a plain React starter and a reference console (#84).
 - UIVerify Stage 0 benchmark with a jsdom driver, deterministic two-tab observations, and a React payout console backed by the PayoutRail reference (#83).

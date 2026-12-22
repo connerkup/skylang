@@ -830,7 +830,8 @@ impl Cursor {
             } else if self.at_ident("def") {
                 sys.defs.push(self.parse_def()?);
             } else if self.at_ident("query") {
-                // `query Name(params) -> T { ... }`: read-only and bound checks are Python-only.
+                // The balanced skip also accepts `Db.where(..., include: [field])`.
+                // Query verification, including read policies, is Python-only.
                 let tok = self.next();
                 let (qname, _) = self.expect_ident()?;
                 self.push_unverified(format!("query `{qname}`"), &tok);
