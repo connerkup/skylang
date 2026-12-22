@@ -1,0 +1,313 @@
+"""Exercise generated screen stores through the compiler, Node, and the DOM."""
+
+import json
+from pathlib import Path
+import shutil
+import subprocess
+from tempfile import TemporaryDirectory
+
+import pytest
+
+from skylang.build import build_project
+from skylang.loom.compile import compile_source
+
+
+FIXTURE = Path(__file__).parent / "fixtures" / "screens" / "payout_console.lx"
+TSCHECK = FIXTURE.parents[3] / "tooling" / "tscheck"
+TSC = TSCHECK / "node_modules" / "typescript" / "bin" / "tsc"
+NODE = shutil.which("node")
+pytestmark = pytest.mark.skipif(
+    NODE is None or not (TSCHECK / "node_modules" / "jsdom").is_dir(),
+    reason="Node and tooling/tscheck dependencies are required",
+)
+
+
+def _node(workdir, *args, script=None):
+    result = subprocess.run(
+        [NODE, *map(str, args)], cwd=workdir, input=script,
+        capture_output=True, text=True, encoding="utf-8", timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def _tsc(workdir, *flags):
+    _node(workdir, TSC, "--strict", "--target", "ES2022", "--module", "commonjs",
+          "--moduleResolution", "node", *flags, "screens/index.ts")
+
+
+@pytest.fixture(scope="module")
+def build():
+    generated = TSCHECK / "generated"
+    generated.mkdir(exist_ok=True)
+    with TemporaryDirectory(prefix="screen-emitter-", dir=generated) as path:
+        workdir = Path(path)
+        result = build_project(FIXTURE, workdir, use_cache=False)
+        assert not result.halted, result.diagnostics
+        assert {name for name in result.files if name.startswith("screens/")} == {
+            "screens/PayoutConsole.ts", "screens/index.ts", "screens/react.ts",
+        }
+        yield workdir
+
+
+@pytest.fixture(scope="module")
+def compiled(build):
+    _tsc(build, "--outDir", "compiled")
+    return build / "compiled"
+
+
+def test_screen_files_typecheck(build):
+    _tsc(build, "--noEmit", "--types", "react")
+
+
+def test_refusal_rolls_back_writes_and_sends(tmp_path):
+    source = tmp_path / "rollback.lx"
+    source.write_text("""
+    system Rollback {
+      query ReadValue(value: Int) -> Int { return value }
+      stitch Actions { Read() Abort() }
+      stitch Nothing {}
+      screen Empty via Nothing {}
+      screen Console via Actions {
+        state value: Int = 1
+        state busy: Bool = false
+        state previous: Optional<Int> = none
+        derive next: Int = doubled + unwrapOr(previous, 0)
+        derive doubled: Int = value + value
+        on Read() {
+          ensure !busy else reject("BUSY")
+          busy = true
+          send ReadValue(value: next)
+        }
+        on Abort() {
+          ensure !busy else reject("BUSY")
+          busy = true
+          previous = some(value)
+          send ReadValue(value: 5)
+          ensure false else reject("ABORTED")
+        }
+        on accept ReadValue(received) {
+          busy = false
+          value = received
+        }
+        on reject ReadValue(code) { busy = false }
+      }
+    }
+    """, encoding="utf-8")
+    generated = TSCHECK / "generated"
+    generated.mkdir(exist_ok=True)
+    with TemporaryDirectory(prefix="screen-rollback-", dir=generated) as path:
+        workdir = Path(path)
+        result = build_project(source, workdir, use_cache=False)
+        assert not result.halted, result.diagnostics
+        _tsc(workdir, "--outDir", "compiled")
+        _node(workdir / "compiled", "-", script=r"""
+const assert = require("node:assert/strict");
+const { Console, Empty } = require("./screens");
+const { createClient } = require("./client");
+let requests = 0;
+const screen = Console.createScreen(createClient({
+  baseUrl: "https://example.test",
+  fetchImpl: async (url, init) => {
+    requests++;
+    assert.equal(new URL(url).search, "?value=2");
+    assert.equal(init.method, "GET");
+    assert.ok(init.headers["Idempotency-Key"]);
+    return Response.json(9);
+  },
+}));
+const before = screen.getState();
+assert.equal(Empty.createScreen({}).route(), null);
+screen.dispatch({ type: "Abort" });
+assert.strictEqual(screen.getState(), before);
+assert.equal(screen.lastRefusal, "ABORTED");
+screen.dispatch({ type: "Read" });
+assert.equal(screen.getState().busy, true);
+setImmediate(() => {
+  assert.equal(requests, 1);
+  assert.deepEqual(screen.getState(), { value: 9, busy: false, previous: null });
+  assert.deepEqual(screen.derived(), { next: 18, doubled: 18 });
+  assert.equal(screen.lastRefusal, null);
+});
+""")
+
+
+def test_valid_core_replays_verifier_mutant_traces(compiled):
+    source = FIXTURE.read_text(encoding="utf-8")
+    mutants = [
+        ("doubleCreate", "LXU206", " && can_confirm && !creating", " && can_confirm"),
+        ("deepLink", "LXU201", '      ensure t != Confirm || can_confirm else reject("NOT_READY")\n', ""),
+        ("badSend", "LXU203", "send CreatePayout(amount: amount", "send CreatePayout(amount: amount + 10000"),
+        ("badCreateReject", "LXU205", "on reject CreatePayout(code) {\n      creating = false",
+         'on reject CreatePayout(code) {\n      if code != "BAD_MODE" { creating = false }\n      step = List'),
+        ("badPayReject", "LXU205", "on reject PayPayout(code) {",
+         'on reject PayPayout(code) { ensure code != "NOT_FOUND" else reject("UNHANDLED")'),
+    ]
+    traces = {}
+    for name, code, old, new in mutants:
+        assert old in source
+        result = compile_source(source.replace(old, new, 1), use_cache=False)
+        assert result.halted
+        traces[name] = next(d["trace"] for d in result.diagnostics if d["code"] == code)
+    (compiled / "traces.json").write_text(json.dumps(traces), encoding="utf-8")
+
+    _node(compiled, "-", script=r"""
+const assert = require("node:assert/strict");
+const { createScreen } = require("./screens/PayoutConsole");
+const { createClient } = require("./client");
+const traces = require("./traces.json");
+const flush = () => new Promise(setImmediate);
+
+async function replay(trace) {
+  let settle;
+  const requests = [];
+  const refusals = [];
+  const screen = createScreen(createClient({
+    baseUrl: "https://payouts.test",
+    fetchImpl: (url, init) => {
+      const path = new URL(url).pathname;
+      assert.equal(path === "/createpayout" ? screen.getState().creating : screen.getState().paying, true);
+      requests.push({ path, body: JSON.parse(init.body), key: init.headers["Idempotency-Key"] });
+      return new Promise(resolve => { settle = resolve; });
+    },
+  }));
+  for (const { event, kind, args } of trace) {
+    if (kind === "reject") {
+      settle(Response.json({ error: args.code }, { status: 400 }));
+      await flush();
+      continue;
+    }
+    const before = screen.getState();
+    const type = event;
+    const aliases = {
+      SelectVendor: { mode: args.selected },
+      navigate: { target: args.t },
+    };
+    screen.dispatch({ type, ...(aliases[type] ?? args) });
+    if (screen.lastRefusal) {
+      assert.strictEqual(screen.getState(), before);
+      refusals.push(screen.lastRefusal);
+    }
+    await flush();
+  }
+  return { screen, requests, refusals, settle };
+}
+
+async function main() {
+  const double = await replay(traces.doubleCreate);
+  assert.deepEqual(double.refusals, ["NOT_READY"]);
+  assert.equal(double.requests.length, 1);
+  assert.equal(double.screen.getState().creating, true);
+  // Responses are reserved for the client, including for plain JS callers.
+  double.screen.dispatch({ type: "accept CreatePayout", value: null });
+  assert.equal(double.screen.getState().creating, true);
+  double.settle(Response.json({}));
+  await flush();
+  assert.equal(double.screen.getState().creating, false);
+  assert.equal(double.screen.route(), "#/payouts");
+
+  const direct = await replay(traces.deepLink);
+  assert.deepEqual(direct.refusals, ["NOT_READY"]);
+  assert.equal(direct.screen.getState().step, "List");
+  assert.equal(direct.requests.length, 0);
+
+  const send = await replay(traces.badSend);
+  assert.deepEqual(send.requests[0].body, {
+    amount: send.screen.getState().amount, mode: send.screen.getState().mode,
+  });
+  const retry = await replay([...traces.badCreateReject, { event: "Create", kind: "stitch", args: {} }]);
+  assert.equal(retry.screen.getState().error, "BAD_MODE");
+  assert.equal(retry.screen.getState().step, "Confirm");
+  assert.equal(retry.requests.length, 2);
+  for (const { key } of retry.requests) {
+    assert.match(key, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  }
+  assert.notEqual(retry.requests[0].key, retry.requests[1].key);
+
+  const pay = await replay(traces.badPayReject);
+  assert.equal(pay.screen.getState().paying, false);
+  assert.equal(pay.screen.getState().error, "NOT_FOUND");
+  assert.equal(pay.requests[0].body.attempt, pay.screen.getState().pay_attempt);
+  assert.notEqual(pay.requests[0].key, pay.requests[0].body.attempt);
+}
+
+main().catch(error => { console.error(error); process.exitCode = 1; });
+""")
+
+
+def test_history_restores_route_and_draft_and_guards_deep_links(compiled):
+    _node(compiled, "-", script=r"""
+const assert = require("node:assert/strict");
+const { JSDOM } = require("jsdom");
+const { PayoutConsole, useScreen } = require("./screens");
+const { createScreen, bindHistory } = PayoutConsole;
+const { createElement, act } = require("react");
+const { createRoot } = require("react-dom/client");
+
+const client = {
+  createPayout: async () => { throw new Error("unexpected send"); },
+  payPayout: async () => { throw new Error("unexpected send"); },
+};
+const prefix = "#/payouts/new/";
+const move = (window, direction) => new Promise(resolve => {
+  window.addEventListener("popstate", resolve, { once: true });
+  window.history[direction]();
+});
+
+async function main() {
+  const dom = new JSDOM('<div id="root"></div>', { url: "https://payouts.test/#/payouts" });
+  const { window } = dom;
+  const screen = createScreen(client);
+  const unbind = bindHistory(screen, window);
+  global.window = window;
+  global.document = window.document;
+  global.IS_REACT_ACT_ENVIRONMENT = true;
+
+  const root = createRoot(window.document.getElementById("root"));
+  function App() {
+    const { state, derived, lastRefusal } = useScreen(screen);
+    return createElement("span", null, [state.step, state.amount, derived.can_confirm, lastRefusal].join(":"));
+  }
+  await act(() => root.render(createElement(App)));
+  await act(() => screen.dispatch({ type: "OpenNew" }));
+  await act(() => screen.dispatch({ type: "Next" }));
+  assert.equal(window.document.querySelector("span").textContent, "Vendor:0:false:MISSING_VENDOR");
+  await act(() => {
+    screen.dispatch({ type: "SelectVendor", mode: 2 });
+    screen.dispatch({ type: "Next" });
+    screen.dispatch({ type: "EnterAmount", cents: 2499 });
+    screen.dispatch({ type: "Next" });
+  });
+  assert.equal(window.location.hash, prefix + "confirm");
+  assert.equal(window.history.length, 4);
+  await act(() => move(window, "back"));
+  assert.equal(window.location.hash, prefix + "amount");
+  assert.equal(window.document.querySelector("span").textContent, "Amount:2499:true:");
+  assert.equal(screen.getState().mode, 2);
+  await act(() => move(window, "forward"));
+  assert.equal(screen.route(), prefix + "confirm");
+  assert.equal(screen.getState().amount, 2499);
+  assert.equal(window.history.length, 4);
+  await act(() => root.unmount());
+  unbind();
+  screen.dispatch({ type: "Cancel" });
+  assert.equal(window.location.hash, prefix + "confirm");
+  window.close();
+
+  const deep = new JSDOM("", { url: "https://payouts.test/" + prefix + "confirm" });
+  const fresh = createScreen(client);
+  bindHistory(fresh, deep.window);
+  assert.equal(fresh.getState().step, "Vendor");
+  assert.equal(deep.window.location.hash, prefix + "vendor");
+  assert.equal(deep.window.history.length, 1);
+  fresh.dispatch({ type: "SelectVendor", mode: 3 });
+  const hashChange = new Promise(resolve => deep.window.addEventListener("hashchange", resolve, { once: true }));
+  deep.window.location.hash = prefix + "confirm";
+  await hashChange;
+  assert.equal(fresh.getState().step, "Amount");
+  assert.equal(fresh.getState().mode, 3);
+  assert.equal(deep.window.location.hash, prefix + "amount");
+  deep.window.close();
+}
+
+main().catch(error => { console.error(error); process.exitCode = 1; });
+""")
