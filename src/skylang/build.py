@@ -1517,10 +1517,10 @@ main().catch((err) => {
     if getattr(res.verify, "proof_certificate", None) is not None:
         _write("proof_cert.json", json.dumps(res.verify.proof_certificate, indent=2) + "\n")
 
-    from skylang.loom.ir.ui_ir import ui_ir
+    if res.ui_ir is not None:
+        from skylang.loom.ir.ui_ir import ui_ir_json
 
-    if (screens := ui_ir(loaded.program)) is not None:
-        _write("ui_ir.json", json.dumps(screens, ensure_ascii=False, sort_keys=True, indent=2) + "\n", newline="\n")
+        _write("ui_ir.json", ui_ir_json(res.ui_ir), newline="\n")
 
     sys_dof = getattr(system, "dof_spec", None)
     manifest = {
