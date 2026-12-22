@@ -560,6 +560,24 @@ def _cmd_build(args: argparse.Namespace) -> int:
     return 2 if rep.halted else 0
 
 
+def _cmd_check_ui(args: argparse.Namespace) -> int:
+    from skylang.check_ui import check_ui
+
+    try:
+        report = check_ui(args.ui_path, build_dir=args.build_dir, allow_files=args.allow_file)
+    except (OSError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        for violation in report["violations"]:
+            print("{file}:{line}: {code}: {message}\n  Hint: {hint}".format(**violation), file=sys.stderr)
+        if report["ok"]:
+            print(f"UI membrane check passed ({len(report['checked_files'])} files checked).")
+    return 0 if report["ok"] else 2
+
+
 def _cmd_ui_conformance(args: argparse.Namespace) -> int:
     import shutil
     import subprocess
@@ -771,6 +789,16 @@ def main(argv: list[str] | None = None) -> int:
     build_parser.add_argument("--json", action="store_true", help="Print build manifest JSON")
     build_parser.set_defaults(func=_cmd_build)
 
+    check_ui_parser = sub.add_parser("check-ui", help="Check rendering code for UI membrane violations")
+    check_ui_parser.add_argument("ui_path", type=Path, help="Rendering source file or directory")
+    check_ui_parser.add_argument("--build-dir", type=Path, help="Build output directory with ui_ir.json")
+    check_ui_parser.add_argument("--json", action="store_true", help="Print JSON diagnostics")
+    check_ui_parser.add_argument(
+        "--allow-file", action="append", type=Path, default=[],
+        help="Exempt a file relative to the UI directory or single file's parent (repeatable)",
+    )
+    check_ui_parser.set_defaults(func=_cmd_check_ui)
+
     conformance_parser = sub.add_parser(
         "ui-conformance", help="Compare a browser bundle against the generated screen core in jsdom",
         epilog=(
@@ -835,6 +863,7 @@ def main(argv: list[str] | None = None) -> int:
         "merge",
         "git-merge",
         "check",
+        "check-ui",
         "verify-cert",
         "worlds",
         "collapse",
