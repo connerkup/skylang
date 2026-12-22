@@ -1,0 +1,133 @@
+system PayoutRail {
+  principal Tenant {
+    id: UUID
+  }
+
+  fabric Fees (python) from "fees.py" {
+    fn quote(amount: Int) -> Int
+      requires amount >= 1 && amount <= 10000
+      ensures result >= 1 && result <= 100 && result == (amount + 99) / 100
+  }
+
+  fabric Payments (python) from "payments.py" breaker_failures 100 {
+    effect fn charge(payoutId: UUID, amount: Int, mode: Int) -> Bool
+  }
+
+  entity Account {
+    id: UUID
+    funded: Int
+    available: Int
+    reserved: Int
+    spent: Int
+
+    invariant bounds: funded >= 0 && funded <= 1000000 && available >= 0 && available <= 1000000 && reserved >= 0 && reserved <= 1000000 && spent >= 0 && spent <= 1000000
+    invariant conservation: available + reserved + spent == funded
+    invariant initial on create: available == funded && reserved == 0 && spent == 0
+    invariant fixed_funding on update: funded == old(funded)
+  }
+
+  entity Payout {
+    id: UUID
+    account_id: ref<Account>
+    amount: Int
+    fee: Int
+    mode: Int
+    run_id: UUID
+    status: Enum(Pending, Charging, Paid, Failed)
+
+    transitions status {
+      Pending -> Charging
+      Charging -> Paid | Failed
+    }
+
+    invariant terms: amount >= 1 && amount <= 10000 && fee >= 1 && fee <= 100 && mode >= 0 && mode <= 3
+    invariant initial on create: status == Pending
+    invariant fixed_terms on update: account_id == old(account_id) && amount == old(amount) && fee == old(fee) && mode == old(mode)
+    invariant fixed_run on update: old(status) != Pending ==> run_id == old(run_id)
+  }
+
+  policy account_tenant on Account: actor.id == row.id
+  policy payout_tenant on Payout: actor.id == row.account_id
+
+  relation reserve_funds on update Payout(account_id -> Account):
+    old(row.status) == Pending ==> (account_id.reserved == old(account_id.reserved) + row.amount + row.fee)
+  relation settle_funds on update Payout(account_id -> Account):
+    (old(row.status) == Charging && row.status != Charging) ==> (account_id.reserved == old(account_id.reserved) - row.amount - row.fee)
+  relation settle_spend on update Payout(account_id -> Account):
+    (old(row.status) == Charging && row.status == Paid) ==> account_id.spent == old(account_id.spent) + row.amount + row.fee
+  relation retain_spend on update Payout(account_id -> Account):
+    (old(row.status) != Charging || row.status != Paid) ==> account_id.spent == old(account_id.spent)
+
+  store Db: Relational<Account, Payout>
+
+  contract OpenAccount(actor: Tenant, funded: Int) {
+    guarantee: Atomic
+    onExecute {
+      ensure funded >= 0 && funded <= 1000000 else reject("BAD_FUNDING")
+      account = Account(id: actor.id, funded: funded, available: funded, reserved: 0, spent: 0)
+      Db.save(account)
+    }
+  }
+
+  contract CreatePayout(actor: Tenant, payoutId: UUID, amount: Int, mode: Int) {
+    guarantee: Atomic
+    onExecute {
+      ensure amount >= 1 && amount <= 10000 && mode >= 0 && mode <= 3 else reject("BAD_TERMS")
+      account = Db.get(Account, actor.id) else reject("NOT_FOUND")
+      let fee = Fees.quote(amount)
+      payout = Payout(id: payoutId, account_id: account.id, amount: amount, fee: fee, mode: mode, run_id: payoutId, status: Pending)
+      Db.save(payout)
+    }
+  }
+
+  contract Reserve(actor: Tenant, payoutId: UUID, runId: UUID, amount: Int, mode: Int) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: runId
+    onExecute {
+      payout = Db.get(Payout, payoutId) else reject("NOT_FOUND")
+      ensure payout.account_id == actor.id else reject("FORBIDDEN")
+      ensure amount == payout.amount && mode == payout.mode else reject("BAD_TERMS")
+      ensure payout.status == Pending else reject("PAYOUT_CONFLICT")
+      account = Db.get(Account, actor.id) else reject("NOT_FOUND")
+      let total = payout.amount + payout.fee
+      ensure account.available >= total else reject("NO_FUNDS")
+      account.available = account.available - total
+      account.reserved = account.reserved + total
+      payout.run_id = runId
+      payout.status = Charging
+      Db.save(account, payout)
+    }
+  }
+
+  contract Settle(actor: Tenant, payoutId: UUID, runId: UUID, accepted: Bool) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: runId
+    onExecute {
+      payout = Db.get(Payout, payoutId) else reject("NOT_FOUND")
+      ensure payout.account_id == actor.id else reject("FORBIDDEN")
+      ensure payout.run_id == runId && payout.status == Charging else reject("PAYOUT_CONFLICT")
+      account = Db.get(Account, actor.id) else reject("NOT_FOUND")
+      let total = payout.amount + payout.fee
+      ensure account.reserved >= total else reject("PAYOUT_CONFLICT")
+      account.reserved = account.reserved - total
+      if accepted {
+        account.spent = account.spent + total
+        payout.status = Paid
+      } else {
+        account.available = account.available + total
+        payout.status = Failed
+      }
+      Db.save(account, payout)
+    }
+  }
+
+  query ReadAccount(actor: Tenant) -> List<Account, 1> {
+    rows = Db.where(Account, row => row.id == actor.id, limit: 1)
+    return rows
+  }
+
+  query ReadPayout(actor: Tenant, payoutId: UUID) -> List<Payout, 1> {
+    rows = Db.where(Payout, row => row.id == payoutId && row.account_id == actor.id, limit: 1)
+    return rows
+  }
+}

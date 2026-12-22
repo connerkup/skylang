@@ -1,0 +1,1 @@
+"""PayoutRail zero-spend benchmark."""
