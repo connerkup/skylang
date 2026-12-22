@@ -34,7 +34,7 @@ Issues = "https://github.com/connerkup/skylang/issues"
 where = ["src"]
 
 [tool.setuptools.package-data]
-skylang = ["loom/grammar/*.lark", "forge/grammar/*.lark"]
+skylang = ["loom/grammar/*.lark", "forge/grammar/*.lark", "ui_conformance.mjs"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

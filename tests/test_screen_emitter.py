@@ -44,7 +44,7 @@ def build():
         result = build_project(FIXTURE, workdir, use_cache=False)
         assert not result.halted, result.diagnostics
         assert {name for name in result.files if name.startswith("screens/")} == {
-            "screens/PayoutConsole.ts", "screens/index.ts", "screens/react.ts",
+            "screens/PayoutConsole.ts", "screens/PayoutConsole.hooks.json", "screens/index.ts", "screens/react.ts",
         }
         yield workdir
 

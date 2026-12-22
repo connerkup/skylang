@@ -560,6 +560,24 @@ def _cmd_build(args: argparse.Namespace) -> int:
     return 2 if rep.halted else 0
 
 
+def _cmd_ui_conformance(args: argparse.Namespace) -> int:
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if node is None:
+        print("ui-conformance requires Node.js 20 or later.", file=sys.stderr)
+        return 2
+    if args.sequences < 1 or args.windows < 1:
+        print("--sequences and --windows must be positive.", file=sys.stderr)
+        return 2
+    driver = Path(__file__).with_name("ui_conformance.mjs")
+    return subprocess.run([
+        node, str(driver), str(args.build_dir.resolve()), str(args.bundle.resolve()),
+        str(args.seed), str(args.sequences), str(args.windows), args.screen or "",
+    ]).returncode
+
+
 def _cmd_init(args: argparse.Namespace) -> int:
     from skylang.cli_dx import init_project
 
@@ -753,6 +771,26 @@ def main(argv: list[str] | None = None) -> int:
     build_parser.add_argument("--json", action="store_true", help="Print build manifest JSON")
     build_parser.set_defaults(func=_cmd_build)
 
+    conformance_parser = sub.add_parser(
+        "ui-conformance", help="Compare a browser bundle against the generated screen core in jsdom",
+        epilog=(
+            "Install jsdom and typescript in the app or build directory. Supply a standalone browser "
+            "script that mounts into #root and uses hash history for screens with routes. "
+            "Expose each state field with data-lx-state and optionally expose derives with data-lx-derive. "
+            "Use raw strings, JSON for other values, or native form values. "
+            "Mark clickable controls with data-lx-action and give parameterized actions a "
+            "data-lx-args JSON object matching the click's payload. See screens/<Name>.hooks.json "
+            "for hook names and parameters. Browser fetches receive a deterministic REQUEST_FAILED response."
+        ),
+    )
+    conformance_parser.add_argument("build_dir", type=Path, help="Directory produced by skylang build")
+    conformance_parser.add_argument("--bundle", type=Path, required=True, help="Standalone browser JavaScript file")
+    conformance_parser.add_argument("--seed", type=int, default=0, help="Random seed (default: 0)")
+    conformance_parser.add_argument("--sequences", type=int, default=200, help="Sequence count (default: 200)")
+    conformance_parser.add_argument("--windows", type=int, default=2, help="Independent windows per sequence (default: 2)")
+    conformance_parser.add_argument("--screen", help="Screen name when a build contains multiple screens")
+    conformance_parser.set_defaults(func=_cmd_ui_conformance)
+
     lsp_parser = sub.add_parser("lsp", help="Run JSON-RPC 2.0 Language Server over stdio")
     lsp_parser.add_argument("--no-z3", action="store_true", help="Run E3 constructive kernel only without importing Z3")
     lsp_parser.add_argument("--native", action="store_true", help="Delegate to the zero-dependency Rust skylang-native LSP server")
@@ -804,6 +842,7 @@ def main(argv: list[str] | None = None) -> int:
         "migrate",
         "studio",
         "build",
+        "ui-conformance",
         "lsp",
         "mcp",
         "init",

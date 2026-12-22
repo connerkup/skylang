@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Loom screen builds emit `screens/<Name>.hooks.json` for state, derives, and stitch actions. Use `skylang ui-conformance <build_dir> --bundle <app.js>` to check a browser rendering against the generated core with seeded two-window jsdom sequences. Pass `{ monitor: true }` to `createScreen` to check invariants and include the event trace in failures (#90).
+
 - `skylang build` generates typed TypeScript screen stores, a browser history binding, and a React `useScreen` hook for Loom screens. Dispatch runs screen guards before committing changes and sends requests with a fresh idempotency key per attempt (#88).
 
 - `skylang check` verifies Loom screen invariants, send guards, reject handling, and single-flight behavior. Diagnostics include event traces and server-checked preconditions. Use `check --out` or `build` to write the results to `ui_ir.json` (#87).

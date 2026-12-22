@@ -186,6 +186,14 @@ def _emit_core(screen: ast.ScreenDecl, resolved: ResolvedSystem, transitions: Tr
             f"  return {rendered};\n}}"
         )
     derived_fields = ", ".join(f"[{_quote(name)}]: {value}" for name, value in derive_calls.items())
+    monitor = ""
+    if screen.invariants:
+        checks = []
+        for invariant in screen.invariants:
+            condition = _expression(invariant.expression, names, scope, resolved)
+            message = _quote(f"Screen {screen.name} invariant {invariant.name} violated. Event trace: ")
+            checks.append(f"  if (!({condition})) throw new Error({message} + \"[\" + trace.join(\",\") + \"]\");")
+        monitor = "\n".join(["function assertInvariants(draft: State, trace: string[]) {", *checks, "}"])
 
     cases = []
     for handler in screen.handlers:
@@ -238,6 +246,12 @@ PERFORM
     store = _STORE.substitute(
         route_read=route_read,
         effect_runner=effect_runner,
+        trace_setup=("  const trace = opts.monitor ? [] as string[] : null;\n"
+                     "  if (trace) assertInvariants(state, trace);" if monitor else ""),
+        monitor_step=("    if (trace) {\n"
+                      "      trace.push(JSON.stringify(event));\n"
+                      '      assertInvariants("refusal" in result ? state : result.draft, trace);\n'
+                      "    }" if monitor else ""),
         pending_state="  const pending = new Map<string, number>();" if sends else "",
         pending=_PENDING.strip("\n") if sends else "",
         notify=_NOTIFY_WITH_EFFECTS.strip("\n") if sends else "    if (notifyCommit) notify();",
@@ -252,6 +266,7 @@ PERFORM
                    *init, "  return { ...draft };", "}"]),
         *derives,
         f"function calculate(draft: State): Readonly<Derived> {{\n  return {{ {derived_fields} }};\n}}",
+        monitor,
         '\n'.join([
             "type Reduction = { refusal: string } | { draft: State; effects: Effect[] };",
             "",
@@ -294,10 +309,13 @@ _STORE = Template("""
 export interface ScreenOptions {
   /** Check single-flight at runtime. Enabled by default. */
   dev?: boolean;
+  /** Check screen invariants and retain the event trace for failures. */
+  monitor?: boolean;
 }
 
 export function createScreen(client: ScreenClient, opts: ScreenOptions = {}) {
   let state = Object.freeze(initialState());
+$trace_setup
   let lastRefusal: string | null = null;
   const listeners = new Set<() => void>();
 $pending_state
@@ -313,6 +331,7 @@ $public_events
     let step = reducer.next();
     while (!step.done) step = reducer.next(crypto.randomUUID());
     const result = step.value;
+$monitor_step
     if ("refusal" in result) {
       if (lastRefusal !== result.refusal) {
         lastRefusal = result.refusal;
@@ -444,6 +463,14 @@ def emit_screen_files(resolved: ResolvedSystem, transitions: TransitionProgram) 
     if not screens:
         return {}
     files = {f"screens/{screen.name}.ts": _emit_core(screen, resolved, transitions) for screen in screens}
+    for screen in screens:
+        stitch = resolved.stitches[screen.stitch].stitch
+        hooks = {
+            "data-lx-state": [field.name for field in screen.state],
+            "data-lx-derive": [value.name for value in screen.derives],
+            "data-lx-action": {item.name: [param.name for param in item.params] for item in stitch.items},
+        }
+        files[f"screens/{screen.name}.hooks.json"] = json.dumps(hooks, indent=2) + "\n"
     files["screens/react.ts"] = _REACT
     files["screens/index.ts"] = "".join(f'export * as {screen.name} from "./{screen.name}";\n' for screen in screens)
     files["screens/index.ts"] += 'export { useScreen } from "./react";\n'
