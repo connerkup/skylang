@@ -675,16 +675,37 @@ class LanguageXTransformer(Transformer):
     def where_includes(self, meta, items):
         return tuple(items)
 
+    def where_limit(self, meta, items):
+        bound = str(items[0])
+        if not bound.isdecimal():
+            raise ParseError("Db.where limit must be an integer", span=_meta_span(meta))
+        return "limit", int(bound)
+
+    def where_include_option(self, meta, items):
+        return "include", items[0]
+
+    def where_order_key(self, meta, items):
+        return str(items[0]), str(items[1])
+
+    def where_order_by(self, meta, items):
+        return "order_by", tuple(items)
+
     def where_stmt(self, meta, items):
+        options = {}
+        for name, value in items[5:]:
+            if name in options:
+                raise ParseError(f"duplicate Db.where option {name}", span=_meta_span(meta))
+            options[name] = value
         return WhereStatement(
             binding=str(items[0]),
             store=str(items[1]),
             entity=str(items[2]),
             row_var=str(items[3]),
             predicate=items[4],
-            limit=int(items[5].value if isinstance(items[5], Token) else items[5]),
+            limit=options.get("limit"),
             span=_meta_span(meta),
-            includes=items[6] if len(items) > 6 else (),
+            includes=options.get("include", ()),
+            order_by=options.get("order_by", ()),
         )
 
     def return_stmt(self, meta, items):
@@ -1274,6 +1295,10 @@ class LanguageXTransformer(Transformer):
         elem_name, elem_args = items[0]
         bound_str = str(items[1])
         return (f"List<{elem_name},{bound_str}>", [elem_name, bound_str, *elem_args])
+
+    def type_page(self, meta, items):
+        entity, bound = map(str, items)
+        return (f"Page<{entity},{bound}>", [entity, bound])
 
     def type_map(self, meta, items):
         k_type, _ = items[0]

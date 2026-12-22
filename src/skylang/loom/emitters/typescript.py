@@ -56,9 +56,12 @@ from skylang.loom.ast.nodes import (
 from skylang.loom.ir.transition import (
     Transition,
     TransitionProgram,
+    _resolve_base_type,
     _unwrap_list,
     _unwrap_map,
     _unwrap_optional,
+    _unwrap_page,
+    _unwrap_ref,
     lower_system,
 )
 from skylang.loom.emitters.sql import _col
@@ -684,6 +687,10 @@ def _emit_where_filters(
     flatten_and(pred)
     lines: list[str] = []
     for clause in clauses:
+        if isinstance(clause, LiteralExpr) and isinstance(clause.value, bool):
+            if not clause.value:
+                lines.append('.whereRaw("FALSE")')
+            continue
         if isinstance(clause, FieldExpr) and isinstance(clause.target, FieldExpr):
             if isinstance(clause.target.target, NameExpr) and clause.target.target.name == row_var:
                 col = table_alias + _col(clause.target.field)
@@ -730,6 +737,93 @@ def _emit_where_filters(
                 continue
         raise ValueError(f"unsupported Db.where predicate clause {type(clause).__name__}")
     return lines
+
+
+_PAGE_HELPERS = r'''
+type PageOrderKey = {
+  column: string;
+  direction: "asc" | "desc";
+  nullable: boolean;
+  kind: string;
+  variants?: readonly string[];
+};
+
+function $validPageKey(value: unknown, key: PageOrderKey): boolean {
+  if (value === null) return key.nullable;
+  if (key.kind === "Bool") return typeof value === "boolean";
+  if (key.kind === "Int") {
+    return typeof value === "number" && Number.isInteger(value) && value >= -2147483648 && value <= 2147483647;
+  }
+  if (typeof value !== "string") return false;
+  if (key.kind === "String" || key.kind === "Email") {
+    return !value.includes("\0") && Array.from(value).length <= 255 && Buffer.from(value).toString("utf8") === value;
+  }
+  if (value !== value.trim()) return false;
+  if (key.kind === "Enum") return key.variants?.includes(value) === true;
+  if (key.kind === "UUID") {
+    return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
+  }
+  if (key.kind === "Quantity") return /^-?\d{1,16}$/.test(value) && Number.isSafeInteger(Number(value));
+  if (key.kind === "Currency") return /^-?\d{1,10}\.\d{2}$/.test(value);
+  if (key.kind === "Timestamp") {
+    if (!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z$/.test(value)) return false;
+    const millis = value.slice(0, -4) + "Z";
+    const date = new Date(millis);
+    return date.getTime() >= 0 && date.toISOString() === millis;
+  }
+  return false;
+}
+
+function $decodePageCursor(input: unknown, order: readonly PageOrderKey[]): unknown[] | null {
+  if (input === undefined || input === null) return null;
+  if (typeof input === "string" && /^[A-Za-z0-9_-]+$/.test(input)) {
+    const bytes = Buffer.from(input, "base64url");
+    try {
+      const text = bytes.toString("utf8");
+      const keys: unknown = JSON.parse(text);
+      if (bytes.toString("base64url") === input && bytes.equals(Buffer.from(text, "utf8"))
+          && Array.isArray(keys) && keys.length === order.length
+          && order.every((key, index) => $validPageKey(keys[index], key))) {
+        return keys;
+      }
+    } catch {
+      // Invalid JSON is handled by the same error as every other invalid cursor.
+    }
+  }
+  throw new HttpError(400, "INVALID_CURSOR");
+}
+
+function $pageLimit(input: unknown, fallback: number, max: number): number {
+  const value = typeof input === "number" || (typeof input === "string" && input.trim() !== "")
+    ? Number(input) : fallback;
+  return Math.max(1, Math.min(max, Number.isNaN(value) ? fallback : Math.trunc(value)));
+}
+
+function $afterPageCursor(query: any, order: readonly PageOrderKey[], cursor: unknown[]): void {
+  query.andWhere((after: any) => {
+    // At each position, keep the preceding keys equal and advance this key.
+    for (const [index, key] of order.entries()) {
+      const value = cursor[index];
+      const ascending = key.direction === "asc";
+      // PostgreSQL sorts nulls last for ASC and first for DESC.
+      if (value === null && ascending) continue;
+      after.orWhere((term: any) => {
+        for (let prior = 0; prior < index; prior++) {
+          const column = order[prior].column;
+          if (cursor[prior] === null) term.whereNull(column);
+          else term.where(column, "=", cursor[prior]);
+        }
+        if (value === null) term.whereNotNull(key.column);
+        else if (ascending && key.nullable) {
+          term.andWhere((advance: any) => advance.where(key.column, ">", value).orWhereNull(key.column));
+        } else {
+          term.where(key.column, ascending ? ">" : "<", value);
+        }
+      });
+    }
+  });
+}
+'''
 
 
 def _contract_result_construct(operations: list[Statement]) -> ConstructStatement | None:
@@ -933,6 +1027,9 @@ def _emit_router_body(
                 extract_lines.append(f"  const {param.name} = input.{param.name};")
             validations.extend(_scalar_validation(param.name, param.type_name, reject, refinements))
 
+    page = _unwrap_page(selected.return_type)
+    if page:
+        iface_fields.extend(["  cursor?: string | null;", "  limit?: number;"])
     params = ", ".join(param.name for param in contract.params)
 
     def _columns_of(kind_set: set[str], include_list: bool = False, include_rec: bool = False) -> dict[str, list[str]]:
@@ -1214,6 +1311,7 @@ def _emit_router_body(
             elif isinstance(operation, WhereStatement):
                 joins = selected.query_includes.get(operation.binding, [])
                 table = _table(operation.entity)
+                base_prefix = "$base." if joins else ""
                 filters = "".join(
                     _emit_where_filters(
                         operation.predicate,
@@ -1221,7 +1319,7 @@ def _emit_router_body(
                         entity_bindings,
                         value_names,
                         fabric_names,
-                        table_alias="$base." if joins else "",
+                        table_alias=base_prefix,
                     )
                 )
                 source = f'trx("{table}")'
@@ -1270,9 +1368,58 @@ def _emit_router_body(
                         join_projections.append((cols, projection_policies, field_values, actor_value))
                         aliases = ", ".join(f'{alias}: "{table_alias}.{col}"' for col, alias in cols)
                         source += f".select({{ {aliases} }})"
-                operation_lines.append(
-                    f"{pad}const {operation.binding} = await {source}{filters}.limit({operation.limit});"
-                )
+                columns = [(base_prefix + _col(name), direction) for name, direction in operation.order_by]
+                ordering = "".join(f'.orderBy("{column}", "{direction}")' for column, direction in columns)
+                if operation.binding == selected.query_page_binding:
+                    assert page
+                    fields = {fld.name: fld for fld in entities_map[operation.entity].fields}
+                    order_keys = []
+                    cursor_cols = []
+                    timestamp_aliases = []
+                    for index, ((name, _), (column, direction)) in enumerate(zip(operation.order_by, columns)):
+                        fld = fields[name]
+                        inner = _unwrap_optional(fld.type_name)
+                        base = _resolve_base_type(inner or fld.type_name, refinements)
+                        key = dict(column=column, direction=direction, nullable=inner is not None and name != "id",
+                                   kind="UUID" if _unwrap_ref(base) else base)
+                        if base == "Enum":
+                            refinement = refinements.get(inner or fld.type_name)
+                            key["variants"] = refinement.base_args if refinement else fld.type_args
+                        order_keys.append(key)
+                        if base == "Timestamp":
+                            # pg's Date parser truncates to milliseconds. Keep the exact sort value.
+                            alias = f"$cursor{index}"
+                            fmt = """to_char(?? AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as ??"""
+                            if not joins and not timestamp_aliases:
+                                source += '.select("*")'
+                            source += f".select(trx.raw({json.dumps(fmt)}, {json.dumps([column, alias])}))"
+                            cursor_cols.append(f"$lastRow.{alias}")
+                            timestamp_aliases.append(alias)
+                        else:
+                            cursor_cols.append(f"$lastRow.{_col(name)}")
+                    validations.extend([
+                        f"  const $pageOrder = {json.dumps(order_keys)} as const;",
+                        "  const $pageCursor = $decodePageCursor(input.cursor, $pageOrder);",
+                        f"  const $limit = $pageLimit(input.limit, {operation.limit or page[1]}, {page[1]});",
+                    ])
+                    operation_lines.extend([
+                        f"{pad}const $pageQuery = {source}{filters}{ordering};",
+                        f"{pad}if ($pageCursor) $afterPageCursor($pageQuery, $pageOrder, $pageCursor);",
+                        f"{pad}const {operation.binding} = await $pageQuery.limit($limit + 1);",
+                        f"{pad}let $nextCursor: string | null = null;",
+                        f"{pad}if ({operation.binding}.length > $limit) {{",
+                        f"{pad}  {operation.binding}.pop();",
+                        f"{pad}  const $lastRow = {operation.binding}[$limit - 1];",
+                        f'{pad}  $nextCursor = Buffer.from(JSON.stringify([{", ".join(cursor_cols)}])).toString("base64url");',
+                        f"{pad}}}",
+                    ])
+                    if timestamp_aliases:
+                        deletes = " ".join(f"delete $row.{alias};" for alias in timestamp_aliases)
+                        operation_lines.append(f"{pad}for (const $row of {operation.binding}) {{ {deletes} }}")
+                else:
+                    operation_lines.append(
+                        f"{pad}const {operation.binding} = await {source}{filters}{ordering}.limit({operation.limit});"
+                    )
                 if joins:
                     operation_lines.append(f"{pad}for (const $row of {operation.binding}) {{")
                     operation_lines.append(f"{pad}  const $joined: Record<string, unknown> = Object.create(null);")
@@ -1332,6 +1479,8 @@ def _emit_router_body(
                     body = _ts_expr(operation.value, entity_bindings, enum_names, fabric_names=fabric_names, adts=adts, entity_list_vars=set(entity_list_types))
                     if selected.query_includes:
                         body = f"$project({body})"
+                    if page:
+                        body = f"{{ items: {body}, next_cursor: $nextCursor }}"
                     operation_lines.append(
                         f"{pad}return {{ status: 200, body: {body} }};"
                     )
@@ -1527,7 +1676,7 @@ def _emit_router_body(
     if (pgCode === "23505") return res.status(409).json({ error: "DUPLICATE_RESOURCE" });
     return res.status(500).json({ error: "TRANSACTION_FAILURE" });
   }'''
-    if params:
+    if params or page:
         if p_param is not None:
             non_p_params = ", ".join(param.name for param in contract.params if param.name != p_param)
             if is_query:
@@ -2565,6 +2714,8 @@ def emit_typescript_program(
             bodies.append(_emit_workflow_resume_helper(sys_wfs))
     if not bodies:
         return ""
+    if any("$decodePageCursor(input.cursor" in body for body in bodies):
+        bodies.insert(0, _PAGE_HELPERS)
     if any("$policyEqual(" in body for body in bodies):
         bodies.insert(0, '''import { isDeepStrictEqual } from "node:util";
 const $policyEqual = (left: unknown, right: unknown): boolean => left === right || isDeepStrictEqual(left, right);
