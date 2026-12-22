@@ -126,6 +126,10 @@ def _ts_expr(
             return f"(-{_ts_expr(expr.operand, bindings, enums, name_map, fabric_names, adts, entity_list_vars)})"
         return f"(!{_ts_expr(expr.operand, bindings, enums, name_map, fabric_names, adts, entity_list_vars)})"
     if isinstance(expr, FieldExpr):
+        if name_map and isinstance(expr.target, NameExpr):
+            field_value = name_map.get(f"{expr.target.name}.{expr.field}")
+            if field_value is not None:
+                return field_value
         if expr.field == "isSome":
             inner = _ts_expr(expr.target, bindings, enums, name_map, fabric_names, adts, entity_list_vars)
             return f"({inner} !== null && {inner} !== undefined)"
@@ -149,6 +153,11 @@ def _ts_expr(
             lhs = _ts_expr(expr.left, bindings, enums, name_map, fabric_names, adts)
             rhs = _ts_expr(expr.right, bindings, enums, name_map, fabric_names, adts)
             return f"((!({lhs})) || ({rhs}))"
+        if expr.op in {"==", "!="} and name_map and "$readPolicy" in name_map:
+            lhs = _ts_expr(expr.left, bindings, enums, name_map, fabric_names, adts, entity_list_vars)
+            rhs = _ts_expr(expr.right, bindings, enums, name_map, fabric_names, adts, entity_list_vars)
+            negate = "!" if expr.op == "!=" else ""
+            return f"{negate}$policyEqual({lhs}, {rhs})"
         op = {"==": "===", "!=": "!=="}.get(expr.op, expr.op)
         rendered = (
             f"({_ts_expr(expr.left, bindings, enums, name_map, fabric_names, adts, entity_list_vars)} {op} "
@@ -174,8 +183,12 @@ def _ts_expr(
         inner_bindings = set(bindings)
         if entity_list_vars and isinstance(expr.collection, NameExpr) and expr.collection.name in entity_list_vars:
             inner_bindings.add(expr.var_name)
-        body_js = _ts_expr(expr.body, inner_bindings, enums, name_map, fabric_names, adts, entity_list_vars)
         v = expr.var_name
+        inner_names = {
+            name: value for name, value in (name_map or {}).items()
+            if name != v and not name.startswith(f"{v}.")
+        }
+        body_js = _ts_expr(expr.body, inner_bindings, enums, inner_names, fabric_names, adts, entity_list_vars)
         if _has_fabric_call(expr.body, fabric_names):
             if expr.kind == "forall":
                 update, result = f"if (!({body_js})) return false;", "true"
@@ -199,26 +212,45 @@ def _ts_expr(
             return f"({arr_js}.reduce((_acc: number, {v}: any) => _acc + ({body_js}), 0))"
     if isinstance(expr, MatchExpr):
         subj_js = _ts_expr(expr.expr, bindings, enums, name_map, fabric_names, adts, entity_list_vars)
+        policy_match = bool(name_map and "$readPolicy" in name_map)
         cases: list[str] = []
         for arm in expr.arms:
+            arm_map = dict(name_map or {})
             if isinstance(arm.pattern, WildcardPattern):
-                body_js = _ts_expr(arm.body, bindings, enums, name_map, fabric_names, adts, entity_list_vars)
-                cases.append(f"default: return {body_js};")
+                case = "default"
+                applies = "true"
             elif isinstance(arm.pattern, ConstructorPattern):
                 vname = arm.pattern.name
-                arm_map = dict(name_map or {})
+                case = f'case "{vname}"'
+                applies = f'_m.tag === "{vname}"'
                 if adts:
                     for adt in adts.values():
                         vdef = next((v for v in adt.variants if v.name == vname), None)
                         if vdef is not None:
                             for p_arg, fld in zip(arm.pattern.args, vdef.fields):
                                 if isinstance(p_arg, VarPattern):
+                                    if policy_match:
+                                        arm_map = {
+                                            name: value for name, value in arm_map.items()
+                                            if not name.startswith(f"{p_arg.name}.")
+                                        }
                                     arm_map[p_arg.name] = f"_m.{fld.name}"
                             break
-                body_js = _ts_expr(arm.body, bindings, enums, arm_map, fabric_names, adts, entity_list_vars)
-                cases.append(f'case "{vname}": return {body_js};')
-        switch = f'(_m: any) => {{ switch (_m.tag) {{ {" ".join(cases)} }} }}'
-        if any(_has_fabric_call(arm.body, fabric_names) for arm in expr.arms):
+            else:
+                continue
+            body_js = _ts_expr(arm.body, bindings, enums, arm_map, fabric_names, adts, entity_list_vars)
+            if policy_match:
+                if arm.guard is not None:
+                    guard_js = _ts_expr(arm.guard, bindings, enums, arm_map, fabric_names, adts, entity_list_vars)
+                    applies = f"({applies}) && ({guard_js})"
+                cases.append(f"if ({applies}) return {body_js};")
+            else:
+                cases.append(f"{case}: return {body_js};")
+        if policy_match:
+            switch = f'(_m: any) => {{ {" ".join(cases)} throw new HttpError(500, "INVALID_POLICY_MATCH"); }}'
+        else:
+            switch = f'(_m: any) => {{ switch (_m.tag) {{ {" ".join(cases)} }} }}'
+        if any(_has_fabric_call(arm.body, fabric_names) or (policy_match and _has_fabric_call(arm.guard, fabric_names)) for arm in expr.arms):
             return f"(await (async {switch})({subj_js}))"
         return f"({switch})({subj_js})"
     if isinstance(expr, CallExpr):
@@ -227,7 +259,10 @@ def _ts_expr(
         if expr.function == "Clock.now":
             return (name_map or {}).get("Clock.now", "txNow")
         if expr.function == "str.len" and len(expr.args) == 1:
-            return f"({_ts_expr(expr.args[0], bindings, enums, name_map, fabric_names, adts, entity_list_vars)}).length"
+            text = _ts_expr(expr.args[0], bindings, enums, name_map, fabric_names, adts, entity_list_vars)
+            if name_map and "$readPolicy" in name_map:
+                return f"Array.from({text}).length"
+            return f"({text}).length"
         if expr.function == "str.contains" and len(expr.args) == 2:
             return (
                 f"({_ts_expr(expr.args[0], bindings, enums, name_map, fabric_names, adts, entity_list_vars)})"
@@ -248,11 +283,14 @@ def _ts_expr(
             return f"Math.max({a_js}, {b_js})"
         if expr.function == "distinct" and len(expr.args) >= 2:
             rendered = [_ts_expr(a, bindings, enums, name_map, fabric_names, adts, entity_list_vars) for a in expr.args]
+            policy_compare = bool(name_map and "$readPolicy" in name_map)
             if len(rendered) == 2:
+                if policy_compare:
+                    return f"(!$policyEqual({rendered[0]}, {rendered[1]}))"
                 return f"({rendered[0]} !== {rendered[1]})"
             params_d = ", ".join(f"_d{i}: any" for i in range(len(rendered)))
             checks_d = " && ".join(
-                f"(_d{i} !== _d{j})"
+                (f"!$policyEqual(_d{i}, _d{j})" if policy_compare else f"(_d{i} !== _d{j})")
                 for i in range(len(rendered))
                 for j in range(i + 1, len(rendered))
             )
@@ -552,16 +590,12 @@ def _ts_columns(columns: list[str]) -> str:
 
 def _uses_clock_now(ops: list[Statement]) -> bool:
     def check_expr(e) -> bool:
-        if isinstance(e, CallExpr):
-            if e.function == "Clock.now":
-                return True
-            return any(check_expr(a) for a in e.args)
-        if isinstance(e, BinaryExpr):
-            return check_expr(e.left) or check_expr(e.right)
-        if isinstance(e, UnaryExpr):
-            return check_expr(e.operand)
-        if isinstance(e, FieldExpr):
-            return check_expr(e.target)
+        if isinstance(e, CallExpr) and e.function == "Clock.now":
+            return True
+        if isinstance(e, (list, tuple)):
+            return any(check_expr(item) for item in e)
+        if is_dataclass(e):
+            return any(check_expr(getattr(e, fld.name)) for fld in fields(e) if fld.name != "span")
         return False
 
     for op in ops:
@@ -635,6 +669,8 @@ def _emit_where_filters(
     entity_bindings: set[str],
     value_names: set[str],
     fabric_names: set[str] | None = None,
+    *,
+    table_alias: str = "",
 ) -> list[str]:
     clauses: list[Expression] = []
 
@@ -650,7 +686,7 @@ def _emit_where_filters(
     for clause in clauses:
         if isinstance(clause, FieldExpr) and isinstance(clause.target, FieldExpr):
             if isinstance(clause.target.target, NameExpr) and clause.target.target.name == row_var:
-                col = _col(clause.target.field)
+                col = table_alias + _col(clause.target.field)
                 if clause.field == "isNone":
                     lines.append(f'.whereNull("{col}")')
                     continue
@@ -669,7 +705,7 @@ def _emit_where_filters(
                 and clause.right.target.name == row_var
             )
             if left_is_row and not right_is_row:
-                col = _col(clause.left.field)
+                col = table_alias + _col(clause.left.field)
                 rhs_js = _constructor_value(clause.right, {}, value_names, entity_bindings, fabric_names)
                 if clause.op == "==" and rhs_js == "null":
                     lines.append(f'.whereNull("{col}")')
@@ -681,7 +717,7 @@ def _emit_where_filters(
                 lines.append(f'.where("{col}", "{sql_op}", {rhs_js})')
                 continue
             if right_is_row and not left_is_row:
-                col = _col(clause.right.field)
+                col = table_alias + _col(clause.right.field)
                 lhs_js = _constructor_value(clause.left, {}, value_names, entity_bindings, fabric_names)
                 if clause.op == "==" and lhs_js == "null":
                     lines.append(f'.whereNull("{col}")')
@@ -698,6 +734,58 @@ def _emit_where_filters(
 
 def _contract_result_construct(operations: list[Statement]) -> ConstructStatement | None:
     return next((op for op in operations if isinstance(op, ConstructStatement)), None)
+
+
+def _join_policy_sql(
+    expr: Expression,
+    row_fields: dict[str, str],
+    actor_fields: dict[str, str],
+    alias: str,
+    actor: str,
+    enums: set[str],
+) -> tuple[str, list[str]] | None:
+    """Push scalar policies into ON, leaving other Loom expressions to projection."""
+    if isinstance(expr, LiteralExpr):
+        if expr.value is None:
+            return "NULL", []
+        if isinstance(expr.value, bool):
+            return ("TRUE" if expr.value else "FALSE"), []
+        if isinstance(expr.value, str):
+            return '?::text COLLATE "C"', [json.dumps(expr.value)]
+        if isinstance(expr.value, int) and -(2**31) <= expr.value < 2**31:
+            return "?::integer", [str(expr.value)]
+    if isinstance(expr, NameExpr) and expr.name in enums and expr.name not in {"actor", "row"}:
+        return '?::text COLLATE "C"', [json.dumps(expr.name)]
+    if isinstance(expr, FieldExpr) and isinstance(expr.target, NameExpr):
+        owner = expr.target.name
+        declared = (row_fields if owner == "row" else actor_fields if owner == "actor" else {}).get(expr.field, "")
+        type_name = _unwrap_optional(declared) or declared
+        if type_name.startswith("Ref<"):
+            type_name = "UUID"
+        pg_type = {
+            "String": "text", "Email": "text", "Enum": "text", "UUID": "text",
+            "Bool": "boolean", "Int": "integer",
+        }.get(type_name)
+        if pg_type:
+            cast = '::text COLLATE "C"' if pg_type == "text" else f"::{pg_type}"
+            if owner == "row":
+                return f"??{cast}", [json.dumps(f"{alias}.{_col(expr.field)}")]
+            return f"?{cast}", [f"({actor}.{expr.field} ?? null)"]
+    if isinstance(expr, BinaryExpr):
+        sql_op = {
+            "&&": "AND", "||": "OR", "==": "IS NOT DISTINCT FROM", "!=": "IS DISTINCT FROM",
+            ">": ">", "<": "<", ">=": ">=", "<=": "<=",
+        }.get(expr.op)
+        if sql_op:
+            left = _join_policy_sql(expr.left, row_fields, actor_fields, alias, actor, enums)
+            right = _join_policy_sql(expr.right, row_fields, actor_fields, alias, actor, enums)
+            if left is not None and right is not None:
+                return f"({left[0]} {sql_op} {right[0]})", [*left[1], *right[1]]
+    if isinstance(expr, UnaryExpr) and expr.op == "!":
+        operand = _join_policy_sql(expr.operand, row_fields, actor_fields, alias, actor, enums)
+        if operand is not None:
+            return f"(NOT {operand[0]})", operand[1]
+    return None
 
 
 def _emit_router_body(
@@ -869,8 +957,20 @@ def _emit_router_body(
 
     pending_mutations: dict[str, list[AssignmentStatement]] = {}
     operation_lines: list[str] = []
-    if _uses_clock_now(selected.operations):
+    include_policies = [
+        policy for joins in selected.query_includes.values() for join in joins for policy in join.policies
+    ]
+    if _uses_clock_now([*selected.operations, *(ReturnStatement(p.expression) for p in include_policies)]):
         operation_lines.append("    const txNow = Date.now();")
+    if selected.query_includes:
+        operation_lines.extend([
+            "    const $includes = new WeakMap<object, Record<string, unknown>>();",
+            "    const $projectRow = (row: any) => {",
+            "      const included = $includes.get(row);",
+            "      return included === undefined ? row : { ...row, included };",
+            "    };",
+            "    const $project = (value: any) => Array.isArray(value) ? value.map($projectRow) : $projectRow(value);",
+        ])
     result_construct = _contract_result_construct(selected.operations)
     result_binding = result_construct.binding if result_construct is not None else None
     def _render(e) -> str:
@@ -1112,6 +1212,8 @@ def _emit_router_body(
                     )
                     operation_lines.append(f"{pad}_seenMutPk_{_ltbl}.add({_lpk});")
             elif isinstance(operation, WhereStatement):
+                joins = selected.query_includes.get(operation.binding, [])
+                table = _table(operation.entity)
                 filters = "".join(
                     _emit_where_filters(
                         operation.predicate,
@@ -1119,11 +1221,95 @@ def _emit_router_body(
                         entity_bindings,
                         value_names,
                         fabric_names,
+                        table_alias="$base." if joins else "",
                     )
                 )
+                source = f'trx("{table}")'
+                join_projections = []
+                if joins:
+                    source = f'trx({{ $base: "{table}" }}).select("$base.*")'
+                    for index, join in enumerate(joins):
+                        table_alias = f"$join{index}"
+                        target = next(entity for entity in system.entities if entity.name == join.target)
+                        on = []
+                        projection_policies = []
+                        field_values: dict[str, str] = {}
+                        actor_value = ""
+                        if join.policies:
+                            assert selected.principal_param is not None
+                            actor_name, principal_type = selected.principal_param
+                            actor_fields = {fld.name: fld.type_name for fld in principals[principal_type].fields}
+                            row_fields = {fld.name: fld.type_name for fld in target.fields}
+                            field_values = {
+                                **{f"actor.{name}": f"actor.{name}" for name in actor_fields},
+                                **{f"row.{name}": f"row.{_col(name)}" for name in row_fields},
+                                "actor": "actor",
+                                "$readPolicy": "",
+                            }
+                            for pol in join.policies:
+                                sql = _join_policy_sql(pol.expression, row_fields, actor_fields, table_alias, actor_name, enum_names)
+                                if sql is None:
+                                    projection_policies.append(pol)
+                                else:
+                                    on.append(f".andOn(trx.raw({json.dumps(sql[0])}, [{', '.join(sql[1])}]))")
+                            if projection_policies:
+                                props = []
+                                for name, type_name in actor_fields.items():
+                                    value = f"{actor_name}.{name}"
+                                    if _unwrap_optional(type_name) is not None:
+                                        value += " ?? null"
+                                    props.append(f'["{name}"]: {value}')
+                                actor_value = "{ " + ", ".join(props) + " }"
+                        fk = f'"$base.{_col(join.field)}", "{table_alias}.id"'
+                        join_table = f'{{ {table_alias}: "{_table(join.target)}" }}'
+                        if on:
+                            source += f".leftJoin({join_table}, function (this: any) {{ this.on({fk}){''.join(on)}; }})"
+                        else:
+                            source += f".leftJoin({join_table}, {fk})"
+                        cols = [(_col(fld.name), f"$joined{index}_{pos}") for pos, fld in enumerate(target.fields)]
+                        join_projections.append((cols, projection_policies, field_values, actor_value))
+                        aliases = ", ".join(f'{alias}: "{table_alias}.{col}"' for col, alias in cols)
+                        source += f".select({{ {aliases} }})"
                 operation_lines.append(
-                    f'{pad}const {operation.binding} = await trx("{_table(operation.entity)}"){filters}.limit({operation.limit});'
+                    f"{pad}const {operation.binding} = await {source}{filters}.limit({operation.limit});"
                 )
+                if joins:
+                    operation_lines.append(f"{pad}for (const $row of {operation.binding}) {{")
+                    operation_lines.append(f"{pad}  const $joined: Record<string, unknown> = Object.create(null);")
+                    for index, (join, projection) in enumerate(zip(joins, join_projections)):
+                        cols, projection_policies, field_values, actor_value = projection
+                        target_var = f"$target{index}"
+                        mapped = ", ".join(f'["{col}"]: $row.{alias}' for col, alias in cols)
+                        operation_lines.append(f"{pad}  const {target_var} = {{ {mapped} }};")
+                        for _, alias in cols:
+                            operation_lines.append(f"{pad}  delete $row.{alias};")
+                        prop = f'$joined["{join.field}"]'
+                        operation_lines.append(f"{pad}  {prop} = null;")
+                        operation_lines.append(f"{pad}  if ({target_var}.id != null) {{")
+                        for fn_name, cmap in (
+                            ("readMoney", money_columns),
+                            ("readQuantity", quantity_columns),
+                            ("readTimestamp", timestamp_columns),
+                            ("readJson", json_columns),
+                        ):
+                            if cols_to_read := cmap.get(join.target):
+                                operation_lines.append(
+                                    f"{pad}    {fn_name}({target_var}, {_ts_columns(cols_to_read)});"
+                                )
+                        if projection_policies:
+                            conditions = " && ".join(
+                                f"({_ts_expr(pol.expression, {'row'}, enum_names, field_values, fabric_names, adts)} === true)"
+                                for pol in projection_policies
+                            )
+                            operation_lines.append(
+                                f"{pad}    if (await (async (row: any, actor: any) => {conditions})"
+                                f"({target_var}, {actor_value})) {prop} = {target_var};"
+                            )
+                        else:
+                            operation_lines.append(f"{pad}    {prop} = {target_var};")
+                        operation_lines.append(f"{pad}  }}")
+                    operation_lines.append(f"{pad}  $includes.set($row, $joined);")
+                    operation_lines.append(f"{pad}}}")
                 ent_cols_ops: list[str] = []
                 for fn_name, cmap in (
                     ("readMoney", money_columns),
@@ -1143,8 +1329,11 @@ def _emit_router_body(
                 entity_list_types[operation.binding] = operation.entity
             elif isinstance(operation, ReturnStatement):
                 if is_query:
+                    body = _ts_expr(operation.value, entity_bindings, enum_names, fabric_names=fabric_names, adts=adts, entity_list_vars=set(entity_list_types))
+                    if selected.query_includes:
+                        body = f"$project({body})"
                     operation_lines.append(
-                        f"{pad}return {{ status: 200, body: {_ts_expr(operation.value, entity_bindings, enum_names, fabric_names=fabric_names, adts=adts, entity_list_vars=set(entity_list_types))} }};"
+                        f"{pad}return {{ status: 200, body: {body} }};"
                     )
                 else:
                     result_binding = f"_ret_{contract.name}"
@@ -2376,6 +2565,10 @@ def emit_typescript_program(
             bodies.append(_emit_workflow_resume_helper(sys_wfs))
     if not bodies:
         return ""
+    if any("$policyEqual(" in body for body in bodies):
+        bodies.insert(0, '''import { isDeepStrictEqual } from "node:util";
+const $policyEqual = (left: unknown, right: unknown): boolean => left === right || isDeepStrictEqual(left, right);
+''')
     return TS_MODULE_PREAMBLE + "\n" + "\n".join(bodies)
 
 

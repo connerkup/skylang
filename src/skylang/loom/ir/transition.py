@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -24,6 +24,7 @@ from skylang.loom.ast.nodes import (
     MatchExpr,
     NameExpr,
     OutcomeStatement,
+    PolicyDecl,
     PrincipalDecl,
     WhileStatement,
     Program,
@@ -104,6 +105,13 @@ class ResourceAccess:
     field: str = ""
 
 
+@dataclass(frozen=True)
+class QueryInclude:
+    field: str
+    target: str
+    policies: tuple[PolicyDecl, ...]
+
+
 @dataclass
 class Transition:
     system: str
@@ -129,6 +137,7 @@ class Transition:
     return_type: str = ""
     ensures_exprs: List[Expression] = field(default_factory=list)
     param_type_args: Dict[str, List[str]] = field(default_factory=dict)
+    query_includes: Dict[str, List[QueryInclude]] = field(default_factory=dict)
 
 
 @dataclass
@@ -356,7 +365,7 @@ def inline_defs_in_program(program: Program) -> None:
                         )
                     )
                 elif isinstance(s, WhereStatement):
-                    out.append(WhereStatement(binding=s.binding, store=s.store, entity=s.entity, row_var=s.row_var, predicate=_rewrite_expr(s.predicate), limit=s.limit, span=s.span))
+                    out.append(replace(s, predicate=_rewrite_expr(s.predicate)))
                 else:
                     out.append(s)
             return out
@@ -1096,6 +1105,50 @@ def _lower_system_execs(system: System, *, is_query: bool) -> List[Transition]:
                         raise TransitionLoweringError(
                             f"{contract.name}: where limit {operation.limit} must be in 1..32"
                         )
+                    if operation.includes:
+                        if not is_query:
+                            raise TransitionLoweringError(
+                                f"{contract.name}: Db.where include requires a query; "
+                                "hint: move the joined read into a query declaration"
+                            )
+                        fields = {declared.name: declared.type_name for declared in entity.fields}
+                        if {"included", "Included"} & fields.keys():
+                            raise TransitionLoweringError(
+                                f"{contract.name}: {entity.name} has a field that conflicts with the included response property; "
+                                "hint: rename the included field on the entity"
+                            )
+                        joins = []
+                        for name in dict.fromkeys(operation.includes):
+                            declared_type = fields.get(name, "")
+                            target = _unwrap_ref(_unwrap_optional(declared_type) or declared_type)
+                            if target is None or target not in entities:
+                                reason = "is unknown" if name not in fields else "is not an FK"
+                                raise TransitionLoweringError(
+                                    f"{contract.name}: include field {entity.name}.{name} {reason}; "
+                                    f"hint: use a declared ref<Target> field on {entity.name} in include: [field]"
+                                )
+                            policies = tuple(
+                                pol for pol in system.policies
+                                if pol.entity == target and pol.field_name is None and pol.action in (None, "read")
+                            )
+                            if policies and transition.principal_param is None:
+                                raise TransitionLoweringError(
+                                    f"{contract.name}: including {target} requires a principal parameter; "
+                                    f"hint: add a principal parameter to {contract.name} to evaluate {target} read policies"
+                                )
+                            if policies:
+                                _, principal_type = transition.principal_param
+                                for pol in policies:
+                                    policy_type = _expression_type(
+                                        pol.expression, {"actor": principal_type, "row": target}, {},
+                                        entities, enum_values, records, forge_sigs, principals, refinements, adts,
+                                    )
+                                    if policy_type != "Bool":
+                                        raise TransitionLoweringError(
+                                            f"{contract.name}: read policy {pol.name} must be Bool, got {policy_type}"
+                                        )
+                            joins.append(QueryInclude(name, target, policies))
+                        transition.query_includes[operation.binding] = joins
                     pred_scope = dict(scope)
                     pred_scope[operation.row_var] = operation.entity
                     pred_type = _expression_type(

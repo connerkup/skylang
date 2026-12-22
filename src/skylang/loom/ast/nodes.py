@@ -358,6 +358,7 @@ class WhereStatement:
     predicate: Expression
     limit: int
     span: Optional[SourceSpan] = _span_field()
+    includes: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

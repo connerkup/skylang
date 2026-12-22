@@ -226,7 +226,9 @@ statement: lookup_stmt
          | return_stmt
          | let_stmt
 
-where_stmt: IDENT "=" IDENT ".where" "(" IDENT "," IDENT "=>" expression "," "limit" ":" NUMBER ")"
+where_stmt: IDENT "=" IDENT ".where" "(" IDENT "," IDENT "=>" expression "," "limit" ":" NUMBER ["," "include" ":" where_includes] ")"
+where_includes: "[" [where_include ("," where_include)*] "]"
+where_include: dotted_name [":" where_includes | where_includes]
 return_stmt: "return" expression
 
 block: "{" statement* "}"
