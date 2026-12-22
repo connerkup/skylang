@@ -18,11 +18,13 @@ from skylang.loom.ast.nodes import (
     System,
     WhileStatement,
 )
+from skylang.loom.emitters.sql import _col
 from skylang.loom.ir.transition import (
     TransitionProgram,
     _unwrap_list,
     _unwrap_map,
     _unwrap_optional,
+    _unwrap_page,
     lower_system,
 )
 
@@ -228,6 +230,32 @@ def emit_openapi_system(
                 },
             }
         }
+        if page := _unwrap_page(query.return_type):
+            entity, bound = page
+            entry = next(e for e in system.entities if e.name == entity)
+            get = paths[path]["get"]
+            get["parameters"] = [
+                {"name": "cursor", "in": "query", "schema": {"type": "string"}},
+                {"name": "limit", "in": "query", "schema": {"type": "integer"},
+                 "description": f"Requested page size, clamped to 1 through {bound}"},
+            ]
+            get["responses"]["200"]["content"] = {
+                "application/json": {"schema": {
+                    "type": "object",
+                    "required": ["items", "next_cursor"],
+                    "properties": {
+                        "items": {"type": "array", "maxItems": bound, "items": {
+                            "type": "object",
+                            "properties": {
+                                _col(f.name): _openapi_type(f.type_name, record_names, refinements, adt_names)
+                                for f in entry.fields
+                            },
+                        }},
+                        "next_cursor": {"type": "string", "nullable": True},
+                    },
+                }},
+            }
+            get["responses"]["400"]["description"] = "Validation error, including INVALID_CURSOR"
 
     doc: dict[str, Any] = {
         "openapi": "3.0.3",

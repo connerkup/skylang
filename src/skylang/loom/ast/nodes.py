@@ -356,9 +356,10 @@ class WhereStatement:
     entity: str
     row_var: str
     predicate: Expression
-    limit: int
+    limit: Optional[int]
     span: Optional[SourceSpan] = _span_field()
     includes: tuple[str, ...] = ()
+    order_by: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)

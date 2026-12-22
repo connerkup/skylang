@@ -1005,8 +1005,15 @@ def resolve_system(system: System, *, source_dir: Optional[Path] = None) -> Reso
         return has_return
 
     for query in getattr(system, "queries", []):
+        is_page = query.return_type.startswith("Page<")
         seen_q_params: set[str] = set()
         for param in query.params:
+            if is_page and param.name in {"cursor", "limit"}:
+                raise ResolutionError(
+                    f"Page query {query.name} reserves {param.name!r} for pagination input",
+                    code="LXR005",
+                    span=param.span or query.span,
+                )
             _validate_type_ref(
                 param.type_name,
                 param.type_args,
@@ -1022,19 +1029,28 @@ def resolve_system(system: System, *, source_dir: Optional[Path] = None) -> Reso
                 )
             seen_q_params.add(param.name)
         ret_args: List[str] = []
-        if query.return_type.startswith("List<") and query.return_type.endswith(">"):
+        if is_page:
+            entity, bound = query.return_type[5:-1].split(",", 1)
+            if entity not in resolved.entities or not bound.isdecimal() or not 1 <= int(bound) <= MAX_BOUNDED_LIST_LEN:
+                raise ResolutionError(
+                    f"Page<E, N> requires a declared entity and an integer bound in 1..{MAX_BOUNDED_LIST_LEN}",
+                    code="LXR004",
+                    span=query.span,
+                )
+        elif query.return_type.startswith("List<") and query.return_type.endswith(">"):
             inner = query.return_type[5:-1]
             if "," in inner:
                 e_part, b_part = inner.split(",", 1)
                 ret_args = [e_part.strip(), b_part.strip()]
-        _validate_type_ref(
-            query.return_type,
-            ret_args,
-            resolved,
-            span=query.span,
-            allow_collection=True,
-            allow_entity_list=True,
-        )
+        if not is_page:
+            _validate_type_ref(
+                query.return_type,
+                ret_args,
+                resolved,
+                span=query.span,
+                allow_collection=True,
+                allow_entity_list=True,
+            )
         if not _check_query_stmts(query.body):
             raise ResolutionError(
                 f"query {query.name} must contain a return statement",

@@ -1349,7 +1349,7 @@ def _verify_program_impl(
                         guard if guard is not None else z3.BoolVal(True)
                     )
                 elif isinstance(operation, WhereStatement):
-                    list_type = f"List<{operation.entity},{operation.limit}>"
+                    list_type = transition.local_types[operation.binding]
                     w_val, _w_free, w_prems = symbolic_alloc(
                         f"where_{operation.binding}",
                         list_type,
@@ -1561,10 +1561,14 @@ def _verify_program_impl(
                     if opt_inner is not None:
                         val = coerce_optional(val, opt_inner)
                     if transition.is_query and transition.return_type:
+                        return_type = (
+                            transition.local_types[transition.query_page_binding]
+                            if transition.query_page_binding else transition.return_type
+                        )
                         require_range(
                             val,
-                            transition.return_type,
-                            f"return value stays inside {transition.return_type}",
+                            return_type,
+                            f"return value stays inside {return_type}",
                             guard=eff_guard,
                         )
                         if (
@@ -1789,10 +1793,13 @@ def _verify_program_impl(
 
             exec_smt_block(transition.operations, names, live_types, fields, None)
             if transition.is_query and ret_state["value"] is not None:
-                names["result"] = ret_state["value"]
+                result = ret_state["value"]
+                if transition.query_page_binding:
+                    result = {"items": result}
+                names["result"] = result
                 live_types["result"] = transition.return_type
-                if isinstance(ret_state["value"], dict):
-                    fields["result"] = ret_state["value"]
+                if isinstance(result, dict):
+                    fields["result"] = result
 
             # Universal co-mutation non-aliasing premise: matches the emitted runtime's
             # HTTP 409 ALIASED_ROW_MUTATION check across all same-entity lookup bindings.

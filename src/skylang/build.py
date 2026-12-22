@@ -30,7 +30,7 @@ from skylang.loom.emitters.typescript import (
     _ts_expr,
     _ts_type,
 )
-from skylang.loom.ir.transition import _unwrap_list, _unwrap_optional, lower_system
+from skylang.loom.ir.transition import _unwrap_list, _unwrap_optional, _unwrap_page, lower_system
 from skylang.project import compile_project
 
 
@@ -906,6 +906,8 @@ def _emit_client_ts(system: Any, transitions_prog: Any) -> str:
                 fields_lines.append(f"  {param.name}?: {_ts_type(opt_inner, refinements)} | null;")
             else:
                 fields_lines.append(f"  {param.name}: {_ts_type(param.type_name, refinements)};")
+        if is_query and _unwrap_page(op.return_type):
+            fields_lines.extend(["  cursor?: string | null;", "  limit?: number;"])
         iface_body = "\n".join(fields_lines)
         type_defs.append(f"export interface {iface_name} {{\n{iface_body}\n}}")
         if p_param:
@@ -925,6 +927,8 @@ def _emit_client_ts(system: Any, transitions_prog: Any) -> str:
                 fields.update((join.field, join.target) for join in joins)
 
             def response_type(type_name: str) -> str:
+                if page := _unwrap_page(type_name):
+                    return f"{{ items: Array<{response_type(page[0])}>; next_cursor: string | null }}"
                 if inner := _unwrap_optional(type_name):
                     return f"{response_type(inner)} | null"
                 if list_info := _unwrap_list(type_name):

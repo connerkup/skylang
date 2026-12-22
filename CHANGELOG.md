@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Loom queries can order indexed fields with `Db.where(..., order_by: [field asc, id desc])`, ending with a unique, non-null field. A `Page<Entity, N>` query returns `items` and an opaque `next_cursor`. Pass that value as `cursor` to continue, and use `limit` to request between 1 and N items per page. Invalid cursors return HTTP 400 `INVALID_CURSOR` (#96).
 - Loom queries support depth-one FK joins with `Db.where(..., limit: N, include: [field])`. The original FK stays on the base row, and `included.field` contains the joined row or `null` when it is missing or any target read policy denies access (#95).
 
 - Run headless UIVerify Stage 1 React trials with `python -m benchmarks.uiverify.run_uiverify stage1`. The runner scores agent or mock submissions against the full oracle and writes trial results and a Markdown summary (#94).

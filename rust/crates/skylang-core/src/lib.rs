@@ -378,8 +378,8 @@ system Shop:
   policy owner_only on Order.status: actor.id == row.id
   relation same_org on Order(id -> Order):
     row.id == id.id
-  query Open(limit: Int) -> List<Order, 16>:
-    rows = Db.where(Order, row => row.status == Open, limit: 16, include: [owner])
+  query Open() -> Page<Order, 16>:
+    rows = Db.where(Order, row => row.status == Open, order_by: [id desc], include: [owner])
     return rows
 
 transition V1toV2(from: Shop, to: Shop):

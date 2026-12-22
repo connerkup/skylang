@@ -88,7 +88,9 @@ principal_decl: "principal" IDENT "{" field_decl* "}"
 policy_decl: "policy" IDENT (ON_POLICY_ACTION | "on") IDENT ["." IDENT] ":" expression
 relation_decl: "relation" IDENT (ON_SCOPE | "on") IDENT "(" relation_binding ("," relation_binding)* ")" ":" expression
 relation_binding: IDENT "->" IDENT
-query_decl: "query" IDENT "(" [param ("," param)*] ")" "->" type_ref query_meta* "{" statement* "}"
+query_decl: "query" IDENT "(" [param ("," param)*] ")" "->" query_type query_meta* "{" statement* "}"
+?query_type: type_ref | _PAGE_TYPE "<" IDENT "," NUMBER ">" -> type_page
+_PAGE_TYPE.2: /Page(?=\s*<)/
 query_meta: "ensures" expression -> query_ensures
 
 forge_joint_decl: "forge" IDENT "from" STRING "{" forge_fn_sig* "}"
@@ -226,7 +228,12 @@ statement: lookup_stmt
          | return_stmt
          | let_stmt
 
-where_stmt: IDENT "=" IDENT ".where" "(" IDENT "," IDENT "=>" expression "," "limit" ":" NUMBER ["," "include" ":" where_includes] ")"
+where_stmt: IDENT "=" IDENT ".where" "(" IDENT "," IDENT "=>" expression ("," where_option)* ")"
+where_option: "limit" ":" NUMBER -> where_limit
+            | "include" ":" where_includes -> where_include_option
+            | "order_by" ":" "[" where_order_key ("," where_order_key)* "]" -> where_order_by
+where_order_key: IDENT ORDER_DIRECTION
+ORDER_DIRECTION: "asc" | "desc"
 where_includes: "[" [where_include ("," where_include)*] "]"
 where_include: dotted_name [":" where_includes | where_includes]
 return_stmt: "return" expression

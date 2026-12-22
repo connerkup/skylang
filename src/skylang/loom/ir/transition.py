@@ -138,6 +138,7 @@ class Transition:
     ensures_exprs: List[Expression] = field(default_factory=list)
     param_type_args: Dict[str, List[str]] = field(default_factory=dict)
     query_includes: Dict[str, List[QueryInclude]] = field(default_factory=dict)
+    query_page_binding: str | None = None
 
 
 @dataclass
@@ -191,6 +192,13 @@ def _unwrap_list(type_name: str) -> tuple[str, int] | None:
         inner = type_name[len("List<") : -1]
         elem, bound_str = inner.split(",", 1)
         return elem.strip(), int(bound_str.strip())
+    return None
+
+
+def _unwrap_page(type_name: str) -> tuple[str, int] | None:
+    if type_name.startswith("Page<") and type_name.endswith(">"):
+        entity, bound = type_name[5:-1].split(",", 1)
+        return entity, int(bound)
     return None
 
 
@@ -492,6 +500,8 @@ def _expression_type(
             raise TransitionLoweringError(
                 f"unknown List field {expr.field!r} on {target_t}"
             )
+        if expr.field == "items" and (page := _unwrap_page(target_t)):
+            return f"List<{page[0]},{page[1]}>"
         if records and target_t in records:
             field_decl = next(
                 (item for item in records[target_t].fields if item.name == expr.field),
@@ -986,6 +996,52 @@ def _collect_expr_names(expr: Expression) -> set[str]:
     return set()
 
 
+def _check_order_by(operation: WhereStatement, entity: Entity, refinements: dict, *, paged: bool) -> None:
+    fields = {declared.name: declared for declared in entity.fields}
+    indexes = [idx.fields for idx in entity.indexes]
+    indexes.extend(uq.fields for uq in entity.uniques if uq.where is None)
+    indexed = {name for index in indexes for name in index} | {"id"}
+    for name, _ in operation.order_by:
+        if name not in fields:
+            raise TransitionLoweringError(
+                f"order_by field {entity.name}.{name} is unknown; "
+                f"hint: use a declared indexed field on {entity.name} in order_by"
+            )
+        if name not in indexed:
+            raise TransitionLoweringError(
+                f"order_by field {entity.name}.{name} is not indexed; "
+                f"hint: declare index({name}) on {entity.name} or order by an indexed field"
+            )
+        if paged:
+            declared = fields[name].type_name
+            base = _resolve_base_type(_unwrap_optional(declared) or declared, refinements)
+            if base not in {"Int", "Quantity", "Currency", "Bool", "Timestamp", "UUID", "String", "Email", "Enum"} and not _unwrap_ref(base):
+                raise TransitionLoweringError(
+                    f"order_by field {entity.name}.{name} cannot be encoded as a cursor key; "
+                    "hint: use an indexed scalar field"
+                )
+    last = operation.order_by[-1][0]
+    if last != "id" and (
+        _unwrap_optional(fields[last].type_name) is not None
+        or not any(uq.fields == [last] and uq.where is None for uq in entity.uniques)
+    ):
+        raise TransitionLoweringError(
+            f"last order_by field {entity.name}.{last} must be unique and non-null; "
+            "hint: append the primary key (id asc) or use a non-optional field with an unconditional single-field unique constraint"
+        )
+
+
+def _return_values(ops: List[Statement]):
+    for op in ops:
+        if isinstance(op, ReturnStatement):
+            yield op.value
+        elif isinstance(op, IfStatement):
+            yield from _return_values(op.then_body)
+            yield from _return_values(op.else_body)
+        elif isinstance(op, (ForStatement, WhileStatement)):
+            yield from _return_values(op.body)
+
+
 def _lower_system_execs(system: System, *, is_query: bool) -> List[Transition]:
     entities = {entity.name: entity for entity in system.entities}
     records = {record.name: record for record in getattr(system, "records", [])}
@@ -1026,6 +1082,19 @@ def _lower_system_execs(system: System, *, is_query: bool) -> List[Transition]:
             ensures_exprs=list(getattr(contract, "ensures", [])),
             param_type_args={param.name: list(param.type_args) for param in contract.params if param.type_args},
         )
+        page = _unwrap_page(transition.return_type)
+        if page:
+            returned = {value.name if isinstance(value, NameExpr) else None for value in _return_values(contract.body)}
+            page_read = next((
+                op for op in contract.body
+                if isinstance(op, WhereStatement) and op.entity == page[0] and returned == {op.binding}
+            ), None)
+            if not page_read or not page_read.order_by:
+                raise TransitionLoweringError(
+                    f"{contract.name}: {transition.return_type} must return one ordered Db.where binding; "
+                    f"hint: read {page[0]} with order_by: [id asc] and return that binding on every path"
+                )
+            transition.query_page_binding = page_read.binding
         dirty: set[str] = set()
         saved: set[str] = set()
         emitted_effects: set[str] = set()
@@ -1101,10 +1170,22 @@ def _lower_system_execs(system: System, *, is_query: bool) -> List[Transition]:
                         raise TransitionLoweringError(
                             f"{contract.name}: duplicate binding {operation.binding}"
                         )
-                    if operation.limit < 1 or operation.limit > 32:
+                    paged = operation.binding == transition.query_page_binding
+                    if operation.limit is None and not paged:
+                        raise TransitionLoweringError(
+                            f"{contract.name}: Db.where requires a limit; hint: add limit: N in 1..32"
+                        )
+                    if operation.limit is not None and not 1 <= operation.limit <= 32:
                         raise TransitionLoweringError(
                             f"{contract.name}: where limit {operation.limit} must be in 1..32"
                         )
+                    if operation.order_by:
+                        if not is_query:
+                            raise TransitionLoweringError(
+                                f"{contract.name}: Db.where order_by requires a query; "
+                                "hint: move the ordered read into a query declaration"
+                            )
+                        _check_order_by(operation, entity, refinements, paged=paged)
                     if operation.includes:
                         if not is_query:
                             raise TransitionLoweringError(
@@ -1165,7 +1246,8 @@ def _lower_system_execs(system: System, *, is_query: bool) -> List[Transition]:
                         raise TransitionLoweringError(
                             f"{contract.name}: where predicate must be Bool, got {pred_type}"
                         )
-                    list_type = f"List<{operation.entity},{operation.limit}>"
+                    bound = page[1] if paged else operation.limit
+                    list_type = f"List<{operation.entity},{bound}>"
                     scope[operation.binding] = list_type
                     locals_set.add(operation.binding)
                     transition.local_types[operation.binding] = list_type
@@ -1187,6 +1269,8 @@ def _lower_system_execs(system: System, *, is_query: bool) -> List[Transition]:
                         forge_sigs,
                         principals,
                     )
+                    if page:
+                        continue  # The returned read binding was checked above.
                     ret_w = _widen_zero(operation.value, ret_val_t, transition.return_type)
                     if not _compatible(transition.return_type, ret_w, operation.value):
                         raise TransitionLoweringError(

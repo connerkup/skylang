@@ -830,7 +830,7 @@ impl Cursor {
             } else if self.at_ident("def") {
                 sys.defs.push(self.parse_def()?);
             } else if self.at_ident("query") {
-                // The balanced skip also accepts `Db.where(..., include: [field])`.
+                // The balanced skip accepts Page<E, N> and Db.where option lists.
                 // Query verification, including read policies, is Python-only.
                 let tok = self.next();
                 let (qname, _) = self.expect_ident()?;
