@@ -1,5 +1,7 @@
 """Compiler coverage for policy-checked Loom aggregates."""
 
+import json
+
 import pytest
 
 from skylang.loom.compile import compile_source
@@ -62,6 +64,35 @@ def test_currency_aggregates_use_exact_minor_units():
     result = _compile(source)
     assert not result.halted, result.diagnostics
     assert "coalesce(sum((?? * 100)::bigint), 0)::text" in result.emissions["typescript"]
+
+
+def test_openapi_describes_aggregate_responses_and_overflow():
+    source = AGGREGATE_SPEC.replace("category: String", "category: Bool")
+    result = _compile(source.replace("key: String", "key: Bool"))
+    assert not result.halted, result.diagnostics
+    spec = json.loads(result.emissions["openapi"])
+    schemas = spec["components"]["schemas"]
+    for method, schema in {
+        "Count": {"type": "integer"},
+        "Sum": {"type": "integer", "format": "int64"},
+        "Min": {"type": "integer", "format": "int64", "nullable": True},
+        "Max": {"type": "integer", "format": "int64", "nullable": True},
+        "Group": {"type": "array", "maxItems": 2, "items": {"$ref": "#/components/schemas/Totals"}},
+    }.items():
+        name = f"{method}Entries"
+        endpoint = spec["paths"][f"/{name.lower()}"]["get"]
+        assert endpoint["parameters"] == []
+        response = endpoint["responses"]["200"]["content"]["application/json"]["schema"]
+        assert response == {"$ref": f"#/components/schemas/{name}.Response"}
+        assert schemas[f"{name}.Response"] == schema
+        errors = endpoint["responses"]["400"]["content"]["application/json"]["examples"]
+        assert errors == {"AGGREGATE_OVERFLOW": {"value": {"error": "AGGREGATE_OVERFLOW"}}}
+    assert schemas["Totals"]["required"] == ["key", "count", "sum"]
+    assert schemas["Totals"]["properties"] == {
+        "key": {"type": "boolean"},
+        "count": {"type": "integer"},
+        "sum": {"type": "integer", "format": "int64"},
+    }
 
 
 @pytest.mark.parametrize(

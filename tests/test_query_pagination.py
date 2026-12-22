@@ -53,7 +53,10 @@ def test_invalid_order_keys_have_repair_hints(index, order, message, hint):
 
 def test_page_emits_order_lookahead_and_typed_client(tmp_path):
     src = tmp_path / "main.lx"
-    src.write_text(PAGE_SPEC, encoding="utf-8")
+    src.write_text(
+        PAGE_SPEC.replace("requester: User", "requester: User, entryId: UUID, label: Optional<String>"),
+        encoding="utf-8",
+    )
     out = tmp_path / "dist"
     result = build_project(src, out, use_cache=False)
     assert not result.halted, result.diagnostics
@@ -62,12 +65,26 @@ def test_page_emits_order_lookahead_and_typed_client(tmp_path):
     assert '$pageQuery.limit($limit + 1)' in runtime
     assert 'return { status: 200, body: { items: rows, next_cursor: $nextCursor } }' in runtime
     client = (out / "client.ts").read_text(encoding="utf-8")
-    assert "cursor?: string | null;" in client and "limit?: number;" in client
+    assert "cursor?: string;" in client and "limit?: number;" in client
     assert "Promise<{ items: Array<Entry>; next_cursor: string | null }>" in client
-    endpoint = json.loads((out / "openapi.json").read_text(encoding="utf-8"))["paths"]["/listentries"]["get"]
-    assert [param["name"] for param in endpoint["parameters"]] == ["cursor", "limit"]
-    schema = endpoint["responses"]["200"]["content"]["application/json"]["schema"]
-    assert schema["properties"]["items"]["maxItems"] == 3
+    spec = json.loads((out / "openapi.json").read_text(encoding="utf-8"))
+    endpoint = spec["paths"]["/listentries"]["get"]
+    assert [(param["name"], param["required"], param["schema"]["type"]) for param in endpoint["parameters"]] == [
+        ("entryId", True, "string"), ("label", False, "string"),
+        ("cursor", False, "string"), ("limit", False, "integer"),
+    ]
+    response = endpoint["responses"]["200"]["content"]["application/json"]["schema"]
+    assert response == {"$ref": "#/components/schemas/ListEntries.Response"}
+    schemas = spec["components"]["schemas"]
+    page = schemas["ListEntries.Response"]
+    assert page["required"] == ["items", "next_cursor"]
+    assert page["properties"] == {
+        "items": {"type": "array", "maxItems": 3, "items": {"$ref": "#/components/schemas/Entry"}},
+        "next_cursor": {"type": "string", "nullable": True},
+    }
+    assert schemas["Entry"]["properties"]["posted_at"] == {"type": "integer", "format": "int64"}
+    errors = endpoint["responses"]["400"]["content"]["application/json"]["examples"]
+    assert errors == {"INVALID_CURSOR": {"value": {"error": "INVALID_CURSOR"}}}
 
 
 def test_ordered_list_accepts_unique_key_without_pagination():
@@ -83,12 +100,19 @@ def test_ordered_list_accepts_unique_key_without_pagination():
 
 def test_page_can_order_the_base_row_of_an_included_query():
     spec = JOIN_SPEC.replace("List<JoinOrder, 4>", "Page<JoinOrder, 4>")
-    spec = spec.replace("include: [customer, backup]", "include: [customer, backup], order_by: [id asc]")
+    spec = spec.replace(
+        "include: [customer, backup])",
+        "include: [customer], order_by: [id asc])\n"
+        "    unused = Db.where(JoinOrder, row => row.tenantId == requester.tenantId, limit: 4, include: [backup])",
+    )
     result = compile_source(spec, run_surfaces=False, use_cache=False)
     assert not result.halted, result.diagnostics
     runtime = result.emissions["typescript"]
     assert '.orderBy("$base.id", "asc")' in runtime
     assert 'items: $project(rows), next_cursor: $nextCursor' in runtime
+    schemas = json.loads(result.emissions["openapi"])["components"]["schemas"]
+    row = schemas["FindOrders.Response"]["properties"]["items"]["items"]
+    assert list(row["allOf"][1]["properties"]["included"]["properties"]) == ["customer"]
 
 
 def test_page_keyword_still_allows_a_record_named_page():

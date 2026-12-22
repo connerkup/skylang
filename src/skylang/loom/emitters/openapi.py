@@ -7,24 +7,32 @@ UI path; not sealed-mvp TCB.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 import json
 from typing import Any
 
 from skylang.loom.ast.nodes import (
+    AggregateStatement,
     EnsureStatement,
     ForStatement,
     IfStatement,
     LookupStatement,
+    NameExpr,
+    Statement,
     System,
+    WhereStatement,
     WhileStatement,
 )
 from skylang.loom.emitters.sql import _col
 from skylang.loom.ir.transition import (
+    Transition,
     TransitionProgram,
+    _return_values,
     _unwrap_list,
     _unwrap_map,
     _unwrap_optional,
     _unwrap_page,
+    lower_queries,
     lower_system,
 )
 
@@ -77,46 +85,74 @@ def _openapi_type(
     return {"type": "string"}
 
 
+def _walk_operations(operations: list[Statement]) -> Iterator[Statement]:
+    for op in operations:
+        yield op
+        if isinstance(op, IfStatement):
+            yield from _walk_operations(op.then_body)
+            yield from _walk_operations(op.else_body)
+        elif isinstance(op, (ForStatement, WhileStatement)):
+            yield from _walk_operations(op.body)
+
+
 def _reject_codes(system: System, contract_name: str, transitions: TransitionProgram | None) -> list[str]:
     selected = (
         transitions.for_contract(contract_name, system=system.name)
         if transitions is not None
         else next(item for item in lower_system(system) if item.contract == contract_name)
     )
-    codes: list[str] = []
-
-    def walk(ops: list) -> None:
-        for op in ops:
-            if isinstance(op, LookupStatement) and op.reject_code:
-                codes.append(op.reject_code)
-            elif isinstance(op, EnsureStatement) and op.reject_code:
-                codes.append(op.reject_code)
-            elif isinstance(op, IfStatement):
-                walk(op.then_body)
-                walk(op.else_body)
-            elif isinstance(op, (ForStatement, WhileStatement)):
-                walk(op.body)
-
-    walk(selected.operations)
-    # Deduplicate preserving order.
-    seen: set[str] = set()
-    out: list[str] = []
-    for code in codes:
-        if code not in seen:
-            seen.add(code)
-            out.append(code)
-    return out
+    return list(dict.fromkeys(
+        op.reject_code
+        for op in _walk_operations(selected.operations)
+        if isinstance(op, (LookupStatement, EnsureStatement)) and op.reject_code
+    ))
 
 
 def _path_for_contract(contract_name: str) -> str:
     return f"/{contract_name.lower()}"
 
 
+def _query_included_fields(query: Transition) -> dict[str, dict[str, str]]:
+    if not query.query_includes:
+        return {}
+    reads = {op.binding: op.entity for op in query.operations if isinstance(op, WhereStatement)}
+    if query.query_page_binding:
+        returned_reads = {query.query_page_binding}
+    else:
+        returned = {
+            value.name if isinstance(value, NameExpr) else None
+            for value in _return_values(query.operations)
+        }
+        # A return expression may still carry rows from a joined read.
+        returned_reads = returned if returned.issubset(reads) else reads.keys()
+    fields: dict[str, dict[str, str]] = {}
+    for binding, joins in query.query_includes.items():
+        if binding in returned_reads:
+            fields.setdefault(reads[binding], {}).update((join.field, join.target) for join in joins)
+    return fields
+
+
+def _query_reject_codes(query: Transition) -> list[str]:
+    codes: list[str] = []
+    if query.query_page_binding:
+        codes.append("INVALID_CURSOR")
+    if any(isinstance(op, AggregateStatement) for op in _walk_operations(query.operations)):
+        codes.append("AGGREGATE_OVERFLOW")
+    return codes
+
+
+def _nullable_schema(schema: dict[str, Any]) -> dict[str, Any]:
+    if "type" in schema:
+        return {**schema, "nullable": True}
+    # OpenAPI 3.0 ignores siblings of a reference and requires a type for nullable.
+    return {"anyOf": [schema, {"type": "object", "nullable": True, "enum": [None]}]}
+
+
 def emit_openapi_system(
     system: System,
     transitions: TransitionProgram | None = None,
 ) -> dict[str, Any]:
-    """Build an OpenAPI 3.0 document for one system's contracts."""
+    """Build an OpenAPI 3.0 document for one system's contracts and queries."""
     records = getattr(system, "records", [])
     principals = getattr(system, "principals", [])
     refinements = {r.name: r for r in getattr(system, "refinements", [])}
@@ -210,12 +246,96 @@ def emit_openapi_system(
             }
         }
 
+    schemas = {
+        item.name: {
+            "type": "object",
+            "required": [f.name for f in item.fields],
+            "properties": {
+                f.name: _openapi_type(f.type_name, record_names, refinements, adt_names)
+                for f in item.fields
+            },
+        }
+        for item in [*records, *principals]
+    }
+    entities = {entity.name: entity for entity in system.entities}
+    lowered_queries = lower_queries(system) if transitions is None else transitions.queries
+    query_transitions = {item.contract: item for item in lowered_queries if item.system == system.name}
+
+    def entity_schema(name: str) -> dict[str, Any]:
+        if name not in schemas:
+            properties = {
+                _col(f.name): _openapi_type(f.type_name, record_names, refinements, adt_names)
+                for f in entities[name].fields
+            }
+            schemas[name] = {"type": "object", "required": list(properties), "properties": properties}
+        return {"$ref": f"#/components/schemas/{name}"}
+
+    def response_schema(type_name: str, includes: dict[str, dict[str, str]]) -> dict[str, Any]:
+        if page := _unwrap_page(type_name):
+            entity, bound = page
+            return {
+                "type": "object",
+                "required": ["items", "next_cursor"],
+                "properties": {
+                    "items": {"type": "array", "maxItems": bound, "items": response_schema(entity, includes)},
+                    "next_cursor": {"type": "string", "nullable": True},
+                },
+            }
+        if inner := _unwrap_optional(type_name):
+            return _nullable_schema(response_schema(inner, includes))
+        if list_info := _unwrap_list(type_name):
+            elem, bound = list_info
+            return {"type": "array", "maxItems": bound, "items": response_schema(elem, includes)}
+        if type_name in entities:
+            row = entity_schema(type_name)
+            if fields := includes.get(type_name):
+                included = {
+                    "type": "object",
+                    "properties": {name: _nullable_schema(entity_schema(target)) for name, target in fields.items()},
+                    "additionalProperties": False,
+                }
+                return {"allOf": [row, {"type": "object", "properties": {"included": included}}]}
+            return row
+        return _openapi_type(type_name, record_names, refinements, adt_names)
+
     for query in getattr(system, "queries", []):
+        selected = query_transitions[query.name]
         path = _path_for_contract(query.name)
         props = {
-            param.name: _openapi_type(param.type_name, record_names)
+            param.name: _openapi_type(param.type_name, record_names, refinements, adt_names)
             for param in query.params
         }
+        principal = selected.principal_param[0] if selected.principal_param else None
+        parameters = [
+            {
+                "name": param.name,
+                "in": "query",
+                "required": _unwrap_optional(param.type_name) is None,
+                "schema": props[param.name],
+            }
+            for param in query.params
+            if param.name != principal
+        ]
+        if page := _unwrap_page(query.return_type):
+            parameters.extend([
+                {"name": "cursor", "in": "query", "required": False, "schema": {"type": "string"}},
+                {"name": "limit", "in": "query", "required": False, "schema": {"type": "integer"},
+                 "description": f"Requested page size, clamped to 1 through {page[1]}"},
+            ])
+        schema_name = f"{query.name}.Response"
+        schemas[schema_name] = response_schema(query.return_type, _query_included_fields(selected))
+        reject: dict[str, Any] = {"description": "Validation or authorization error"}
+        if codes := _query_reject_codes(selected):
+            reject["content"] = {
+                "application/json": {
+                    "schema": {
+                        "type": "object",
+                        "required": ["error"],
+                        "properties": {"error": {"type": "string"}},
+                    },
+                    "examples": {code: {"value": {"error": code}} for code in codes},
+                },
+            }
         paths[path] = {
             "get": {
                 "operationId": query.name,
@@ -224,38 +344,16 @@ def emit_openapi_system(
                 "x-lx-system": system.name,
                 "x-lx-query": query.name,
                 "x-lx-params": props,
+                "parameters": parameters,
                 "responses": {
-                    "200": {"description": "ReadOnly query response"},
-                    "400": {"description": "Validation or authorization error"},
+                    "200": {
+                        "description": "ReadOnly query response",
+                        "content": {"application/json": {"schema": {"$ref": f"#/components/schemas/{schema_name}"}}},
+                    },
+                    "400": reject,
                 },
             }
         }
-        if page := _unwrap_page(query.return_type):
-            entity, bound = page
-            entry = next(e for e in system.entities if e.name == entity)
-            get = paths[path]["get"]
-            get["parameters"] = [
-                {"name": "cursor", "in": "query", "schema": {"type": "string"}},
-                {"name": "limit", "in": "query", "schema": {"type": "integer"},
-                 "description": f"Requested page size, clamped to 1 through {bound}"},
-            ]
-            get["responses"]["200"]["content"] = {
-                "application/json": {"schema": {
-                    "type": "object",
-                    "required": ["items", "next_cursor"],
-                    "properties": {
-                        "items": {"type": "array", "maxItems": bound, "items": {
-                            "type": "object",
-                            "properties": {
-                                _col(f.name): _openapi_type(f.type_name, record_names, refinements, adt_names)
-                                for f in entry.fields
-                            },
-                        }},
-                        "next_cursor": {"type": "string", "nullable": True},
-                    },
-                }},
-            }
-            get["responses"]["400"]["description"] = "Validation error, including INVALID_CURSOR"
 
     doc: dict[str, Any] = {
         "openapi": "3.0.3",
@@ -270,21 +368,8 @@ def emit_openapi_system(
         },
         "paths": paths,
     }
-    schema_items = list(records) + list(principals)
-    if schema_items:
-        doc["components"] = {
-            "schemas": {
-                item.name: {
-                    "type": "object",
-                    "required": [f.name for f in item.fields],
-                    "properties": {
-                        f.name: _openapi_type(f.type_name, record_names)
-                        for f in item.fields
-                    },
-                }
-                for item in schema_items
-            }
-        }
+    if schemas:
+        doc["components"] = {"schemas": schemas}
     return doc
 
 
