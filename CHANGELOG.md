@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- UIVerify Stage 0 now scores eight deterministic UI trapdoors and 200 seeded two-window fuzz sequences, with a plain React starter and a reference console (#84).
 - UIVerify Stage 0 benchmark with a jsdom driver, deterministic two-tab observations, and a React payout console backed by the PayoutRail reference (#83).
 - PayoutRail Stage 0 benchmark for vendor payouts, with Python, TypeScript, and SkyLang starters, a verified Loom reference with fee and payment fabrics, and a seeded PostgreSQL 16 oracle for retries, crash recovery, and concurrent payouts (#71).
 - `skylang build` generates typed TypeScript SDK responses for contracts, queries, seams, and workflows, including persisted workflow step results. Contract reject-code unions and type guards narrow errors thrown as `SkyLangApiError`.

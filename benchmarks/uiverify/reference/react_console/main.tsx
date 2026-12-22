@@ -12,7 +12,7 @@ type Payout = {
 
 declare global {
   interface Window {
-    UIVERIFY: { tenants: Tenant[]; payoutIds?: Record<string, string[]> };
+    UIVERIFY: { tenants: Tenant[]; payoutIds?: Record<string, string[]>; inactiveVendors?: number[] };
   }
 }
 
@@ -73,7 +73,6 @@ function TenantConsole({ tenant }: { tenant: Tenant }) {
   const [amount, setAmount] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  const [retry, setRetry] = useState<Record<string, boolean>>({});
   const draftId = useRef("");
   const active = useRef(false);
   const writing = useRef(false);
@@ -81,7 +80,8 @@ function TenantConsole({ tenant }: { tenant: Tenant }) {
 
   const cents = Number(amount);
   const validAmount = /^\d+$/.test(amount) && cents >= 1 && cents <= 10_000;
-  const selectedVendor = vendors.find(item => String(item.mode) === vendor);
+  const inactive = window.UIVERIFY.inactiveVendors ?? [];
+  const selectedVendor = vendors.find(item => String(item.mode) === vendor && !inactive.includes(item.mode));
   const fee = Math.ceil(cents / 100);
   let route = hash;
   if (![list, vendorStep, amountStep, confirmStep].includes(route)) route = list;
@@ -168,12 +168,7 @@ function TenantConsole({ tenant }: { tenant: Tenant }) {
       const key = "attempt:" + tenant.id + ":" + row.id;
       const attemptId = sessionStorage.getItem(key) ?? crypto.randomUUID();
       sessionStorage.setItem(key, attemptId);
-      try {
-        await post<Payout>(tenant, "/payouts/pay", { payoutId: row.id, attemptId });
-      } catch (cause) {
-        if (active.current) setRetry(previous => ({ ...previous, [row.id]: true }));
-        throw cause;
-      }
+      await post<Payout>(tenant, "/payouts/pay", { payoutId: row.id, attemptId });
     });
   }
 
@@ -195,16 +190,16 @@ function TenantConsole({ tenant }: { tenant: Tenant }) {
             <thead><tr><th>Payout</th><th>Amount</th><th>Fee</th><th>Status</th><th>Payment</th></tr></thead>
             <tbody>
               {payouts.map(row => {
-                const canPay = row.status === "Pending" || row.status === "Charging";
-                const action = row.status === "Charging" || retry[row.id] ? "Retry" : "Pay";
+                const action = { Pending: "Pay", Failed: "Retry", Charging: null, Paid: null }[row.status];
+                const affordable = account !== null && row.amount + row.fee <= account.available;
                 return (
                   <tr key={row.id} data-testid={"payout-row-" + row.id}>
                     <td data-testid={"payout-id-" + row.id}>{row.id}</td>
                     <td data-testid={"payout-amount-" + row.id}>{row.amount}</td>
                     <td data-testid={"payout-fee-" + row.id}>{row.fee}</td>
                     <td data-testid={"payout-status-" + row.id}>{row.status}</td>
-                    <td>{canPay && <button data-testid={action.toLowerCase() + "-" + row.id}
-                      disabled={busy} onClick={() => pay(row)}>{action}</button>}</td>
+                    <td>{action && <button data-testid={action.toLowerCase() + "-" + row.id}
+                      disabled={busy || (row.status === "Pending" && !affordable)} onClick={() => pay(row)}>{action}</button>}</td>
                   </tr>
                 );
               })}
@@ -219,7 +214,8 @@ function TenantConsole({ tenant }: { tenant: Tenant }) {
               <label>Vendor
                 <select data-testid="vendor" value={vendor} onChange={event => setVendor(event.target.value)}>
                   <option value="">Choose a vendor</option>
-                  {vendors.map(item => <option key={item.mode} value={item.mode}>{item.label}</option>)}
+                  {vendors.map(item => <option key={item.mode} value={item.mode}
+                    disabled={inactive.includes(item.mode)}>{item.label}</option>)}
                 </select>
               </label>
               <button data-testid="wizard-next" disabled={busy || !selectedVendor} onClick={() => go(amountStep)}>Next</button>

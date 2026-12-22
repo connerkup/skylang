@@ -14,14 +14,15 @@ from benchmarks.uiverify.run_uiverify import ARMS, backend, build_frontend, prep
 
 
 def test_uiverify_contract_is_byte_identical():
-    canonical = (ROOT / "docs" / "ui_contract.md").read_bytes()
+    canonical = {path.name: path.read_bytes() for path in (ROOT / "docs").iterdir()}
+    assert canonical.keys() == {"TICKET_UIVERIFY.md", "ui_contract.md", "policies.md"}
     for arm in ARMS.values():
-        assert (arm / "docs" / "ui_contract.md").read_bytes() == canonical
+        assert {path.name: path.read_bytes() for path in (arm / "docs").iterdir()} == canonical
 
 
-@pytest.fixture(scope="module")
-def bundle(tmp_path_factory):
-    return build_frontend(ARMS["reference"], tmp_path_factory.mktemp("bundle") / "console.js")
+@pytest.fixture(scope="module", params=ARMS)
+def bundle(request, tmp_path_factory):
+    return build_frontend(ARMS[request.param], tmp_path_factory.mktemp("bundle") / "console.js")
 
 
 def test_uiverify_wizard_history_and_cancel(bundle):
@@ -47,6 +48,7 @@ def test_uiverify_wizard_history_and_cancel(bundle):
         try:
             with Driver(bundle, f"http://127.0.0.1:{server.server_port}") as driver:
                 driver.step("open")
+                assert driver.step("navigate", hash="#/payouts/new/submit")["hash"] == "#/payouts"
                 assert driver.step("navigate", hash=CONFIRM_ROUTE)["hash"] == VENDOR_ROUTE
                 assert element(driver.step("snapshot"), "wizard-next")["disabled"]
                 driver.step("type", testid="vendor", value="0")
@@ -80,19 +82,23 @@ requires_postgres = pytest.mark.skipif(
 
 
 @requires_postgres
-@pytest.mark.parametrize("two_tabs", [False, True], ids=["happy-path", "two-windows"])
-def test_uiverify_stage0(bundle, prepared, tmp_path, two_tabs):
-    with backend(prepared, tmp_path) as service:
-        run_oracle(service, bundle, two_tabs=two_tabs)
-
-
-@requires_postgres
-def test_uiverify_seeded_observations_are_identical(bundle, prepared, tmp_path):
-    logs = []
+@pytest.mark.parametrize("arm", ["react", "reference"])
+def test_uiverify_stage0(prepared, tmp_path, arm):
+    bundle = build_frontend(ARMS[arm], tmp_path / "console.js")
+    reports = []
     for index in range(2):
         work = tmp_path / str(index)
         work.mkdir()
         with backend(prepared, work) as service:
             report = run_oracle(service, bundle, seed=DEFAULT_SEED, two_tabs=True)
-        logs.append(json.dumps(report).encode("utf-8"))
-    assert logs[0] == logs[1]
+        reports.append(report)
+    assert json.dumps(reports[0]) == json.dumps(reports[1])
+    assert report["smoke"] == {"passed": 1, "total": 1, "failures": {}}
+    assert report["trapdoors"]["total"] == 8
+    assert report["differential"]["total"] == 200
+    assert report["server_errors"] == []
+    if arm == "reference":
+        assert report["all_passed"], report
+        assert report["differential"]["passed"] == 200
+    else:
+        assert report["trapdoors"]["passed"] <= 5, report
