@@ -1677,6 +1677,10 @@ def resolve_system(system: System, *, source_dir: Optional[Path] = None) -> Reso
                         span=st.span or wf.span,
                     )
 
+    if system.screens:
+        from skylang.loom.semantics.screens import resolve_screens
+
+        resolve_screens(resolved)
     return resolved
 
 

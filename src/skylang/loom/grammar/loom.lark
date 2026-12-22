@@ -44,6 +44,7 @@ system_item: entity_decl
            | collapse_decl
            | view_decl
            | stitch_decl
+           | screen_decl
            | seam_decl
            | import_patch_decl
            | adt_decl
@@ -128,6 +129,23 @@ surface_prop: IDENT ":" (STRING | IDENT)
 
 stitch_decl: "stitch" IDENT "{" stitch_item* "}"
 stitch_item: IDENT "(" [param ("," param)*] ")"
+
+screen_decl: "screen" IDENT "via" IDENT "{" screen_item* "}"
+?screen_item: "state" IDENT ":" type_ref "=" expression  -> screen_state
+            | "derive" IDENT ":" type_ref "=" expression -> screen_derive
+            | "invariant" IDENT ":" expression           -> screen_invariant
+            | "route" IDENT "{" route_arm+ "}"           -> screen_route
+            | "on" IDENT "(" [IDENT ("," IDENT)*] ")" screen_block -> screen_on_stitch
+            | "on" "navigate" "(" IDENT ")" screen_block           -> screen_on_navigate
+            | "on" "accept" IDENT "(" [IDENT] ")" screen_block     -> screen_on_accept
+            | "on" "reject" IDENT "(" IDENT ")" screen_block       -> screen_on_reject
+route_arm: IDENT "=>" STRING
+screen_block: "{" screen_stmt* "}"
+?screen_stmt: screen_target "=" expression                       -> screen_assign
+            | "if" expression screen_block ["else" screen_block] -> screen_if
+            | "ensure" expression "else" "reject" "(" STRING ")" -> screen_ensure
+            | "send" IDENT "(" [named_arg ("," named_arg)*] ")"   -> screen_send
+?screen_target: IDENT | "send" -> screen_send_target
 
 seam_decl: "seam" IDENT ["(" [param ("," param)*] ")"] ["binds" IDENT] "{" seam_meta* seam_handler+ "}"
 seam_handler: "onRun" "{" seam_stmt* "}"                     -> seam_on_run

@@ -845,6 +845,8 @@ impl Cursor {
                 sys.streams.push(self.parse_stream()?);
             } else if self.at_ident("stitch") {
                 sys.stitches.push(self.parse_stitch()?);
+            } else if self.at_ident("screen") {
+                self.parse_screen()?;
             } else if self.at_ident("seam") {
                 let sm = self.parse_seam()?;
                 self.unsupported.push(Unsupported {
@@ -1690,6 +1692,39 @@ impl Cursor {
             items,
             span: Self::tok_span(&tok, 6),
         })
+    }
+
+    fn parse_screen(&mut self) -> Result<(), ParseError> {
+        let tok = self.next(); // 'screen'
+        self.skip_newlines();
+        let (name, _) = self.expect_ident()?;
+        self.skip_newlines();
+        if !self.eat_ident("via") {
+            let t = self.peek();
+            return Err(ParseError {
+                code: "LXP001".to_string(),
+                message: "expected 'via' after screen name".to_string(),
+                line: t.line,
+                col: t.col,
+            });
+        }
+        self.skip_newlines();
+        self.expect_ident()?;
+        self.skip_newlines();
+        self.expect_sym("{")?;
+        let mut depth = 1;
+        while depth > 0 && !matches!(self.peek().kind, TokKind::Eof) {
+            match self.next().kind {
+                TokKind::Sym(s) if s == "{" => depth += 1,
+                TokKind::Sym(s) if s == "}" => depth -= 1,
+                _ => {}
+            }
+        }
+        if depth > 0 {
+            self.expect_sym("}")?;
+        }
+        self.push_unverified(format!("screen `{name}`"), &tok);
+        Ok(())
     }
 
     fn parse_seam(&mut self) -> Result<Seam, ParseError> {

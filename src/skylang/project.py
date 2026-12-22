@@ -237,6 +237,7 @@ def _merge_systems(target: System, addition: System, rel_file: str, origin_file:
     for stc in addition.stitches:
         _claim("stitch", stc.name)
         target.stitches.append(stc)
+    target.screens.extend(addition.screens)
     for sm in addition.seams:
         _claim("seam", sm.name)
         target.seams.append(sm)

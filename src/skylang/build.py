@@ -1383,10 +1383,10 @@ def build_project(
 
     written: List[str] = []
 
-    def _write(rel: str, text: str) -> None:
+    def _write(rel: str, text: str, *, newline: str | None = None) -> None:
         p = out / rel
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(text, encoding="utf-8")
+        p.write_text(text, encoding="utf-8", newline=newline)
         written.append(rel)
 
     sql_text = res.emissions.get("sql", "")
@@ -1516,6 +1516,11 @@ main().catch((err) => {
 
     if getattr(res.verify, "proof_certificate", None) is not None:
         _write("proof_cert.json", json.dumps(res.verify.proof_certificate, indent=2) + "\n")
+
+    from skylang.loom.ir.ui_ir import ui_ir
+
+    if (screens := ui_ir(loaded.program)) is not None:
+        _write("ui_ir.json", json.dumps(screens, ensure_ascii=False, sort_keys=True, indent=2) + "\n", newline="\n")
 
     sys_dof = getattr(system, "dof_spec", None)
     manifest = {
