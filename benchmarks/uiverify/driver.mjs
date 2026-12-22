@@ -6,6 +6,11 @@ import { JSDOM, VirtualConsole } from "jsdom";
 
 const bundle = await readFile(process.argv[2], "utf8");
 const tabs = new Map();
+const reportUncaught = process.argv[3] === "--report-uncaught"
+  ? error => process.stderr.write("[uiverify uncaught] " + JSON.stringify(String(error)) + "\n")
+  : null;
+
+if (reportUncaught) process.on("uncaughtExceptionMonitor", reportUncaught);
 
 function seededUUID(seed, tab) {
   let count = 0;
@@ -32,7 +37,10 @@ class Tab {
     this.errors = [];
     this.held = [];
     const virtualConsole = new VirtualConsole();
-    virtualConsole.on("jsdomError", error => this.errors.push(error.message));
+    virtualConsole.on("jsdomError", error => {
+      this.errors.push(error.message);
+      if (error.type === "unhandled-exception") reportUncaught?.(error.message);
+    });
     const { window } = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>", {
       url: new URL("/#/payouts", backend).href,
       runScripts: "outside-only",
@@ -114,6 +122,7 @@ class Tab {
     try {
       window.eval(bundle);
     } catch (error) {
+      reportUncaught?.(error);
       this.close();
       throw error;
     }
