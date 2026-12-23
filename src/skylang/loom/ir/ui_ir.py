@@ -14,6 +14,8 @@ def _value(value: ast.ScreenValue, key: str) -> dict:
         enum = f"Enum({','.join(value.type_args)})"
         name = enum if name == "Enum" else f"Optional<{enum}>"
     entry = {"name": value.name, "type": name, key: expression_to_source(value.expression)}
+    if value.scoped:
+        entry["scoped"] = True
     if value.mirrors:
         entity, field = value.mirrors
         entry["mirrors"] = {"entity": entity, "field": field}
@@ -51,7 +53,7 @@ def ui_ir(program: ast.Program) -> dict | None:
                 {"kind": h.kind, "name": h.name, "params": h.params, "body": _body(h.body, sends)}
                 for h in sorted(screen.handlers, key=lambda h: (h.kind, h.name))
             ]
-            screens.append({
+            entry = {
                 "system": system.name,
                 "name": screen.name,
                 "stitch": screen.stitch,
@@ -64,7 +66,14 @@ def ui_ir(program: ast.Program) -> dict | None:
                 "route": {"field": route.field, "arms": dict(route.arms)} if route else None,
                 "handlers": handlers,
                 "sends": sorted(sends),
-            })
+            }
+            if screen.scopes:
+                entry["scope"] = screen.scopes[0].field
+            if screen.collections:
+                entry["collections"] = [
+                    {"name": item.name, "item_type": item.item_type} for item in screen.collections
+                ]
+            screens.append(entry)
     return {"schema": SCHEMA, "screens": screens} if screens else None
 
 

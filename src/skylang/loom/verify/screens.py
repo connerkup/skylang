@@ -306,6 +306,7 @@ class _Screen:
         self.diagnostics = []
         self.server_checked = []
         self.state_types = {item.name: _type(item) for item in screen.state}
+        self.scoped = [item.name for item in screen.state if item.scoped]
         mirrors = {}
         for item in screen.state:
             if item.mirrors:
@@ -489,7 +490,10 @@ class _Screen:
             input_types = dict(zip(handler.params, declarations))
             if handler.kind == "reject":
                 contract = self.contracts.get(handler.name)
-                cases = contract.rejects.items() if contract else []
+                cases = list(contract.rejects.items()) if contract else []
+                if self.scoped:
+                    # The transport can reject with codes outside the contract.
+                    cases.append((None, True))
             else:
                 cases = [(None, True)]
             for code, certain in cases:
@@ -502,6 +506,8 @@ class _Screen:
                     pending[handler.name] -= 1
                 if code is not None:
                     condition = z3.And(condition, inputs[handler.params[0]] == code)
+                elif handler.kind == "reject" and contract:
+                    condition = z3.And(condition, *(inputs[handler.params[0]] != known for known in contract.rejects))
                 name = handler.name if handler.kind == "stitch" else (
                     "navigate" if handler.kind == "navigate" else f"{handler.kind} {handler.name}"
                 )
@@ -510,6 +516,13 @@ class _Screen:
                                                _Path(self.state, pending, condition), code)
                 self.events.append(event)
                 for path in event.paths:
+                    if self.scoped:
+                        scope = self.screen.scopes[0].field
+                        changed = z3.Not(_sym_equal(path.state[scope], self.state[scope]))
+                        for field in self.scoped:
+                            reset = _sym_equal(path.state[field], self.initial[field])
+                            self.check("LXU207", f"{name} can change scope {scope!r} without resetting {field!r}",
+                                       handler.span, index, z3.And(path.condition, changed, z3.Not(reset)), code)
                     for inv, defined, formula in self.invariants(path.state, path.condition, index):
                         diagnostic = "LXU205" if code is not None else "LXU201"
                         self.check(diagnostic, f"{name} can violate invariant {inv.name}", handler.span,
@@ -551,6 +564,36 @@ class _Screen:
             candidates = preserved
         return []
 
+    def scope_premise(self, facts, invariants):
+        premise = z3.And(self.domains, *facts, self.initial_defined)
+        with_invariants = z3.And(premise, *invariants)
+        invariant_spans = {inv.span for inv in self.screen.invariants}
+        # Use invariants only when they are defined and preserved on all commits.
+        if all(
+            _status(check.violation if check.event is None else z3.And(with_invariants, check.violation)) == z3.unsat
+            for check in self.checks
+            if check.code in {"LXU201", "LXU205"} or (check.code == "LXU202" and check.span in invariant_spans)
+        ):
+            premise = with_invariants
+
+        # Infer which fields stay at their startup values, including fields that
+        # handlers assign back to that same value.
+        candidates = {name: _sym_equal(value, self.initial[name]) for name, value in self.state.items()}
+        paths = [path for event in self.events for path in event.paths]
+        while candidates:
+            before = z3.And(premise, *candidates.values())
+            preserved = {
+                name: equality for name, equality in candidates.items()
+                if _status(z3.And(before, z3.Or(*(
+                    z3.And(path.condition, z3.Not(_sym_equal(path.state[name], self.initial[name])))
+                    for path in paths
+                )))) == z3.unsat
+            }
+            if len(preserved) == len(candidates):
+                return before
+            candidates = preserved
+        return premise
+
     def bounded_trace(self, check):
         if check.event is None:
             answer = _status(check.violation)
@@ -570,7 +613,8 @@ class _Screen:
             for index, event in enumerate(self.events) if event.certain for path in event.paths
         ))
         solver = _solver()
-        solver.add(self.initial_defined, eq(self.state, self.initial),
+        initial = eq(self.state, self.initial)
+        solver.add(self.initial_defined, initial,
                    *(count == 0 for count in self.pending.values()))
 
         def components(term):
@@ -581,6 +625,8 @@ class _Screen:
             for name, term in state.items():
                 snapshots.update(zip(components(term), components(after[name])))
         all_vars = set(get_vars(z3.And(transitions, check.violation, choice == 0)))
+        # Startup values such as generated UUIDs are shared by every frame.
+        all_vars.difference_update(get_vars(z3.And(initial, self.initial_defined)))
         all_vars.update(snapshots)
         all_vars.update(snapshots.values())
         before = {var: var for var in snapshots}
@@ -622,6 +668,7 @@ class _Screen:
             formula = self.evaluate(inv.expression, self.state, side=side)
             invariants.append(z3.And(formula, *(condition.formula for condition in side)))
         premise = z3.And(self.domains, *invariants, *facts)
+        scope_premise = self.scope_premise(facts, invariants) if self.scoped else None
         grouped = {}
         for check in self.checks:
             key = check.code, check.message, check.span, check.event, check.reject_code
@@ -631,7 +678,10 @@ class _Screen:
         for check in grouped.values():
             if z3.is_false(check.violation):
                 continue
-            condition = check.violation if check.event is None else z3.And(premise, check.violation)
+            if check.code == "LXU207":
+                condition = z3.And(scope_premise, check.violation)
+            else:
+                condition = check.violation if check.event is None else z3.And(premise, check.violation)
             answer = _status(condition)
             if answer == z3.unsat:
                 continue
@@ -641,6 +691,9 @@ class _Screen:
             _, trace = self.bounded_trace(check)
             if trace is not None:
                 self.report(check.code, check.message, check.span, trace=trace, reject_code=check.reject_code)
+            elif check.code == "LXU207":
+                self.report(check.code, f"scoped state reset could not be proved ({check.message})",
+                            check.span, reject_code=check.reject_code)
             elif answer == z3.sat and check.code == "LXU203":
                 solver = _solver()
                 solver.add(condition)
@@ -684,10 +737,13 @@ def verify_screens(resolved, transitions):
                 findings = screen.diagnostics
                 server_checked.extend(screen.server_checked)
             except (SymbolicUnsupported, z3.Z3Exception) as exc:
+                scoped = [item.name for item in declaration.state if item.scoped]
+                code, severity = ("LXU207", "error") if scoped else ("LXU202", "warning")
+                reason = f"cannot prove resets for {', '.join(scoped)}" if scoped else "verification undecided"
                 findings = [{
-                    "stage": "screen_verify", "code": "LXU202", "severity": "warning",
+                    "stage": "screen_verify", "code": code, "severity": severity,
                     "system": system.name, "screen": declaration.name,
-                    "message": f"screen {declaration.name}: verification undecided ({exc})",
+                    "message": f"screen {declaration.name}: {reason} ({exc})",
                     "span": declaration.span.as_dict() if declaration.span else None,
                 }]
             status = screen_status(findings)

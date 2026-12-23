@@ -284,6 +284,14 @@ def _diagnostic_hint(code: str, message: str) -> str:
         return UI_MEMBRANE_HINTS[code]
     if code == "LXU106":
         return "Use `mirrors Entity.field` with a declared entity field whose type matches the screen state."
+    if code == "LXU107":
+        return "Declare one `scope field` naming a non-scoped state field before using `scoped state`."
+    if code == "LXU108":
+        if "cannot assign" in message:
+            return "Use `setCollection` on the generated screen store to update the collection."
+        return "Use a declared SDK item type, such as an entity or record, for the collection."
+    if code == "LXU207":
+        return "Use Z3 verification and reset each named scoped state field to its initial value on every path that changes scope."
     if code == "LXD002":
         return "Run `skylang collapse <target> --defaults --out impl.lx` or concretize the open/abstract declaration before building."
     if code == "LXG001":

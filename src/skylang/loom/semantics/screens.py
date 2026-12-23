@@ -217,9 +217,11 @@ def _route_type(screen, state):
     return enum
 
 
-def _check_block(screen, body, scope, state, targets, resolved, sends):
+def _check_block(screen, body, scope, state, collections, targets, resolved, sends):
     for stmt in body:
         if isinstance(stmt, ast.SeamAssignStatement):
+            if stmt.target in collections:
+                _error(screen, stmt, f"cannot assign to collection {stmt.target!r}", code="LXU108")
             if stmt.target not in state:
                 _error(screen, stmt, f"cannot assign to {stmt.target!r}", "Assign to a declared state field.")
             _check_expr(screen, stmt.value, scope, state[stmt.target], resolved, f"assignment to {stmt.target}")
@@ -227,7 +229,7 @@ def _check_block(screen, body, scope, state, targets, resolved, sends):
             _check_expr(screen, stmt.condition, scope, BOOL, resolved, "handler condition")
             if isinstance(stmt, ast.ScreenIf):
                 for branch in (stmt.then_body, stmt.else_body):
-                    _check_block(screen, branch, scope, state, targets, resolved, sends)
+                    _check_block(screen, branch, scope, state, collections, targets, resolved, sends)
         elif isinstance(stmt, ast.ScreenSend):
             target = targets.get(stmt.target)
             if target is None:
@@ -248,6 +250,32 @@ def _accept_type(target):
     return (construct.entity, ()) if construct else NONE
 
 
+def _check_scope(screen):
+    if len(screen.scopes) > 1:
+        _error(screen, screen.scopes[1], "duplicate scope declaration", code="LXU107")
+    if screen.scopes:
+        scope = screen.scopes[0]
+        if not any(value.name == scope.field and not value.scoped for value in screen.state):
+            _error(screen, scope, f"scope {scope.field!r} must name a non-scoped state field", code="LXU107")
+    else:
+        for value in screen.state:
+            if value.scoped:
+                _error(screen, value, f"scoped state {value.name!r} requires a scope declaration", code="LXU107")
+
+
+def _check_collections(screen, scope, resolved):
+    item_types = {*resolved.records, *resolved.entities, *resolved.principals, *resolved.adts}
+    collections = set()
+    for collection in screen.collections:
+        if collection.item_type not in item_types:
+            _error(screen, collection, f"unknown collection item type {collection.item_type!r}", code="LXU108")
+        if collection.name in scope or collection.name in collections:
+            _error(screen, collection, f"duplicate value {collection.name!r}",
+                   "Give each state field, derive, and collection a unique name.")
+        collections.add(collection.name)
+    return collections
+
+
 def resolve_screens(resolved: ResolvedSystem) -> None:
     targets = {name: item.query for name, item in resolved.queries.items()}
     targets.update((name, item.contract) for name, item in resolved.contracts.items())
@@ -260,7 +288,9 @@ def resolve_screens(resolved: ResolvedSystem) -> None:
         if stitch is None:
             _error(screen, screen, f"unknown stitch {screen.stitch!r}", "Name a declared stitch after via.", "LXU101")
         items = {item.name: item for item in stitch.stitch.items}
+        _check_scope(screen)
         state, scope = _value_scope(screen, resolved)
+        collections = _check_collections(screen, scope, resolved)
         route_type = _route_type(screen, state)
         handlers = set()
         sends = {}
@@ -289,7 +319,7 @@ def resolve_screens(resolved: ResolvedSystem) -> None:
             if len(set(handler.params)) != len(handler.params):
                 _error(screen, handler, "duplicate handler parameters", "Give each parameter a distinct name.")
             local = {**scope, **dict(zip(handler.params, types))}
-            _check_block(screen, handler.body, local, state, targets, resolved, sends)
+            _check_block(screen, handler.body, local, state, collections, targets, resolved, sends)
         missing = sorted(name for name in items if ("stitch", name) not in handlers)
         if missing:
             _error(screen, screen, f"missing handlers for {', '.join(missing)}",

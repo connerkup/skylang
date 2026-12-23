@@ -544,6 +544,20 @@ class ScreenValue:
     expression: Expression
     span: Optional[SourceSpan] = _span_field()
     mirrors: Optional[Tuple[str, str]] = None
+    scoped: bool = False
+
+
+@dataclass
+class ScreenScope:
+    field: str
+    span: Optional[SourceSpan] = _span_field()
+
+
+@dataclass
+class ScreenCollection:
+    name: str
+    item_type: str
+    span: Optional[SourceSpan] = _span_field()
 
 
 @dataclass
@@ -590,6 +604,8 @@ class ScreenDecl:
     routes: List[ScreenRoute] = field(default_factory=list)
     handlers: List[ScreenHandler] = field(default_factory=list)
     span: Optional[SourceSpan] = _span_field()
+    scopes: List[ScreenScope] = field(default_factory=list)
+    collections: List[ScreenCollection] = field(default_factory=list)
 
 
 @dataclass(frozen=True)

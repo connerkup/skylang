@@ -62,10 +62,12 @@ from skylang.loom.ast.nodes import (
     RelationDecl,
     ReturnStatement,
     SaveStatement,
+    ScreenCollection,
     ScreenDecl,
     ScreenHandler,
     ScreenIf,
     ScreenRoute,
+    ScreenScope,
     ScreenSend,
     ScreenValue,
     SetStatement,
@@ -1048,6 +1050,17 @@ class LanguageXTransformer(Transformer):
         entity_field = (str(mirrors[0]), str(mirrors[1])) if mirrors else None
         return "state", ScreenValue(str(name), type_name, type_args, expression,
                                     span=_meta_span(meta), mirrors=entity_field)
+
+    def screen_scope(self, meta, items):
+        return "scopes", ScreenScope(str(items[0]), span=_meta_span(meta))
+
+    def screen_scoped_state(self, meta, items):
+        kind, value = self.screen_state(meta, items)
+        value.scoped = True
+        return kind, value
+
+    def screen_collection(self, meta, items):
+        return "collections", ScreenCollection(str(items[0]), str(items[1]), span=_meta_span(meta))
 
     def screen_derive(self, meta, items):
         return "derives", self.screen_state(meta, items)[1]
