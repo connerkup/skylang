@@ -185,6 +185,8 @@ def test_native_check_fails_closed_on_screen(tmp_path):
     multiline.write_text(
         FIXTURE.read_text(encoding="utf-8").replace(
             "screen PayoutConsole via PayoutConsoleUI {", "screen PayoutConsole\n    via PayoutConsoleUI\n  {",
+        ).replace(
+            "state amount: Int = 0", "state amount: Int = 0 mirrors Payout.amount",
         ),
         encoding="utf-8",
     )

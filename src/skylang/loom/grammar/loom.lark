@@ -131,7 +131,7 @@ stitch_decl: "stitch" IDENT "{" stitch_item* "}"
 stitch_item: IDENT "(" [param ("," param)*] ")"
 
 screen_decl: "screen" IDENT "via" IDENT "{" screen_item* "}"
-?screen_item: "state" IDENT ":" type_ref "=" expression  -> screen_state
+?screen_item: "state" IDENT ":" type_ref "=" expression ["mirrors" IDENT "." IDENT] -> screen_state
             | "derive" IDENT ":" type_ref "=" expression -> screen_derive
             | "invariant" IDENT ":" expression           -> screen_invariant
             | "route" IDENT "{" route_arm+ "}"           -> screen_route

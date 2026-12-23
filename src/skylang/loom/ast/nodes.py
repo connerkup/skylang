@@ -543,6 +543,7 @@ class ScreenValue:
     type_args: List[str]
     expression: Expression
     span: Optional[SourceSpan] = _span_field()
+    mirrors: Optional[Tuple[str, str]] = None
 
 
 @dataclass

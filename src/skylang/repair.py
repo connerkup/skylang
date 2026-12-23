@@ -282,6 +282,8 @@ def _synthesize_obligation_hint(
 def _diagnostic_hint(code: str, message: str) -> str:
     if code in UI_MEMBRANE_HINTS:
         return UI_MEMBRANE_HINTS[code]
+    if code == "LXU106":
+        return "Use `mirrors Entity.field` with a declared entity field whose type matches the screen state."
     if code == "LXD002":
         return "Run `skylang collapse <target> --defaults --out impl.lx` or concretize the open/abstract declaration before building."
     if code == "LXG001":

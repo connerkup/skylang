@@ -13,7 +13,11 @@ def _value(value: ast.ScreenValue, key: str) -> dict:
     if name == "Enum" or name == "Optional<Enum>":
         enum = f"Enum({','.join(value.type_args)})"
         name = enum if name == "Enum" else f"Optional<{enum}>"
-    return {"name": value.name, "type": name, key: expression_to_source(value.expression)}
+    entry = {"name": value.name, "type": name, key: expression_to_source(value.expression)}
+    if value.mirrors:
+        entity, field = value.mirrors
+        entry["mirrors"] = {"entity": entity, "field": field}
+    return entry
 
 
 def _body(statements: list[ast.ScreenStatement], sends: set[str]) -> list[dict]:

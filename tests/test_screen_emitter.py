@@ -56,7 +56,76 @@ def compiled(build):
 
 
 def test_screen_files_typecheck(build):
-    _tsc(build, "--noEmit", "--types", "react")
+    probe = build / "screens" / "typecheck.ts"
+    probe.write_text("""
+import { PayoutConsole, useScreen } from "./index";
+
+export function useCanPay(screen: PayoutConsole.Screen, payout: string): boolean {
+  const { canDispatch } = useScreen(screen);
+  // @ts-expect-error Completion events are internal.
+  canDispatch({ type: "accept PayPayout" });
+  return canDispatch({ type: "Pay", payout });
+}
+""", encoding="utf-8")
+    _tsc(build, "--noEmit", "--types", "react", "screens/typecheck.ts")
+
+
+def test_can_dispatch_is_a_pure_preview(compiled):
+    _node(compiled, "-", script=r"""
+const assert = require("node:assert/strict");
+const { createScreen } = require("./screens/PayoutConsole");
+
+async function main() {
+  let requests = 0;
+  let notifications = 0;
+  let finish;
+  const screen = createScreen({
+    payPayout: () => {
+      requests++;
+      return new Promise(resolve => { finish = resolve; });
+    },
+  }, { monitor: true });
+  screen.subscribe(() => { notifications++; });
+
+  const before = screen.getState();
+  const pay = { type: "Pay", payout: before.pay_attempt };
+  const randomUUID = crypto.randomUUID;
+  crypto.randomUUID = () => { throw new Error("preview generated a UUID"); };
+  try {
+    assert.equal(screen.canDispatch(pay), true);
+    assert.equal(screen.canDispatch({ type: "OpenNew" }), true);
+    assert.equal(screen.canDispatch({ type: "Next" }), false);
+    assert.equal(screen.canDispatch({ type: "navigate", target: "Confirm" }), false);
+    assert.equal(screen.canDispatch({ type: "accept PayPayout", value: null }), false);
+    assert.equal(screen.canDispatch({ type: "Unknown" }), false);
+  } finally {
+    crypto.randomUUID = randomUUID;
+  }
+  assert.strictEqual(screen.getState(), before);
+  assert.equal(screen.lastRefusal, null);
+  assert.equal(notifications, 0);
+  assert.equal(requests, 0);
+
+  screen.dispatch(pay);
+  const sending = screen.getState();
+  assert.equal(sending.paying, true);
+  assert.equal(screen.canDispatch(pay), false);
+  await new Promise(setImmediate);
+  assert.equal(requests, 1);
+  assert.equal(screen.canDispatch({ type: "Cancel" }), false);
+  assert.strictEqual(screen.getState(), sending);
+  assert.equal(screen.lastRefusal, null);
+  assert.equal(notifications, 1);
+
+  finish();
+  await new Promise(setImmediate);
+  assert.equal(screen.canDispatch(pay), true);
+  assert.equal(requests, 1);
+  assert.equal(notifications, 2);
+}
+
+main().catch(error => { console.error(error); process.exitCode = 1; });
+""")
 
 
 def test_refusal_rolls_back_writes_and_sends(tmp_path):
@@ -117,8 +186,13 @@ const screen = Console.createScreen(createClient({
 }));
 const before = screen.getState();
 assert.equal(Empty.createScreen({}).route(), null);
+assert.equal(Empty.createScreen({}).canDispatch({ type: "Unknown" }), false);
+assert.equal(screen.canDispatch({ type: "Abort" }), false);
+assert.strictEqual(screen.getState(), before);
 screen.dispatch({ type: "Abort" });
 assert.strictEqual(screen.getState(), before);
+assert.equal(screen.lastRefusal, "ABORTED");
+assert.equal(screen.canDispatch({ type: "Read" }), true);
 assert.equal(screen.lastRefusal, "ABORTED");
 screen.dispatch({ type: "Read" });
 assert.equal(screen.getState().busy, true);
@@ -264,13 +338,15 @@ async function main() {
 
   const root = createRoot(window.document.getElementById("root"));
   function App() {
-    const { state, derived, lastRefusal } = useScreen(screen);
-    return createElement("span", null, [state.step, state.amount, derived.can_confirm, lastRefusal].join(":"));
+    const { state, derived, lastRefusal, canDispatch } = useScreen(screen);
+    return createElement("span", { "data-can-next": canDispatch({ type: "Next" }) },
+      [state.step, state.amount, derived.can_confirm, lastRefusal].join(":"));
   }
   await act(() => root.render(createElement(App)));
   await act(() => screen.dispatch({ type: "OpenNew" }));
   await act(() => screen.dispatch({ type: "Next" }));
   assert.equal(window.document.querySelector("span").textContent, "Vendor:0:false:MISSING_VENDOR");
+  assert.equal(window.document.querySelector("span").dataset.canNext, "false");
   await act(() => {
     screen.dispatch({ type: "SelectVendor", mode: 2 });
     screen.dispatch({ type: "Next" });
@@ -282,6 +358,7 @@ async function main() {
   await act(() => move(window, "back"));
   assert.equal(window.location.hash, prefix + "amount");
   assert.equal(window.document.querySelector("span").textContent, "Amount:2499:true:");
+  assert.equal(window.document.querySelector("span").dataset.canNext, "true");
   assert.equal(screen.getState().mode, 2);
   await act(() => move(window, "forward"));
   assert.equal(screen.route(), prefix + "confirm");

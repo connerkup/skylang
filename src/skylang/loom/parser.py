@@ -1044,8 +1044,10 @@ class LanguageXTransformer(Transformer):
         return screen
 
     def screen_state(self, meta, items):
-        name, (type_name, type_args), expression = items
-        return "state", ScreenValue(str(name), type_name, type_args, expression, span=_meta_span(meta))
+        name, (type_name, type_args), expression, *mirrors = items
+        entity_field = (str(mirrors[0]), str(mirrors[1])) if mirrors else None
+        return "state", ScreenValue(str(name), type_name, type_args, expression,
+                                    span=_meta_span(meta), mirrors=entity_field)
 
     def screen_derive(self, meta, items):
         return "derives", self.screen_state(meta, items)[1]
