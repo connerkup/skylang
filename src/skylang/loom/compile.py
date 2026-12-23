@@ -209,16 +209,26 @@ def _compile_parsed_program(
         from skylang.loom.ir.ui_ir import ui_ir
 
         if no_z3:
+            scope_diagnostics = [
+                {"stage": "screen_verify", "code": "LXU207", "severity": "error",
+                 "system": system.name, "screen": screen.name,
+                 "message": f"screen {screen.name}: proving scoped state resets requires Z3"}
+                for system in program.systems for screen in system.screens
+                if any(value.scoped for value in screen.state)
+            ]
+            failed_screens = {(item["system"], item["screen"]) for item in scope_diagnostics}
             screen_statuses = [
-                {"system": system.name, "screen": screen.name, "status": "undecided"}
+                {"system": system.name, "screen": screen.name,
+                 "status": "failed" if (system.name, screen.name) in failed_screens else "undecided"}
                 for system in program.systems for screen in system.screens
             ]
             verification = {
-                "status": "undecided", "screens": screen_statuses, "server_checked": [],
+                "status": "failed" if scope_diagnostics else "undecided",
+                "screens": screen_statuses, "server_checked": [],
                 "diagnostics": [{
                     "stage": "screen_verify", "code": "LXU202", "severity": "warning",
                     "message": "screen verification requires Z3",
-                }],
+                }, *scope_diagnostics],
             }
         else:
             from skylang.loom.verify.screens import verify_screens

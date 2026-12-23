@@ -110,6 +110,8 @@ def _emit_core(screen: ast.ScreenDecl, resolved: ResolvedSystem, transitions: Tr
     stitch = resolved.stitches[screen.stitch].stitch
     items = {item.name: item for item in stitch.items}
     route = screen.routes[0] if screen.routes else None
+    scope_field = _quote(screen.scopes[0].field) if screen.scopes else None
+    scope_type = f"State[{scope_field}]" if scope_field else "undefined"
     state = {value.name: _type(value) for value in screen.state}
     scope = {**state, **{value.name: _type(value) for value in screen.derives}}
     targets = {target.name: target for target in [*system.contracts, *system.queries]}
@@ -155,8 +157,11 @@ def _emit_core(screen: ast.ScreenDecl, resolved: ResolvedSystem, transitions: Tr
             '        break;',
         ])
     method_keys = " | ".join(_quote(methods[name]) for name in sends) or "never"
+    state_fields = [fields(screen.state), *(
+        f"  readonly {_quote(item.name)}: readonly SDK.{item.item_type}[];" for item in screen.collections
+    )]
     types = [
-        f"export interface State {{\n{fields(screen.state)}\n}}",
+        "export interface State {\n" + "\n".join(state_fields) + "\n}",
         f"export interface Derived {{\n{fields(screen.derives)}\n}}",
         f"export type ScreenClient = Pick<ReturnType<typeof SDK.createClient>, {method_keys}>;",
         _union("StitchEvent", events, export=True),
@@ -174,6 +179,7 @@ def _emit_core(screen: ast.ScreenDecl, resolved: ResolvedSystem, transitions: Tr
         init.append(f"  {state_names[value.name]} = {rendered};")
         initial_names[value.name] = state_names[value.name]
         initial_scope[value.name] = state[value.name]
+    empty_collections = "".join(f", [{_quote(item.name)}]: Object.freeze([])" for item in screen.collections)
 
     derive_names = {value.name: f"derive{index}" for index, value in enumerate(screen.derives)}
     derive_calls = {name: f"{function}(draft)" for name, function in derive_names.items()}
@@ -217,9 +223,14 @@ def _emit_core(screen: ast.ScreenDecl, resolved: ResolvedSystem, transitions: Tr
 
     switch = "\n".join(["  switch (event.type) {", *cases, "  }"]) if cases else ""
     route_table = ""
-    history = """export function bindHistory(_screen: Screen, _window: Window): () => void {
-  return () => {};
-}
+    history_selector = (
+        f"entryKey: (state: Readonly<State>) => {scope_type} | string = (s) => s[{scope_field}]"
+        if scope_field else "entryKey?: (state: Readonly<State>) => string"
+    )
+    no_route_selector = f", _{history_selector}" if scope_field else ""
+    history = f"""export function bindHistory(_screen: Screen, _window: Window{no_route_selector}): () => void {{
+  return () => {{}};
+}}
 """
     route_read = "null"
     if route:
@@ -227,7 +238,18 @@ def _emit_core(screen: ast.ScreenDecl, resolved: ResolvedSystem, transitions: Tr
         route_table = f"const routes = {{ {arms} }} as const;"
         route_read = f"routes[state[{_quote(route.field)}]]"
         order = ", ".join(_quote(name) for name, _ in route.arms)
-        history = _HISTORY.replace("ROUTE_ORDER", f"[{order}]")
+        history = _HISTORY.substitute(
+            order=f"[{order}]",
+            selector=history_selector,
+            scope_setup=(
+                f"  const scopeKey = {_quote(f'__skylangScope:{system.name}.{screen.name}')};\n"
+                if scope_field else ""
+            ),
+            pushed_state="{ [scopeKey]: key }" if scope_field else "null",
+            check_scope=_CHECK_HISTORY_SCOPE if scope_field else "",
+            replace_if="!hasScope || entry[scopeKey] !== key || " if scope_field else "",
+            replaced_state="{ ...entry, [scopeKey]: key }" if scope_field else "window.history.state",
+        )
 
     effect_runner = ""
     if sends:
@@ -243,6 +265,23 @@ PERFORM
 """.replace("PERFORM", "\n".join(perform))
 
     public_tags = [*items, "navigate"] if route else list(items)
+    set_collection = ""
+    collection_method = ""
+    if screen.collections:
+        collection_names = [_quote(item.name) for item in screen.collections]
+        scope_value = f"state[{scope_field}]" if scope_field else "undefined"
+        set_collection = _SET_COLLECTION.substitute(
+            collection_names=", ".join(collection_names), collection_keys=" | ".join(collection_names),
+            scope_type=scope_type, scope_value=scope_value,
+        )
+        collection_method = "    setCollection,\n"
+    reset_collections = ""
+    if scope_field and screen.collections:
+        reset_collections = (
+            f"    if (result.draft[{scope_field}] !== state[{scope_field}]) {{\n"
+            f"      result.draft = {{ ...result.draft{empty_collections} }};\n"
+            "    }\n"
+        )
     store = _STORE.substitute(
         route_read=route_read,
         effect_runner=effect_runner,
@@ -257,13 +296,16 @@ PERFORM
         notify=_NOTIFY_WITH_EFFECTS.strip("\n") if sends else "    if (notifyCommit) notify();",
         public_events=json.dumps(public_tags),
         pending_preview=" || [...pending.values()].some(count => count > 0)" if sends else "",
+        set_collection=set_collection,
+        collection_method=collection_method,
+        reset_collections=reset_collections,
     )
     return "\n\n".join([
         'import type * as SDK from "../client";',
         "\n\n".join(types),
         _EXPRESSION_HELPERS.strip(),
         "\n".join(["function initialState(): State {", "  const draft: State = Object.create(null);",
-                   *init, "  return { ...draft };", "}"]),
+                   *init, f"  return {{ ...draft{empty_collections} }};", "}"]),
         *derives,
         f"function calculate(draft: State): Readonly<Derived> {{\n  return {{ {derived_fields} }};\n}}",
         monitor,
@@ -355,7 +397,7 @@ $monitor_step
     }
 
 $pending
-    const changed = (Object.keys(result.draft) as (keyof State)[]).some(
+$reset_collections    const changed = (Object.keys(result.draft) as (keyof State)[]).some(
       (key) => !Object.is(state[key], result.draft[key]),
     );
     const notifyCommit = changed || lastRefusal !== null;
@@ -363,13 +405,13 @@ $pending
     if (changed) state = Object.freeze(result.draft);
 $notify
   }
-$effect_runner
+$effect_runner$set_collection
   return {
     getState: () => state,
     derived: () => calculate(state),
     dispatch: (event: ScreenEvent) => { if (isPublicEvent(event)) apply(event); },
     canDispatch,
-    subscribe(listener: () => void) {
+$collection_method    subscribe(listener: () => void) {
       listeners.add(listener);
       return () => { listeners.delete(listener); };
     },
@@ -379,6 +421,19 @@ $effect_runner
 }
 
 export type Screen = ReturnType<typeof createScreen>;
+""")
+
+
+_SET_COLLECTION = Template("""
+  const collectionNames = new Set<string>([$collection_names]);
+
+  function setCollection<Name extends $collection_keys>(
+    name: Name, scopeValue: $scope_type, items: State[Name],
+  ): void {
+    if (scopeValue !== $scope_value || !collectionNames.has(name)) return;
+    state = Object.freeze({ ...state, [name]: Object.freeze([...items]) });
+    notify();
+  }
 """)
 
 
@@ -402,16 +457,25 @@ _NOTIFY_WITH_EFFECTS = """
 """
 
 
-_HISTORY = """export function bindHistory(
-  screen: Screen, window: Window, entryKey?: (state: Readonly<State>) => string,
+_CHECK_HISTORY_SCOPE = """    const entry = window.history.state;
+    const hasScope = entry != null && Object.hasOwn(entry, scopeKey);
+    if (hasScope && entry[scopeKey] !== key) {
+      if (routeUrl(route).hash !== hash) window.history.replaceState(entry, "", routeUrl(route));
+      return;
+    }
+"""
+
+
+_HISTORY = Template("""export function bindHistory(
+  screen: Screen, window: Window, $selector,
 ): () => void {
-  const order: NavigateEvent["target"][] = ROUTE_ORDER;
+  const order: NavigateEvent["target"][] = $order;
   const routeUrl = (hash: string) => {
     const url = new URL(window.location.href);
     url.hash = hash;
     return url;
   };
-  let route = screen.route();
+$scope_setup  let route = screen.route();
   let key = entryKey?.(screen.getState());
   let navigating = false;
 
@@ -423,13 +487,13 @@ _HISTORY = """export function bindHistory(
     if (next === route && !keyChanged) return;
     route = next;
     if (!navigating && (keyChanged || routeUrl(route).hash !== window.location.hash)) {
-      window.history.pushState(null, "", routeUrl(route));
+      window.history.pushState($pushed_state, "", routeUrl(route));
     }
   });
 
   function readHash(initial = false) {
     const hash = window.location.hash;
-    const index = order.findIndex((target) => routeUrl(routes[target]).hash === hash);
+$check_scope    const index = order.findIndex((target) => routeUrl(routes[target]).hash === hash);
     navigating = true;
     try {
       if (index >= 0 && (initial || routeUrl(screen.route()).hash !== hash)) {
@@ -440,8 +504,8 @@ _HISTORY = """export function bindHistory(
         }
       }
       route = screen.route();
-      if (routeUrl(route).hash !== hash) {
-        window.history.replaceState(window.history.state, "", routeUrl(route));
+      if (${replace_if}routeUrl(route).hash !== hash) {
+        window.history.replaceState($replaced_state, "", routeUrl(route));
       }
     } finally {
       navigating = false;
@@ -458,7 +522,7 @@ _HISTORY = """export function bindHistory(
     window.removeEventListener("hashchange", navigate);
   };
 }
-"""
+""")
 
 
 _REACT = """import { useSyncExternalStore } from "react";

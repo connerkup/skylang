@@ -186,7 +186,8 @@ def test_native_check_fails_closed_on_screen(tmp_path):
         FIXTURE.read_text(encoding="utf-8").replace(
             "screen PayoutConsole via PayoutConsoleUI {", "screen PayoutConsole\n    via PayoutConsoleUI\n  {",
         ).replace(
-            "state amount: Int = 0", "state amount: Int = 0 mirrors Payout.amount",
+            "state amount: Int = 0",
+            "scope tenant\n    scoped state amount: Int = 0 mirrors Payout.amount\n    collection rows: Payout",
         ),
         encoding="utf-8",
     )

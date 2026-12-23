@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Loom screens can declare `scope`, `scoped state`, and `collection` projections. LXU207 requires handlers to restore scoped state to its initial value when the scope changes. Generated stores clear collections on scope changes, ignore collection updates for a different scope, and use the declared scope for browser history (#113).
+
 - Loom screen state can declare `mirrors Entity.field` so the verifier checks fully mirrored contract preconditions at each send. Generated screen stores and the React `useScreen` hook expose `canDispatch(event)` for checking whether a control should be enabled (#112).
 
 - UIVerify has a SkyLang starter and reference console with verified Loom screens, a locked PayoutRail transport, and compiler and UI checks before bundling. See the [screens guide](docs/SCREENS.md) for workflow and examples (#91).

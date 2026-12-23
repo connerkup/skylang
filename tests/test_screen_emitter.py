@@ -128,6 +128,121 @@ main().catch(error => { console.error(error); process.exitCode = 1; });
 """)
 
 
+def test_scoped_collections_and_history(tmp_path):
+    source = tmp_path / "scoped.lx"
+    source.write_text(FIXTURE.read_text(encoding="utf-8").replace(
+        "    state amount: Int = 0",
+        "    scope tenant\n    scoped state amount: Int = 0\n"
+        "    collection rows: Payout\n    collection recent: Payout",
+    ).replace(
+        "      tenant = next_tenant",
+        '      tenant = next_tenant\n      ensure tenant != "blocked" else reject("BLOCKED")',
+    ), encoding="utf-8")
+    generated = TSCHECK / "generated"
+    generated.mkdir(exist_ok=True)
+    with TemporaryDirectory(prefix="screen-scoped-", dir=generated) as path:
+        workdir = Path(path)
+        result = build_project(source, workdir, use_cache=False)
+        assert not result.halted, result.diagnostics
+        probe = workdir / "screens" / "typecheck.ts"
+        probe.write_text("""
+import type { Payout } from "../client";
+import { PayoutConsole } from "./index";
+
+export function project(screen: PayoutConsole.Screen, item: Payout) {
+  screen.setCollection("rows", "", [item]);
+  // @ts-expect-error Only declared collections can be updated.
+  screen.setCollection("tenant", "", []);
+  // @ts-expect-error The scope value must match the declared scope type.
+  screen.setCollection("rows", 4, [item]);
+  // @ts-expect-error Collection items must match the SDK item type.
+  screen.setCollection("rows", "", [4]);
+  // @ts-expect-error Collections cannot be assigned.
+  screen.getState().rows = [];
+  // @ts-expect-error Collection arrays are readonly.
+  screen.getState().rows.push(item);
+}
+""", encoding="utf-8")
+        _tsc(workdir, "--outDir", "compiled", "screens/typecheck.ts")
+        _node(workdir / "compiled", "-", script=r"""
+const assert = require("node:assert/strict");
+const { JSDOM } = require("jsdom");
+const { createScreen, bindHistory } = require("./screens/PayoutConsole");
+const url = "https://payouts.test/#/payouts";
+const client = {};
+
+async function main() {
+  const { window } = new JSDOM("", { url });
+  const screen = createScreen(client);
+  const unbind = bindHistory(screen, window);
+  const snapshots = [];
+  screen.subscribe(() => snapshots.push(screen.getState()));
+  const oldRow = { id: "old", amount: 1, mode: 1, paid: false, available_funds: 100 };
+  const newRow = { ...oldRow, id: "new" };
+  assert.deepEqual(screen.getState().rows, []);
+  assert.deepEqual(screen.getState().recent, []);
+
+  const rows = [oldRow];
+  screen.setCollection("rows", "", rows);
+  screen.setCollection("recent", "", [oldRow]);
+  rows.pop();
+  assert.deepEqual(screen.getState().rows, [oldRow]);
+  const prior = screen.getState();
+  const notifications = snapshots.length;
+  screen.setCollection("rows", "next", [newRow]);
+  assert.strictEqual(screen.getState(), prior);
+  assert.equal(snapshots.length, notifications);
+
+  screen.dispatch({ type: "SwitchTenant", tenant: "blocked" });
+  assert.equal(screen.lastRefusal, "BLOCKED");
+  assert.strictEqual(screen.getState(), prior);
+  screen.dispatch({ type: "SwitchTenant", tenant: "" });
+  assert.deepEqual(screen.getState().rows, [oldRow]);
+  assert.equal(window.history.length, 1);
+
+  screen.dispatch({ type: "OpenNew" });
+  assert.equal(window.location.hash, "#/payouts/new/vendor");
+  screen.dispatch({ type: "SwitchTenant", tenant: "next" });
+  const committed = snapshots.at(-1);
+  assert.equal(committed.tenant, "next");
+  assert.deepEqual(committed.rows, []);
+  assert.deepEqual(committed.recent, []);
+  assert.equal(window.location.hash, "#/payouts");
+  assert.equal(window.history.length, 3);
+
+  screen.setCollection("rows", "next", [newRow]);
+  const active = screen.getState();
+  screen.setCollection("rows", "", [oldRow]);
+  assert.strictEqual(screen.getState(), active);
+  const popped = new Promise(resolve => window.addEventListener("popstate", resolve, { once: true }));
+  window.history.back();
+  await popped;
+  assert.strictEqual(screen.getState(), active);
+  assert.equal(screen.getState().step, "List");
+  assert.deepEqual(screen.getState().rows, [newRow]);
+  assert.equal(window.location.hash, "#/payouts");
+  unbind();
+  window.close();
+
+  const normal = new JSDOM("", { url }).window;
+  const defaults = createScreen(client);
+  bindHistory(defaults, normal);
+  defaults.dispatch({ type: "SwitchTenant", tenant: "next" });
+  assert.equal(normal.history.length, 2);
+  normal.close();
+
+  const custom = new JSDOM("", { url }).window;
+  const explicit = createScreen(client);
+  bindHistory(explicit, custom, () => "same-history-key");
+  explicit.dispatch({ type: "SwitchTenant", tenant: "next" });
+  assert.equal(custom.history.length, 1);
+  custom.close();
+}
+
+main().catch(error => { console.error(error); process.exitCode = 1; });
+""")
+
+
 def test_refusal_rolls_back_writes_and_sends(tmp_path):
     source = tmp_path / "rollback.lx"
     source.write_text("""
