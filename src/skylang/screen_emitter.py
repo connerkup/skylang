@@ -255,8 +255,8 @@ PERFORM
         pending_state="  const pending = new Map<string, number>();" if sends else "",
         pending=_PENDING.strip("\n") if sends else "",
         notify=_NOTIFY_WITH_EFFECTS.strip("\n") if sends else "    if (notifyCommit) notify();",
-        public_events=f"  const publicEvents = new Set<string>({json.dumps(public_tags)});" if sends else "",
-        dispatch="if (publicEvents.has(event.type)) apply(event);" if sends else "apply(event);",
+        public_events=json.dumps(public_tags),
+        pending_preview=" || [...pending.values()].some(count => count > 0)" if sends else "",
     )
     return "\n\n".join([
         'import type * as SDK from "../client";',
@@ -319,18 +319,32 @@ $trace_setup
   let lastRefusal: string | null = null;
   const listeners = new Set<() => void>();
 $pending_state
-$public_events
+  const publicEvents = new Set<string>($public_events);
+
+  function isPublicEvent(event: { type: string }): boolean {
+    return publicEvents.has(event.type);
+  }
 
   function notify() {
     for (const listener of [...listeners]) listener();
   }
 
-  function apply(event: ScreenEvent | Completion) {
+  function evaluate(event: ScreenEvent | Completion, freshUuid: () => string): Reduction {
     // The reducer yields only when a Loom expression needs a fresh UUID.
     const reducer = reduce(state, event);
     let step = reducer.next();
-    while (!step.done) step = reducer.next(crypto.randomUUID());
-    const result = step.value;
+    while (!step.done) step = reducer.next(freshUuid());
+    return step.value;
+  }
+
+  function canDispatch(event: ScreenEvent): boolean {
+    if (!isPublicEvent(event)$pending_preview) return false;
+    // Loom UUIDs can only be compared for equality. A unique token models a fresh UUID.
+    return !("refusal" in evaluate(event, () => Symbol() as unknown as string));
+  }
+
+  function apply(event: ScreenEvent | Completion) {
+    const result = evaluate(event, () => crypto.randomUUID());
 $monitor_step
     if ("refusal" in result) {
       if (lastRefusal !== result.refusal) {
@@ -353,7 +367,8 @@ $effect_runner
   return {
     getState: () => state,
     derived: () => calculate(state),
-    dispatch: (event: ScreenEvent) => { $dispatch },
+    dispatch: (event: ScreenEvent) => { if (isPublicEvent(event)) apply(event); },
+    canDispatch,
     subscribe(listener: () => void) {
       listeners.add(listener);
       return () => { listeners.delete(listener); };
@@ -453,13 +468,15 @@ export function useScreen<State, Derived, Event, Route>(screen: {
   getState: () => State;
   derived: () => Derived;
   dispatch: (event: Event) => void;
+  canDispatch: (event: Event) => boolean;
   route: () => Route;
   readonly lastRefusal: string | null;
 }) {
   const state = useSyncExternalStore(screen.subscribe, screen.getState, screen.getState);
   const getRefusal = () => screen.lastRefusal;
   const lastRefusal = useSyncExternalStore(screen.subscribe, getRefusal, getRefusal);
-  return { state, derived: screen.derived(), dispatch: screen.dispatch, route: screen.route(), lastRefusal };
+  return { state, derived: screen.derived(), dispatch: screen.dispatch, canDispatch: screen.canDispatch,
+           route: screen.route(), lastRefusal };
 }
 """
 

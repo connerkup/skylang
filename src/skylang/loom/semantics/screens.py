@@ -23,9 +23,9 @@ def _type(declaration) -> ScreenType:
     return declaration.type_name, tuple(declaration.type_args)
 
 
-def _error(screen, node, message, hint, code="LXU105"):
+def _error(screen, node, message, hint=None, code="LXU105"):
     raise ResolutionError(
-        f"screen {screen.name}: {message}; hint: {hint}",
+        f"screen {screen.name}: {message}" + (f"; hint: {hint}" if hint else ""),
         code=code,
         span=node.span or screen.span,
     )
@@ -162,6 +162,16 @@ def _value_scope(screen, resolved):
     state: dict[str, ScreenType] = {}
     for value in screen.state:
         name, args = scope[value.name]
+        if value.mirrors:
+            entity, field = value.mirrors
+            resolved_entity = resolved.entities.get(entity)
+            if resolved_entity is None:
+                _error(screen, value, f"unknown mirrored entity {entity!r}", code="LXU106")
+            declared = next((item for item in resolved_entity.entity.fields if item.name == field), None)
+            if declared is None:
+                _error(screen, value, f"unknown mirrored field {entity}.{field}", code="LXU106")
+            if _type(declared) != (name, args):
+                _error(screen, value, f"state {value.name!r} must match the type of {entity}.{field}", code="LXU106")
         base = _unwrap_optional(name) or name
         allowed = {"Bool", "Int", "Enum"} if base != name else {"Bool", "Int", "Enum", "UUID", "String"}
         if base not in allowed:

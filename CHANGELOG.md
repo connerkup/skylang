@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Loom screen state can declare `mirrors Entity.field` so the verifier checks fully mirrored contract preconditions at each send. Generated screen stores and the React `useScreen` hook expose `canDispatch(event)` for checking whether a control should be enabled (#112).
+
 - UIVerify has a SkyLang starter and reference console with verified Loom screens, a locked PayoutRail transport, and compiler and UI checks before bundling. See the [screens guide](docs/SCREENS.md) for workflow and examples (#91).
 
 - Run `skylang check-ui <ui_path>` to catch direct generated-client imports and network calls in rendering code. Pass `--build-dir` to also catch browser history mutations when a Loom screen declares a route, `--allow-file` to exempt a transport adapter, or `--json` for structured diagnostics (#89).

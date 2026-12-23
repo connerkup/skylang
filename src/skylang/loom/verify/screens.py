@@ -120,6 +120,7 @@ class _Contract:
     params: dict
     preconditions: list = field(default_factory=list)
     server_checked: list = field(default_factory=list)
+    mirrors: list = field(default_factory=list)
     rejects: dict[str, bool] = field(default_factory=dict)
     undecided: bool = False
 
@@ -142,8 +143,8 @@ class _Types:
         )
 
 
-def _contract_model(types, transition):
-    """Find reject sites with a feasible prefix and project preconditions onto inputs."""
+def _contract_model(types, transition, mirrors):
+    """Find feasible reject sites and project preconditions onto inputs and mirrored state."""
     def reject_sites(operations):
         return [
             stmt for stmt in _walk_operations(operations)
@@ -156,13 +157,13 @@ def _contract_model(types, transition):
     if not operations:
         return _Contract({})
 
-    params, symbols, domains = {}, set(), []
+    params, client_symbols, domains = {}, set(), []
     for name, type_name in transition.params.items():
         value, free, premises = types.alloc(f"contract:{transition.contract}:{name}", (
             type_name, transition.param_type_args.get(name, ()),
         ))
         params[name] = value
-        symbols.update(free)
+        client_symbols.update(free)
         domains.extend(premises)
     model = _Contract(params)
     candidates = {}
@@ -179,11 +180,11 @@ def _contract_model(types, transition):
     def evaluate(expr, path):
         return _expr(expr, path.names, types.enums, type_of=type_of)
 
-    def param_only(value):
-        return set(get_vars(value)) <= symbols
+    def client_only(value):
+        return set(get_vars(value)) <= client_symbols
 
     def refine(path, condition):
-        client = z3.And(path.client_condition, condition) if param_only(condition) else path.client_condition
+        client = z3.And(path.client_condition, condition) if client_only(condition) else path.client_condition
         return replace(path, condition=z3.And(path.condition, condition), client_condition=client)
 
     def reject(code, condition):
@@ -203,7 +204,7 @@ def _contract_model(types, transition):
             if isinstance(stmt, ast.EnsureStatement):
                 value = evaluate(stmt.condition, path)
                 reject(stmt.reject_code, z3.And(path.condition, z3.Not(value)))
-                if param_only(value):
+                if client_only(value):
                     model.preconditions.append((stmt, z3.Implies(path.client_condition, value)))
                 elif set(get_vars(value)) & db_symbols:
                     model.server_checked.append((stmt, expression_to_source(stmt.condition)))
@@ -216,7 +217,12 @@ def _contract_model(types, transition):
                 exists = z3.FreshBool("row_exists")
                 entity = types.entities[stmt.entity]
                 row, free, premises = types.alloc(f"row:{exists}", (stmt.entity, ()))
-                db_symbols.update([exists, *free])
+                for field, state_names in mirrors.get(stmt.entity, {}).items():
+                    value = row[field]
+                    model.mirrors.append((value, state_names))
+                    client_symbols.update((value.is_some, value.value) if isinstance(value, Z3Optional) else (value,))
+                db_symbols.add(exists)
+                db_symbols.update(set(free) - client_symbols)
                 agree = [
                     z3.Implies(key == prior_key, z3.And(exists == prior_exists,
                         z3.Implies(exists, _sym_equal(row, prior_row))))
@@ -300,6 +306,11 @@ class _Screen:
         self.diagnostics = []
         self.server_checked = []
         self.state_types = {item.name: _type(item) for item in screen.state}
+        mirrors = {}
+        for item in screen.state:
+            if item.mirrors:
+                entity, field = item.mirrors
+                mirrors.setdefault(entity, {}).setdefault(field, []).append(item.name)
         self.derives = {item.name: item for item in screen.derives}
         self.enums = {value for name, values in [*self.state_types.values(), *map(_type, screen.derives)]
                       if name in {"Enum", "Optional<Enum>"} for value in values}
@@ -315,7 +326,7 @@ class _Screen:
                 self.contracts[name] = _Contract({}, rejects={code: True for code in _query_reject_codes(transitions[name])})
                 continue
             try:
-                contract = _contract_model(types, transitions[name])
+                contract = _contract_model(types, transitions[name], mirrors)
             except (SymbolicUnsupported, z3.Z3Exception) as exc:
                 self.report("LXU202", f"cannot verify send {name} ({exc})", send.span)
                 continue
@@ -442,6 +453,11 @@ class _Screen:
                         bindings = [
                             _sym_equal(contract.params[name], arg) for name, arg in arguments.items()
                         ]
+                        # Bind lookup fields to their mirrors in the draft at the send site.
+                        bindings.extend(
+                            z3.Or(*(_sym_equal(value, path.state[name]) for name in state_names))
+                            for value, state_names in contract.mirrors
+                        )
                         for pre, condition in contract.preconditions:
                             self.check("LXU203", f"send {stmt.target} does not establish {expression_to_source(pre.condition)}",
                                        stmt.span, event, z3.And(path.condition, *bindings, z3.Not(condition)))
