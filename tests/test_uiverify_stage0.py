@@ -23,12 +23,13 @@ def test_uiverify_contract_is_byte_identical():
         assert {path.name: path.read_bytes() for path in (arm / "docs").iterdir()} == canonical
 
 
-@pytest.fixture(scope="module", params=ARMS)
+@pytest.fixture(scope="module", params=["react", "reference", "skylang-reference"])
 def bundle(request, tmp_path_factory):
-    return stage0_frontend(request.param, tmp_path_factory.mktemp("bundle") / "console.js")
+    return request.param, stage0_frontend(request.param, tmp_path_factory.mktemp("bundle") / "console.js")
 
 
 def test_uiverify_wizard_history_and_cancel(bundle):
+    arm, bundle = bundle
     requests = []
 
     class Accounts(BaseHTTPRequestHandler):
@@ -70,7 +71,9 @@ def test_uiverify_wizard_history_and_cancel(bundle):
                 assert driver.step("forward")["hash"] == "#/payouts"
                 assert driver.step("type", testid="tenant-switcher", value="south")["hash"] == "#/payouts"
                 assert driver.step("back")["hash"] == "#/payouts"
-                assert driver.step("back")["hash"] == VENDOR_ROUTE
+                snapshot = driver.step("back")
+                assert snapshot["hash"] == ("#/payouts" if arm == "skylang-reference" else VENDOR_ROUTE)
+                assert element(snapshot, "tenant-switcher")["value"] == "south"
         finally:
             server.shutdown()
             thread.join()

@@ -1,14 +1,8 @@
-import type { Screen, ScreenClient } from "./generated/screens/PayoutConsole";
+import type { Screen, ScreenClient, State } from "./generated/screens/PayoutConsole";
 
 type Tenant = { id: string; label: string; token: string };
 type Account = { available: number; reserved: number; spent: number };
-type Payout = {
-  id: string;
-  amount: number;
-  fee: number;
-  status: "Pending" | "Charging" | "Paid" | "Failed";
-};
-type Rows = { tenant: string; payouts: Payout[] };
+type Payout = State["payouts"][number];
 type Endpoint = "/accounts/read" | "/payouts/read" | "/payouts/create" | "/payouts/pay";
 
 declare global {
@@ -29,8 +23,6 @@ class RequestError extends Error {
 
 export function createTransport({ tenants, payoutIds }: Window["UIVERIFY"]) {
   const tokens = new Map(tenants.map(tenant => [tenant.id, tenant.token]));
-  const listeners = new Set<() => void>();
-  let rows: Rows = { tenant: "", payouts: [] };
   let epoch = 0;
 
   async function post<T>(tenant: string, path: Endpoint, body = {}): Promise<T> {
@@ -58,15 +50,22 @@ export function createTransport({ tenants, payoutIds }: Window["UIVERIFY"]) {
         Promise.all(knownPayouts(tenant).map(payoutId => post<Payout>(tenant, "/payouts/read", { payoutId }))),
       ]);
       if (current !== epoch) return;
-      rows = { tenant, payouts };
       screen.dispatch({
         type: "AccountLoaded", request, funds: balance.available, held: balance.reserved, settled: balance.spent,
       });
-      for (const listener of listeners) listener();
+      screen.setCollection("payouts", tenant, payouts);
     } catch (cause) {
       if (current === epoch) screen.dispatch({ type: "AccountRejected", request, code: rejectCode(cause) });
     }
   }
+
+  const payPayout: ScreenClient["retryPayout"] = async ({ tenant, payoutId }, options) => {
+    const key = "attempt:" + tenant + ":" + payoutId;
+    const attemptId = sessionStorage.getItem(key) ?? options?.idempotencyKey ?? crypto.randomUUID();
+    sessionStorage.setItem(key, attemptId);
+    await post<Payout>(tenant, "/payouts/pay", { payoutId, attemptId });
+    return null;
+  };
 
   const client: ScreenClient = {
     async createPayout({ tenant, payoutId, amount, mode }) {
@@ -74,13 +73,8 @@ export function createTransport({ tenants, payoutIds }: Window["UIVERIFY"]) {
       localStorage.setItem("payouts:" + tenant, JSON.stringify([...new Set([...knownPayouts(tenant), row.id])]));
       return null;
     },
-    async payPayout({ tenant, payoutId }, options) {
-      const key = "attempt:" + tenant + ":" + payoutId;
-      const attemptId = sessionStorage.getItem(key) ?? options?.idempotencyKey ?? crypto.randomUUID();
-      sessionStorage.setItem(key, attemptId);
-      await post<Payout>(tenant, "/payouts/pay", { payoutId, attemptId });
-      return null;
-    },
+    payPayout,
+    retryPayout: payPayout,
   };
 
   return {
@@ -99,11 +93,6 @@ export function createTransport({ tenants, payoutIds }: Window["UIVERIFY"]) {
         ++epoch;
         unsubscribe();
       };
-    },
-    getRows: () => rows,
-    subscribe(listener: () => void) {
-      listeners.add(listener);
-      return () => { listeners.delete(listener); };
     },
   };
 }

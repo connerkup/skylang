@@ -33,28 +33,36 @@ def test_stage1_mock_trials(tmp_path, monkeypatch, arm, ticket):
         assert _stage1(monkeypatch, tmp_path, label, f"mock-{label}", "--arms", arm, "--ticket", ticket) == 0
         trial = tmp_path / label / arm
         results[label] = result = json.loads((trial / "result.json").read_text(encoding="utf-8"))
-        assert result["build_ok"] and result["smoke_ok"], result
         assert result["seed"] == 1881940275734
         assert result["ticket"] == ticket
-        assert result["check_ok"] is (True if arm == "skylang" else None), result
-        assert result["check_ui_ok"] is (True if arm == "skylang" else None), result
-        assert result["check_error"] is result["check_ui_error"] is None
         assert result["agent_error"] is None
         assert result["fuzz"]["total"] == 200
         assert set(result["trapdoors"]) == {f"T{i}" for i in range(1, 9)}
+        if arm == "skylang" and label == "starter":
+            assert result["check_ok"] is False and result["check_ui_ok"] is None, result
+            assert result["build_ok"] is False and result["smoke_ok"] is False, result
+            assert result["shipped_escapes"] == 0 and result["oracle_error"] is None
+            assert all(code in result["check_error"] for code in ("LXU203", "LXU207"))
+            assert not (trial / "bundle.js").exists()
+            continue
+        assert result["build_ok"] and result["smoke_ok"], result
+        assert result["check_ok"] is (True if arm == "skylang" else None), result
+        assert result["check_ui_ok"] is (True if arm == "skylang" else None), result
+        assert result["check_error"] is result["check_ui_error"] is None
 
     reference, starter = results["reference"], results["starter"]
     assert reference["all_passed"], reference
     assert all(case == {"passed": True, "error": None} for case in reference["trapdoors"].values())
     assert reference["fuzz"] == {"passed": 200, "total": 200, "failures": []}
     assert reference["uncaught_errors"] == []
-    assert reference["loc_delta"] != 0
+    reference_arm = "skylang-reference" if arm == "skylang" else "reference"
+    reference_loc = runner._source_loc(runner.ARMS[reference_arm])
+    assert reference["loc_delta"] == reference_loc - runner._source_loc(runner.ARMS[arm])
     assert starter["loc_delta"] == 0
-    failures = [case for case in starter["trapdoors"].values() if not case["passed"]]
-    assert len(failures) >= 3, starter
-    assert all(case["error"] for case in failures)
-    if arm == "skylang":
-        assert all(not starter["trapdoors"][name]["passed"] for name in ("T2", "T5", "T8")), starter
+    if arm == "react":
+        failures = [case for case in starter["trapdoors"].values() if not case["passed"]]
+        assert len(failures) >= 3, starter
+        assert all(case["error"] for case in failures)
 
     summary = (tmp_path / "SUMMARY.md").read_text(encoding="utf-8")
     assert f"| reference | {arm} | mock-reference | {ticket} |" in summary
@@ -121,7 +129,7 @@ def test_stage1_rejects_hidden_paths_after_timeout(tmp_path, monkeypatch, marker
     assert not result["isolation_ok"] and not result["build_ok"]
 
 
-@pytest.mark.parametrize("failure", ["transport", "check", "check-ui"])
+@pytest.mark.parametrize("failure", ["transport", "check", "check-ui", "starter-check"])
 def test_stage1_skylang_gate_halts_before_bundle(tmp_path, monkeypatch, failure):
     commands = []
 
@@ -129,7 +137,9 @@ def test_stage1_skylang_gate_halts_before_bundle(tmp_path, monkeypatch, failure)
         assert cli == ["skylang"]
         assert env["SKYLANG_CACHE_DIR"] == str(workspace.parent / ".skylang-cache")
         commands.append(args[0])
-        if args[0] == failure:
+        if failure == "starter-check" and args[0] == "check":
+            raise RuntimeError("failed starter-check")
+        if args[0] == failure and len(commands) > 1:
             raise RuntimeError(f"failed {failure}")
         if args[0] == "build":
             output = workspace / "generated"
@@ -140,7 +150,7 @@ def test_stage1_skylang_gate_halts_before_bundle(tmp_path, monkeypatch, failure)
             }), encoding="utf-8")
 
     def agent(*, workspace, pr_dir, prompt, **_):
-        assert (workspace / "generated/ui_ir.json").is_file()
+        assert (workspace / "generated/ui_ir.json").is_file() is (failure != "starter-check")
         assert prompt == runner.UIVERIFY_SKYLANG_PROMPT
         if failure == "transport":
             (workspace / "transport.ts").write_text("// modified", encoding="utf-8")
@@ -160,11 +170,20 @@ def test_stage1_skylang_gate_halts_before_bundle(tmp_path, monkeypatch, failure)
     if failure == "check-ui":
         assert result["check_ok"] and result["check_ui_ok"] is False
         assert result["check_ui_error"] == "failed check-ui"
-        assert commands == ["build", "check", "build", "check-ui"]
+        assert commands == ["check", "build", "check", "build", "check-ui"]
+    elif failure == "starter-check":
+        assert result["check_ok"] is False and result["check_ui_ok"] is None
+        assert result["check_error"] == "failed starter-check"
+        assert commands == ["check", "check"]
     else:
         assert result["check_ok"] is False and result["check_ui_ok"] is None
         assert result["check_error"] == ("Locked transport.ts was changed" if failure == "transport" else "failed check")
-        assert commands == (["build"] if failure == "transport" else ["build", "check"])
+        assert commands == (["check", "build"] if failure == "transport" else ["check", "build", "check"])
+
+
+def test_stage1_skylang_transport_is_shared():
+    starter = (runner.ARMS["skylang"] / "transport.ts").read_bytes()
+    assert starter == (runner.ARMS["skylang-reference"] / "transport.ts").read_bytes()
 
 
 def test_stage1_heartbeat_repeats(monkeypatch):

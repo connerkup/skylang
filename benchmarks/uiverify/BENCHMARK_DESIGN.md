@@ -48,20 +48,33 @@ python -m benchmarks.uiverify.run_uiverify stage1 --arms skylang --ticket produc
 python -m benchmarks.uiverify.run_uiverify stage1 --arms skylang --ticket product --driver mock-starter --label starter --out /tmp/uiverify
 ```
 
-The SkyLang starter runs the v1 smoke flow and ships with a buildable wizard,
-single-flight guards, and reject handling. It relies on the server to
-reject unaffordable payments (T2), leaves the old tenant's balances and rows visible
-until the next read (T5), and renders the clicked payout as Paid while the
-payment is pending (T8). The agent owns the screen rules and React wiring,
-including button enablement, tenant-bound rendering, and server-backed
-status display. Both workspaces use the same locked `transport.ts`. It
-maps the generated client to PayoutRail, dispatches read results, and ignores
-superseded responses.
+The console declares `scoped state available: Int = 0 mirrors Account.available`.
+The mirror promotes the affordability precondition from server-checked
+`LXU204` to a hard `LXU203` obligation at the Pay send. With `scope tenant`,
+`LXU207` requires every `scoped state` field to reset when the tenant changes.
+The declaration checks report `LXU106` for invalid mirrors, `LXU107` for invalid
+scope declarations, and `LXU108` for invalid collection types or assignments.
 
-Stage 1 provisions the SkyLang CLI outside the checkout and prebuilds the
-starter. After the agent runs, the runner checks the transport hash, verifies
-and rebuilds `console.lx`, and checks the rendering with the adapter
-allow-listed. A gate failure halts before bundling and ships zero behavioral
-escapes. The result records the compiler and membrane outcomes separately.
-The oracle is still required to assess DOM affordances, server responses,
-and the policies missing from the starter's declarations.
+The locked `transport.ts` maps the generated client to PayoutRail, including
+Pay and Retry. It ignores superseded responses and publishes rows via
+`setCollection("payouts", tenant, payouts)`. The generated store clears the
+`collection payouts: PayoutRow` projection on a scope change and ignores
+updates for a different scope. React reads `state.payouts` and uses the
+declared tenant scope through `bindHistory(screen, window)`. The fuzz model
+tracks the tenant of SkyLang history entries and checks that Back and Forward
+leave the active route in place when an entry belongs to another tenant.
+
+The starter omits the Pay affordability guard and the scoped balance resets.
+It also renders the clicked payout as Paid while the payment is pending (T8).
+The reference uses `canDispatch(event)` for button enablement and renders
+server-backed payout statuses. It passes all eight trapdoors and 200 seeded
+fuzz sequences.
+
+Stage 1 provisions the SkyLang CLI outside the checkout and builds the starter
+when its initial check passes. The agent stage can proceed after a failed
+initial check. The runner then checks the transport hash, verifies and
+rebuilds `console.lx`, and checks the rendering with the adapter allow-listed.
+With `mock-starter`, both `LXU203` and `LXU207` halt the trial before bundling
+with zero shipped escapes. The result records the compiler and UI checks
+separately. The oracle assesses DOM affordances and server responses on the
+bundled reference.

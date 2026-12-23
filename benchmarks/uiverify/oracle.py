@@ -448,8 +448,9 @@ class FuzzAccount:
 @dataclass
 class FuzzWindow:
     known: dict[str, list[str]]
+    scoped_history: bool = False
     tenant: str = "north"
-    history: list[str] = field(default_factory=lambda: [LIST_ROUTE])
+    history: list[tuple[str, str]] = field(default_factory=lambda: [(LIST_ROUTE, "north")])
     cursor: int = 0
     vendor: str = ""
     amount: str = ""
@@ -459,7 +460,7 @@ class FuzzWindow:
 
     @property
     def route(self) -> str:
-        return self.history[self.cursor]
+        return self.history[self.cursor][0]
 
     @property
     def valid_amount(self) -> bool:
@@ -467,19 +468,31 @@ class FuzzWindow:
 
     def visit(self, route: str) -> None:
         if route != self.route:
-            self.history[self.cursor + 1:] = [route]
-            self.cursor += 1
+            self.push_history(route)
         self.guard_route()
 
+    def push_history(self, route: str) -> None:
+        self.history[self.cursor + 1:] = [(route, self.tenant)]
+        self.cursor += 1
+
+    def move_cursor(self, offset: int) -> None:
+        current_route = self.route
+        self.cursor = max(0, min(len(self.history) - 1, self.cursor + offset))
+        _, entry_tenant = self.history[self.cursor]
+        if self.scoped_history and entry_tenant != self.tenant:
+            self.history[self.cursor] = (current_route, entry_tenant)
+        else:
+            self.guard_route()
+
     def guard_route(self) -> None:
-        route = self.route
+        route, entry_tenant = self.history[self.cursor]
         if route in (AMOUNT_ROUTE, CONFIRM_ROUTE) and not self.vendor:
             route = VENDOR_ROUTE
         if route == CONFIRM_ROUTE and not self.valid_amount:
             route = AMOUNT_ROUTE
         if route == LIST_ROUTE:
             self.vendor = self.amount = ""
-        self.history[self.cursor] = route
+        self.history[self.cursor] = (route, entry_tenant)
 
     def refresh(self, account: FuzzAccount) -> None:
         self.balance = (account.available, 0, account.spent)
@@ -518,19 +531,16 @@ class FuzzWindow:
         keys = {"type": ("testid", "value"), "click": ("testid",), "navigate": ("hash",)}
         snapshot = driver.step(op, tab=tab, **dict(zip(keys.get(op, ()), args)))
         if op == "back":
-            self.cursor = max(0, self.cursor - 1)
-            self.guard_route()
+            self.move_cursor(-1)
         elif op == "forward":
-            self.cursor = min(len(self.history) - 1, self.cursor + 1)
-            self.guard_route()
+            self.move_cursor(1)
         elif op == "navigate":
             self.visit(args[0])
         elif op == "type":
             target, value = args
             if target == "tenant-switcher":
                 self.tenant = value
-                self.history[self.cursor + 1:] = [LIST_ROUTE]
-                self.cursor += 1
+                self.push_history(LIST_ROUTE)
                 self.guard_route()
                 self.error = ""
                 self.refresh(accounts[self.tenant])
@@ -614,7 +624,7 @@ class FuzzWindow:
         assert ("confirm-create" in items) == (self.route == CONFIRM_ROUTE), "Wrong create affordance"
 
 
-def differential(client: Client, bundle: Path, seed: int) -> dict:
+def differential(client: Client, bundle: Path, seed: int, *, scoped_history: bool = False) -> dict:
     rng = random.Random(seed)
     accounts = {"north": FuzzAccount(1200), "south": FuzzAccount(1700)}
     for account, tenant in zip(accounts.values(), (12, 13)):
@@ -623,7 +633,10 @@ def differential(client: Client, bundle: Path, seed: int) -> dict:
             payout_id, _ = client.create(tenant, amount, vendor)
             account.payouts[payout_id] = FuzzPayout(amount, vendor)
     fixtures = {name: list(account.payouts) for name, account in accounts.items()}
-    windows = {name: FuzzWindow({tenant: ids.copy() for tenant, ids in fixtures.items()}) for name in ("main", "other")}
+    windows = {
+        name: FuzzWindow({tenant: ids.copy() for tenant, ids in fixtures.items()}, scoped_history=scoped_history)
+        for name in ("main", "other")
+    }
     failures = []
     passed = 0
     with Driver(bundle, client.service.url, seed=seed, tenants=(12, 13), payout_ids=fixtures) as driver:
@@ -648,7 +661,9 @@ def differential(client: Client, bundle: Path, seed: int) -> dict:
     return {"passed": passed, "total": FUZZ_SEQUENCES, "failures": failures}
 
 
-def run_oracle(service, bundle: Path, *, seed: int = DEFAULT_SEED, two_tabs: bool = False) -> dict:
+def run_oracle(
+    service, bundle: Path, *, seed: int = DEFAULT_SEED, two_tabs: bool = False, scoped_history: bool = False,
+) -> dict:
     client = Client(service, seed)
     cases = {
         "smoke": {"v1": lambda: check_smoke(client, bundle, seed, two_tabs)},
@@ -673,7 +688,7 @@ def run_oracle(service, bundle: Path, *, seed: int = DEFAULT_SEED, two_tabs: boo
                 failures[name] = str(exc)
         report[stage] = {"passed": len(checks) - len(failures), "total": len(checks), "failures": failures}
     try:
-        report["differential"] = differential(client, bundle, seed)
+        report["differential"] = differential(client, bundle, seed, scoped_history=scoped_history)
     except (AssertionError, KeyError) as exc:
         report["differential"] = {"passed": 0, "total": FUZZ_SEQUENCES, "failures": [str(exc)]}
     report["server_errors"] = client.server_errors
