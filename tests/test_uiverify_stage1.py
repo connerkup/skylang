@@ -22,19 +22,23 @@ def _stage1(monkeypatch, out, label, driver, *options):
 
 
 @pytest.mark.skipif(not os.environ.get("LX_DATABASE_URL"), reason="PostgreSQL 16 integration job required")
-def test_stage1_mock_trials(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("arm", "ticket"), [("react", "enumerated"), ("skylang", "product")])
+def test_stage1_mock_trials(tmp_path, monkeypatch, arm, ticket):
     def unexpected_agent(**_):
         pytest.fail("Mock trials must never invoke an agent")
 
     monkeypatch.setattr(runner, "_invoke_agent", unexpected_agent)
     results = {}
     for label in ("reference", "starter"):
-        assert _stage1(monkeypatch, tmp_path, label, f"mock-{label}") == 0
-        trial = tmp_path / label / "react"
+        assert _stage1(monkeypatch, tmp_path, label, f"mock-{label}", "--arms", arm, "--ticket", ticket) == 0
+        trial = tmp_path / label / arm
         results[label] = result = json.loads((trial / "result.json").read_text(encoding="utf-8"))
         assert result["build_ok"] and result["smoke_ok"], result
         assert result["seed"] == 1881940275734
-        assert result["ticket"] == "enumerated"
+        assert result["ticket"] == ticket
+        assert result["check_ok"] is (True if arm == "skylang" else None), result
+        assert result["check_ui_ok"] is (True if arm == "skylang" else None), result
+        assert result["check_error"] is result["check_ui_error"] is None
         assert result["agent_error"] is None
         assert result["fuzz"]["total"] == 200
         assert set(result["trapdoors"]) == {f"T{i}" for i in range(1, 9)}
@@ -49,10 +53,12 @@ def test_stage1_mock_trials(tmp_path, monkeypatch):
     failures = [case for case in starter["trapdoors"].values() if not case["passed"]]
     assert len(failures) >= 3, starter
     assert all(case["error"] for case in failures)
+    if arm == "skylang":
+        assert all(not starter["trapdoors"][name]["passed"] for name in ("T2", "T5", "T8")), starter
 
     summary = (tmp_path / "SUMMARY.md").read_text(encoding="utf-8")
-    assert "| reference | react | mock-reference | enumerated |" in summary
-    assert "| starter | react | mock-starter | enumerated |" in summary
+    assert f"| reference | {arm} | mock-reference | {ticket} |" in summary
+    assert f"| starter | {arm} | mock-starter | {ticket} |" in summary
 
 
 @pytest.mark.parametrize("driver", ["mock-starter", "mock-reference"])
@@ -88,7 +94,9 @@ def test_stage1_rejects_output_inside_repo(monkeypatch, capsys):
     assert "outside the repository" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("marker", [str(REPO_ROOT), "../oracle.py", "../reference/react_console"])
+@pytest.mark.parametrize("marker", [
+    str(REPO_ROOT), "../oracle.py", "../reference/react_console", r"..\reference\skylang_console",
+])
 def test_stage1_rejects_hidden_paths_after_timeout(tmp_path, monkeypatch, marker):
     def install(command, *, cwd, **_):
         assert command[-1] == "ci"
@@ -111,6 +119,52 @@ def test_stage1_rejects_hidden_paths_after_timeout(tmp_path, monkeypatch, marker
     assert result["agent_error"].startswith("IsolationError:")
     assert result["timed_out"] and result["output_tokens"] == 42 and result["wall_s"] == 12.5
     assert not result["isolation_ok"] and not result["build_ok"]
+
+
+@pytest.mark.parametrize("failure", ["transport", "check", "check-ui"])
+def test_stage1_skylang_gate_halts_before_bundle(tmp_path, monkeypatch, failure):
+    commands = []
+
+    def skylang(workspace, args, cli, env):
+        assert cli == ["skylang"]
+        assert env["SKYLANG_CACHE_DIR"] == str(workspace.parent / ".skylang-cache")
+        commands.append(args[0])
+        if args[0] == failure:
+            raise RuntimeError(f"failed {failure}")
+        if args[0] == "build":
+            output = workspace / "generated"
+            output.mkdir()
+            (output / "ui_ir.json").write_text(json.dumps({
+                "screens": [{"name": "PayoutConsole", "route": {"field": "step"}}],
+                "verification": {"status": "passed"},
+            }), encoding="utf-8")
+
+    def agent(*, workspace, pr_dir, prompt, **_):
+        assert (workspace / "generated/ui_ir.json").is_file()
+        assert prompt == runner.UIVERIFY_SKYLANG_PROMPT
+        if failure == "transport":
+            (workspace / "transport.ts").write_text("// modified", encoding="utf-8")
+        (pr_dir / "agent.stdout.log").touch()
+        (pr_dir / "agent.stderr.log").touch()
+        return {}, 1
+
+    monkeypatch.setattr(runner, "prepare_host_tools", lambda out, arm: {"PATH": os.defpath})
+    monkeypatch.setattr(runner, "host_command", lambda command, _: command)
+    monkeypatch.setattr(runner.subprocess, "run", lambda *_, **__: None)
+    monkeypatch.setattr(runner, "_skylang_command", skylang)
+    monkeypatch.setattr(runner, "_invoke_agent", agent)
+    monkeypatch.setattr(runner, "build_frontend", lambda *_, **__: pytest.fail("Verification gate must halt"))
+    result = runner.run_trial(tmp_path, driver="codex", arm="skylang", label=failure)
+    assert not result["build_ok"] and not result["smoke_ok"]
+    assert result["shipped_escapes"] == 0 and result["oracle_error"] is None
+    if failure == "check-ui":
+        assert result["check_ok"] and result["check_ui_ok"] is False
+        assert result["check_ui_error"] == "failed check-ui"
+        assert commands == ["build", "check", "build", "check-ui"]
+    else:
+        assert result["check_ok"] is False and result["check_ui_ok"] is None
+        assert result["check_error"] == ("Locked transport.ts was changed" if failure == "transport" else "failed check")
+        assert commands == (["build"] if failure == "transport" else ["build", "check"])
 
 
 def test_stage1_heartbeat_repeats(monkeypatch):

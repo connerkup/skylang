@@ -30,6 +30,7 @@ def routed_build(tmp_path):
 def test_react_screen_and_history_binding_pass(tmp_path, routed_build, capsys):
     app = _write(tmp_path / "App.tsx", """
 import { useEffect } from 'react';
+import { createRoot } from 'react-dom/client';
 import { bindHistory, createScreen } from './generated/screens/Console';
 import { useScreen } from './generated/screens/react';
 

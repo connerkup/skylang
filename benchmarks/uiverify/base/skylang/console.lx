@@ -1,0 +1,201 @@
+system PayoutRailConsole {
+  // Client call signatures. PayoutRail owns persistence and settlement on the server.
+  contract CreatePayout(tenant: String, payoutId: UUID, amount: Int, mode: Int) {
+    guarantee: Atomic
+    onExecute {
+      ensure amount >= 1 && amount <= 10000 else reject("BAD_AMOUNT")
+      ensure mode >= 0 && mode <= 3 else reject("BAD_MODE")
+    }
+  }
+
+  contract PayPayout(tenant: String, payoutId: UUID) {
+    guarantee: Atomic
+    onExecute {
+      ensure tenant != "" else reject("NO_TENANT")
+    }
+  }
+
+  stitch PayoutConsoleUI {
+    OpenNew()
+    SelectVendor(mode: Int, text: String, active: Bool)
+    EnterAmount(cents: Int, text: String)
+    Next()
+    Cancel()
+    Create()
+    Pay(payoutId: UUID, cents: Int, feeCents: Int)
+    Retry(payoutId: UUID)
+    SwitchTenant(tenant: String)
+    Refresh()
+    AccountLoaded(request: UUID, funds: Int, held: Int, settled: Int)
+    AccountRejected(request: UUID, code: String)
+  }
+
+  screen PayoutConsole via PayoutConsoleUI {
+    state step: Enum(List, Vendor, Amount, Confirm) = List
+    state vendor_set: Bool = false
+    state vendor_mode: Int = 0
+    state vendor_text: String = ""
+    state amount_set: Bool = false
+    state amount: Int = 0
+    state amount_text: String = ""
+    state draft_id: UUID = UUID.generate()
+    state creating: Bool = false
+    state paying: Bool = false
+    state account_loaded: Bool = false
+    state available: Int = 0
+    state reserved: Int = 0
+    state spent: Int = 0
+    state tenant: String = ""
+    state request: UUID = UUID.generate()
+    state error: String = ""
+
+    derive can_confirm: Bool = vendor_set && amount_set
+    derive fee: Int = (amount + 99) / 100
+    derive total: Int = amount + fee
+    invariant ValidConfirmation: step == Confirm ==> can_confirm
+    invariant CreateInConfirmation: creating ==> step == Confirm
+    invariant ValidAmountWhenSet: amount_set ==> amount >= 1 && amount <= 10000
+    invariant ValidVendorWhenSet: vendor_set ==> vendor_mode >= 0 && vendor_mode <= 3
+
+    route step {
+      List => "#/payouts"
+      Vendor => "#/payouts/new/vendor"
+      Amount => "#/payouts/new/amount"
+      Confirm => "#/payouts/new/confirm"
+    }
+
+    on OpenNew() {
+      ensure step == List && account_loaded && !paying else reject("NOT_READY")
+      error = ""
+      step = Vendor
+    }
+    on SelectVendor(mode, text, active) {
+      ensure step == Vendor else reject("WRONG_STEP")
+      vendor_set = active && mode >= 0 && mode <= 3 && text != ""
+      vendor_mode = if vendor_set then mode else 0
+      vendor_text = if vendor_set then text else ""
+    }
+    on EnterAmount(cents, text) {
+      ensure step == Amount else reject("WRONG_STEP")
+      amount_set = cents >= 1 && cents <= 10000
+      amount = if amount_set then cents else 0
+      amount_text = text
+    }
+    on Next() {
+      if step == Vendor {
+        ensure vendor_set else reject("MISSING_VENDOR")
+        step = Amount
+      } else {
+        ensure step == Amount && can_confirm else reject("NOT_READY")
+        step = Confirm
+      }
+    }
+    on Cancel() {
+      ensure !creating && step != List else reject("BUSY")
+      step = List
+      vendor_set = false
+      vendor_mode = 0
+      vendor_text = ""
+      amount_set = false
+      amount = 0
+      amount_text = ""
+      draft_id = UUID.generate()
+      error = ""
+    }
+    on Create() {
+      ensure step == Confirm && can_confirm && !creating else reject("NOT_READY")
+      creating = true
+      error = ""
+      send CreatePayout(tenant: tenant, payoutId: draft_id, amount: amount, mode: vendor_mode)
+    }
+    on Pay(payoutId, cents, feeCents) {
+      ensure step == List && !paying && account_loaded && tenant != "" else reject("NOT_READY")
+      ensure cents >= 1 && cents <= 10000 && feeCents >= 1 && feeCents <= 100 else reject("BAD_TERMS")
+      paying = true
+      error = ""
+      send PayPayout(tenant: tenant, payoutId: payoutId)
+    }
+    on Retry(payoutId) {
+      // A Failed payout is terminal. The server returns its existing result.
+      ensure step == List && !paying && account_loaded && tenant != "" else reject("NOT_READY")
+      paying = true
+      error = ""
+      send PayPayout(tenant: tenant, payoutId: payoutId)
+    }
+    on SwitchTenant(next_tenant) {
+      ensure !creating && !paying && next_tenant != "" && next_tenant != tenant else reject("NOT_READY")
+      tenant = next_tenant
+      step = List
+      vendor_set = false
+      vendor_mode = 0
+      vendor_text = ""
+      amount_set = false
+      amount = 0
+      amount_text = ""
+      draft_id = UUID.generate()
+      error = ""
+      request = UUID.generate()
+    }
+    on Refresh() {
+      ensure tenant != "" && !creating && !paying else reject("NOT_READY")
+      error = ""
+      request = UUID.generate()
+    }
+    on AccountLoaded(loaded_request, funds, held, settled) {
+      ensure loaded_request == request else reject("STALE")
+      account_loaded = true
+      available = funds
+      reserved = held
+      spent = settled
+    }
+    on AccountRejected(failed_request, code) {
+      ensure failed_request == request else reject("STALE")
+      if error == "" {
+        error = code
+      }
+    }
+    on navigate(t) {
+      ensure !creating && !paying else reject("BUSY")
+      ensure t != Amount || vendor_set else reject("MISSING_VENDOR")
+      ensure t != Confirm || can_confirm else reject("NOT_READY")
+      step = t
+      if t == List {
+        vendor_set = false
+        vendor_mode = 0
+        vendor_text = ""
+        amount_set = false
+        amount = 0
+        amount_text = ""
+        draft_id = UUID.generate()
+      }
+    }
+    on accept CreatePayout() {
+      creating = false
+      step = List
+      vendor_set = false
+      vendor_mode = 0
+      vendor_text = ""
+      amount_set = false
+      amount = 0
+      amount_text = ""
+      draft_id = UUID.generate()
+      error = ""
+      request = UUID.generate()
+    }
+    on reject CreatePayout(code) {
+      creating = false
+      error = code
+      request = UUID.generate()
+    }
+    on accept PayPayout() {
+      paying = false
+      error = ""
+      request = UUID.generate()
+    }
+    on reject PayPayout(code) {
+      paying = false
+      error = code
+      request = UUID.generate()
+    }
+  }
+}

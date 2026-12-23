@@ -387,7 +387,9 @@ _NOTIFY_WITH_EFFECTS = """
 """
 
 
-_HISTORY = """export function bindHistory(screen: Screen, window: Window): () => void {
+_HISTORY = """export function bindHistory(
+  screen: Screen, window: Window, entryKey?: (state: Readonly<State>) => string,
+): () => void {
   const order: NavigateEvent["target"][] = ROUTE_ORDER;
   const routeUrl = (hash: string) => {
     const url = new URL(window.location.href);
@@ -395,13 +397,17 @@ _HISTORY = """export function bindHistory(screen: Screen, window: Window): () =>
     return url;
   };
   let route = screen.route();
+  let key = entryKey?.(screen.getState());
   let navigating = false;
 
   const unsubscribe = screen.subscribe(() => {
     const next = screen.route();
-    if (next === route) return;
+    const nextKey = entryKey?.(screen.getState());
+    const keyChanged = nextKey !== key;
+    key = nextKey;
+    if (next === route && !keyChanged) return;
     route = next;
-    if (!navigating && routeUrl(route).hash !== window.location.hash) {
+    if (!navigating && (keyChanged || routeUrl(route).hash !== window.location.hash)) {
       window.history.pushState(null, "", routeUrl(route));
     }
   });

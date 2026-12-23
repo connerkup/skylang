@@ -13,6 +13,7 @@ Guide to documentation across Plane B (the Loom/Forge/Clay production compiler, 
 | [`docs/BENCHMARKS.md`](BENCHMARKS.md) | Reproducible 36-trial 4-arm empirical report (`ClearLedger-Crucible` + `AllocVerify`: Python, TypeScript, Dafny 4.11 + Python, SkyLang) |
 | [`docs/AGENT_REPAIR_AND_MCP.md`](AGENT_REPAIR_AND_MCP.md) | Structured `skylang.repair.v1` JSON repair payloads and zero-dependency stdlib `skylang mcp` guardrail server |
 | [`docs/FABRICS.md`](FABRICS.md) | When to use Loom or a fabric, scaffolding, workflow calls, and runtime errors |
+| [`docs/SCREENS.md`](SCREENS.md) | Verify Loom screens, bind browser history, and check React rendering |
 | [`docs/GIT_MERGE_DRIVER.md`](GIT_MERGE_DRIVER.md) | Drop-in Git semantic merge driver (`skylang git-merge`) backed by multi-contract `WorldDiff` |
 | [`docs/RELEASE_PROCESS.md`](RELEASE_PROCESS.md) | Release checklist, manifest alignment (`tooling/check_release_versions.py`), and tag-triggered publishing |
 | [`https://learn.skylang.dev`](https://learn.skylang.dev) · [`academy/`](../academy/) | SkyLang Academy v1.3: 22 lessons across 8 tracks (starting with Track 0 *Hello, SkyLang!*) + 13 Sandbox templates (`Loom .lx`, `Forge .z`, `Clay .ly`) with Live Run execution client-side on `skylang_wasm.wasm` |

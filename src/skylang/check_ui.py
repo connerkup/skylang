@@ -76,6 +76,8 @@ def _static_string(node: Node | None) -> str | None:
 
 def _client_specifier(node: Node | None) -> bool:
     specifier = _static_string(node)
+    if specifier == "react-dom/client":
+        return False
     return specifier is not None and specifier.rsplit("/", 1)[-1] in {"client", "client.ts", "client.js"}
 
 
