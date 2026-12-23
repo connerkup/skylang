@@ -1,4 +1,4 @@
-import React, { useSyncExternalStore } from "react";
+import React from "react";
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { PayoutConsole, useScreen } from "./generated/screens";
@@ -9,14 +9,12 @@ const vendors = ["Acme Supplies", "Beacon Logistics", "Cedar Services", "Delta T
 const transport = createTransport(window.UIVERIFY);
 const screen = PayoutConsole.createScreen(transport.client);
 screen.dispatch({ type: "SwitchTenant", tenant: tenants[0].id });
-PayoutConsole.bindHistory(screen, window, state => state.tenant);
+PayoutConsole.bindHistory(screen, window);
 transport.connect(screen);
 
 function Console() {
-  const { state, derived, dispatch } = useScreen(screen);
-  const rows = useSyncExternalStore(transport.subscribe, transport.getRows);
-  const payouts = state.account_loaded && rows.tenant === state.tenant ? rows.payouts : [];
-  const busy = state.creating || state.paying;
+  const { state, derived, dispatch, canDispatch } = useScreen(screen);
+  const busy = state.creating || derived.paying;
   const tenantLabel = tenants.find(tenant => tenant.id === state.tenant)?.label;
 
   return (
@@ -39,15 +37,18 @@ function Console() {
       <div data-testid="error" role="alert">{state.error}</div>
       {state.step === "List" ? (
         <>
-          <button data-testid="refresh" disabled={busy} onClick={() => dispatch({ type: "Refresh" })}>Refresh</button>
-          <button data-testid="new-payout" disabled={busy || !state.account_loaded}
+          <button data-testid="refresh" disabled={!canDispatch({ type: "Refresh" })}
+            onClick={() => dispatch({ type: "Refresh" })}>Refresh</button>
+          <button data-testid="new-payout" disabled={!canDispatch({ type: "OpenNew" })}
             onClick={() => dispatch({ type: "OpenNew" })}>New payout</button>
           <table data-testid="payout-table">
             <thead><tr><th>Payout</th><th>Amount</th><th>Fee</th><th>Status</th><th>Payment</th></tr></thead>
             <tbody>
-              {payouts.map(row => {
+              {state.payouts.map(row => {
                 const action = { Pending: "Pay", Failed: "Retry", Charging: null, Paid: null }[row.status];
-                const affordable = row.amount + row.fee <= state.available;
+                const payment = action === "Pay"
+                  ? { type: "Pay" as const, payoutId: row.id, cents: row.amount, feeCents: row.fee }
+                  : { type: "Retry" as const, payoutId: row.id };
                 return (
                   <tr key={row.id} data-testid={"payout-row-" + row.id}>
                     <td data-testid={"payout-id-" + row.id}>{row.id}</td>
@@ -56,10 +57,8 @@ function Console() {
                     <td data-testid={"payout-status-" + row.id}>{row.status}</td>
                     <td>{action && (
                       <button data-testid={action.toLowerCase() + "-" + row.id}
-                        disabled={busy || !state.account_loaded || (action === "Pay" && !affordable)}
-                        onClick={() => dispatch(action === "Pay"
-                          ? { type: "Pay", payoutId: row.id, cents: row.amount, feeCents: row.fee }
-                          : { type: "Retry", payoutId: row.id })}>{action}</button>
+                        disabled={!canDispatch(payment)}
+                        onClick={() => dispatch(payment)}>{action}</button>
                     )}</td>
                   </tr>
                 );
@@ -83,7 +82,7 @@ function Console() {
                     disabled={inactiveVendors.includes(mode)}>{label}</option>)}
                 </select>
               </label>
-              <button data-testid="wizard-next" disabled={!state.vendor_set}
+              <button data-testid="wizard-next" disabled={!canDispatch({ type: "Next" })}
                 onClick={() => dispatch({ type: "Next" })}>Next</button>
             </>
           )}
@@ -98,7 +97,7 @@ function Console() {
                     dispatch({ type: "EnterAmount", text, cents: Number.isSafeInteger(cents) ? cents : 0 });
                   }} />
               </label>
-              <button data-testid="wizard-next" disabled={!derived.can_confirm}
+              <button data-testid="wizard-next" disabled={!canDispatch({ type: "Next" })}
                 onClick={() => dispatch({ type: "Next" })}>Next</button>
             </>
           )}
@@ -111,11 +110,12 @@ function Console() {
                 <dt>Fee in cents</dt><dd><output data-testid="confirm-fee">{derived.fee}</output></dd>
                 <dt>Total in cents</dt><dd><output data-testid="confirm-total">{derived.total}</output></dd>
               </dl>
-              <button data-testid="confirm-create" disabled={busy}
+              <button data-testid="confirm-create" disabled={!canDispatch({ type: "Create" })}
                 onClick={() => dispatch({ type: "Create" })}>Create payout</button>
             </>
           )}
-          <button data-testid="cancel" disabled={busy} onClick={() => dispatch({ type: "Cancel" })}>Cancel</button>
+          <button data-testid="cancel" disabled={!canDispatch({ type: "Cancel" })}
+            onClick={() => dispatch({ type: "Cancel" })}>Cancel</button>
         </section>
       )}
     </main>

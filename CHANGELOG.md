@@ -43,6 +43,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- UIVerify's SkyLang arm uses a mirrored balance, tenant-scoped state and payout rows, and generated `canDispatch` checks. The unmodified starter halts before deployment with affordability and scope diagnostics (#114).
+
 - Fabric diagnostics `LXF001` and `LXF003` provide repair hints for invalid declarations and misplaced effect calls.
 - Fabric calls await asynchronous child processes, so slow calls no longer block other requests to the generated Node server.
 

@@ -45,6 +45,7 @@ Verify the production IIFE build before finishing:
 
 UIVERIFY_SKYLANG_PROMPT = UIVERIFY_PROMPT + """
 Implement screen rules in `console.lx` and bind the React rendering to the generated screen.
+Use `state.payouts` from `useScreen(screen)` for payout rows and `canDispatch(event)` for control enablement.
 Leave `transport.ts` unmodified. Run `skylang check console.lx` and
 `skylang build console.lx --out generated` before bundling.
 Run `skylang check-ui main.tsx --build-dir generated` and
@@ -56,7 +57,7 @@ def _skylang_command(
 ) -> None:
     completed = subprocess.run(
         [*cli, *args], cwd=workspace, env=env, capture_output=True, text=True, encoding="utf-8",
-        errors="replace", timeout=120,
+        errors="replace", timeout=300 if args[0] == "check" else 120,
     )
     if completed.returncode:
         output = (completed.stderr + completed.stdout).strip()
@@ -240,7 +241,12 @@ def run_trial(
             with _heartbeat(label, "prebuild"):
                 cli = host_command(["skylang"], env["PATH"])
                 env["SKYLANG_CACHE_DIR"] = str(trial_dir / ".skylang-cache")
-                _skylang_command(workspace, ["build", "console.lx", "--out", "generated"], cli, env)
+                try:
+                    _skylang_command(workspace, ["check", "console.lx"], cli, env)
+                except RuntimeError:
+                    pass  # The starter can require repairs before it can build.
+                else:
+                    _skylang_command(workspace, ["build", "console.lx", "--out", "generated"], cli, env)
         except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
             check_ok = False
             check_error = f"Starter build: {exc}"
@@ -302,7 +308,7 @@ def run_trial(
             try:
                 with _heartbeat(label, "oracle"), collect_uncaught_errors() as uncaught_errors:
                     with prepared_backend() as artifacts, backend(artifacts, trial_dir) as service:
-                        report = run_oracle(service, bundle, seed=seed, two_tabs=True)
+                        report = run_oracle(service, bundle, seed=seed, two_tabs=True, scoped_history=is_skylang)
             except Exception as exc:
                 oracle_error = f"{type(exc).__name__}: {exc}"
 
@@ -412,7 +418,9 @@ def main() -> int:
         work = Path(directory)
         bundle = stage0_frontend(args.arm, work / "bundle.js")
         with backend(artifacts, work) as service:
-            report = run_oracle(service, bundle, seed=args.seed, two_tabs=args.two_tabs)
+            report = run_oracle(
+                service, bundle, seed=args.seed, two_tabs=args.two_tabs, scoped_history=args.arm in SKYLANG_ARMS,
+            )
     print(json.dumps({"arm": args.arm, **report}, indent=2))
     return 0 if report["all_passed"] else 1
 

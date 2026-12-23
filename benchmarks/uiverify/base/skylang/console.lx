@@ -1,4 +1,20 @@
 system PayoutRailConsole {
+  entity Account {
+    id: UUID
+    available: Int
+    reserved: Int
+    spent: Int
+  }
+
+  store Db: Relational<Account>
+
+  record PayoutRow {
+    id: UUID
+    amount: Int
+    fee: Int
+    status: Enum(Pending, Charging, Paid, Failed)
+  }
+
   // Client call signatures. PayoutRail owns persistence and settlement on the server.
   contract CreatePayout(tenant: String, payoutId: UUID, amount: Int, mode: Int) {
     guarantee: Atomic
@@ -8,7 +24,17 @@ system PayoutRailConsole {
     }
   }
 
-  contract PayPayout(tenant: String, payoutId: UUID) {
+  contract PayPayout(tenant: String, payoutId: UUID, cents: Int, feeCents: Int) {
+    guarantee: Atomic
+    onExecute {
+      ensure tenant != "" else reject("NO_TENANT")
+      ensure cents >= 1 && cents <= 10000 && feeCents >= 1 && feeCents <= 100 else reject("BAD_TERMS")
+      account = Db.get(Account, payoutId) else reject("NOT_FOUND")
+      ensure account.available >= cents + feeCents else reject("NO_FUNDS")
+    }
+  }
+
+  contract RetryPayout(tenant: String, payoutId: UUID) {
     guarantee: Atomic
     onExecute {
       ensure tenant != "" else reject("NO_TENANT")
@@ -31,6 +57,7 @@ system PayoutRailConsole {
   }
 
   screen PayoutConsole via PayoutConsoleUI {
+    scope tenant
     state step: Enum(List, Vendor, Amount, Confirm) = List
     state vendor_set: Bool = false
     state vendor_mode: Int = 0
@@ -40,15 +67,17 @@ system PayoutRailConsole {
     state amount_text: String = ""
     state draft_id: UUID = UUID.generate()
     state creating: Bool = false
-    state paying: Bool = false
-    state account_loaded: Bool = false
-    state available: Int = 0
-    state reserved: Int = 0
-    state spent: Int = 0
+    state payment: Enum(Idle, Paying, Retrying) = Idle
+    scoped state account_loaded: Bool = false
+    scoped state available: Int = 0 mirrors Account.available
+    scoped state reserved: Int = 0
+    scoped state spent: Int = 0
     state tenant: String = ""
     state request: UUID = UUID.generate()
     state error: String = ""
+    collection payouts: PayoutRow
 
+    derive paying: Bool = payment != Idle
     derive can_confirm: Bool = vendor_set && amount_set
     derive fee: Int = (amount + 99) / 100
     derive total: Int = amount + fee
@@ -111,16 +140,16 @@ system PayoutRailConsole {
     on Pay(payoutId, cents, feeCents) {
       ensure step == List && !paying && account_loaded && tenant != "" else reject("NOT_READY")
       ensure cents >= 1 && cents <= 10000 && feeCents >= 1 && feeCents <= 100 else reject("BAD_TERMS")
-      paying = true
+      payment = Paying
       error = ""
-      send PayPayout(tenant: tenant, payoutId: payoutId)
+      send PayPayout(tenant: tenant, payoutId: payoutId, cents: cents, feeCents: feeCents)
     }
     on Retry(payoutId) {
       // A Failed payout is terminal. The server returns its existing result.
       ensure step == List && !paying && account_loaded && tenant != "" else reject("NOT_READY")
-      paying = true
+      payment = Retrying
       error = ""
-      send PayPayout(tenant: tenant, payoutId: payoutId)
+      send RetryPayout(tenant: tenant, payoutId: payoutId)
     }
     on SwitchTenant(next_tenant) {
       ensure !creating && !paying && next_tenant != "" && next_tenant != tenant else reject("NOT_READY")
@@ -188,12 +217,22 @@ system PayoutRailConsole {
       request = UUID.generate()
     }
     on accept PayPayout() {
-      paying = false
+      payment = Idle
       error = ""
       request = UUID.generate()
     }
     on reject PayPayout(code) {
-      paying = false
+      payment = Idle
+      error = code
+      request = UUID.generate()
+    }
+    on accept RetryPayout() {
+      payment = Idle
+      error = ""
+      request = UUID.generate()
+    }
+    on reject RetryPayout(code) {
+      payment = Idle
       error = code
       request = UUID.generate()
     }

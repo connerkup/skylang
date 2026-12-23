@@ -23,12 +23,37 @@ to emit the UI IR during a check. UI IR is separate from Contract IR.
 
 The generated `screens/<Name>.ts` core has no runtime dependencies.
 `createScreen(client)` gives each window its own store, including
-`getState`, `derived`, `dispatch`, and `subscribe`. Dispatch commits only
+`getState`, `derived`, `dispatch`, `canDispatch`, and `subscribe`. Dispatch commits only
 after the event's guards pass. `lastRefusal` exposes a local guard failure
 and a reject handler can expose the server's exact error code.
 Pass `{ monitor: true }` to check invariants at runtime and include the
 event trace in a failure. The optional React adapter `useScreen` subscribes
-to the store and exposes its state, derived values, and dispatcher.
+to the store and exposes its state, derived values, dispatcher, and
+`canDispatch(event)`. Use `disabled={!canDispatch(event)}` with the same event
+you pass to `dispatch`. The preview checks whether the screen would accept
+the event without changing state or sending a request.
+
+## Mirror and scope server data
+
+Declare `mirrors Entity.field` on a state field with the same type as the
+entity field. For example, `scoped state available: Int = 0 mirrors Account.available`
+lets the verifier use the balance in the screen's current draft to check
+an affordability precondition at `send`. The transport supplies that balance
+from a server read. The contract still checks the current server balance when
+it executes, and the screen handles rejects such as a concurrent spend.
+
+`scope tenant` names the ordinary state field that identifies the active
+tenant. Declare tenant-specific scalar values with `scoped state`. Every
+handler path that changes the scope must restore each scoped field to its
+declared initial value.
+
+`collection payouts: PayoutRow` adds a read-only row projection at
+`state.payouts`. The generated store starts collections empty and clears them
+on a scope change. The transport loads rows with
+`screen.setCollection("payouts", tenant, payouts)`. The store ignores updates
+whose scope value differs from the current one. Suppress superseded requests
+in the transport as well, including responses from an earlier visit to the
+same scope.
 
 A `route` maps each value of a screen's Enum state field to a URL hash.
 `bindHistory(screen, window)` translates browser navigation into `navigate`
@@ -37,8 +62,10 @@ is refused, the binding tries preceding routes in declaration order.
 Declare wizard routes in progression order. Put prerequisite checks and
 draft resets in the Loom `on navigate` handler so links and browser Back and
 Forward are subject to the same rules. The binding returns an unsubscribe function.
-Pass an optional state-to-string function as the third argument to create a
-history entry when a context such as the tenant changes at the same URL.
+For a scoped screen, the binding creates an entry on scope changes and
+keeps routes from another scope from replaying into the current scope.
+An unscoped screen can pass a state-to-string function as the third argument
+to create history entries when its context changes at the same URL.
 
 ## Read verification results
 
@@ -47,12 +74,16 @@ obligations can include an event trace or counterexample.
 
 | Code | Screen check |
 | --- | --- |
+| `LXU106` | The mirrored entity or field does not exist, or the field type does not match. |
+| `LXU107` | The scope declaration is duplicated or names an invalid field, or scoped state has no scope declaration. |
+| `LXU108` | A collection names an unknown item type or a handler attempts to assign to the collection. |
 | `LXU201` | A screen invariant can fail initially or after an event. |
 | `LXU202` | A proof is undecided or an expression's definedness could not be established. Inspect the verification status in `ui_ir.json`. |
-| `LXU203` | A send can violate a contract precondition that the screen can establish. |
-| `LXU204` | A send precondition depends on server state and is checked by the server. |
+| `LXU203` | A send can violate a contract precondition that the screen can establish. A precondition whose server field reads are all mirrored is promoted from `LXU204` to this hard check. |
+| `LXU204` | The server checks a send precondition that depends on data the screen does not model. |
 | `LXU205` | A reject handler can leave a reject code unhandled or violate an invariant. |
 | `LXU206` | A send can run while another request to the same target is pending. |
+| `LXU207` | The verifier cannot prove that a scope change restores all scoped fields to their initial values. This is a hard error. |
 
 ## Check and test the renderer
 
