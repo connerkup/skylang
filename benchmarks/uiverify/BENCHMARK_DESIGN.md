@@ -36,3 +36,32 @@ A seeded per-tab UUID sequence keeps fixture IDs reproducible. The trace
 contains no server port, timing information or layout measurements. Close
 stdin to close all windows. The contract in `docs/ui_contract.md` must be
 copied byte for byte into each arm.
+
+## SkyLang arm
+
+Both arms use the same PayoutRail service, ticket, observation contract,
+esbuild settings, and behavioral oracle. Use the product ticket for
+comparative Stage 1 trials.
+
+```sh
+python -m benchmarks.uiverify.run_uiverify stage1 --arms skylang --ticket product --driver mock-reference --label reference --out /tmp/uiverify
+python -m benchmarks.uiverify.run_uiverify stage1 --arms skylang --ticket product --driver mock-starter --label starter --out /tmp/uiverify
+```
+
+The SkyLang starter runs the v1 smoke flow and ships with a buildable wizard,
+single-flight guards, and reject handling. It relies on the server to
+reject unaffordable payments (T2), leaves the old tenant's balances and rows visible
+until the next read (T5), and renders the clicked payout as Paid while the
+payment is pending (T8). The agent owns the screen rules and React wiring,
+including button enablement, tenant-bound rendering, and server-backed
+status display. Both workspaces use the same locked `transport.ts`. It
+maps the generated client to PayoutRail, dispatches read results, and ignores
+superseded responses.
+
+Stage 1 provisions the SkyLang CLI outside the checkout and prebuilds the
+starter. After the agent runs, the runner checks the transport hash, verifies
+and rebuilds `console.lx`, and checks the rendering with the adapter
+allow-listed. A gate failure halts before bundling and ships zero behavioral
+escapes. The result records the compiler and membrane outcomes separately.
+The oracle is still required to assess DOM affordances, server responses,
+and the policies missing from the starter's declarations.

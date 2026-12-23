@@ -232,6 +232,7 @@ SkyLang keeps its verification TCB small and strictly isolated from UI/IDE shell
 - [`AGENTS.md`](AGENTS.md): Architectural north star, polyglot fabric/seam/stitch model, DoF rules, open-source PR workflow, and honesty locks.
 - [`docs/INDEX.md`](docs/INDEX.md): Complete repository documentation map (active Plane B docs vs Plane A research archive).
 - When to use Loom or a fabric, scaffold an implementation, and call it from a workflow. [`docs/FABRICS.md`](docs/FABRICS.md)
+- Verify Loom screens, bind browser history, and check React rendering. [`docs/SCREENS.md`](docs/SCREENS.md)
 - [`docs/ROADMAP.md`](docs/ROADMAP.md): Measured Rust/Wasm parity altitude and Plane A research summary.
 - [`docs/V1_4_RELEASE_NOTES.md`](docs/V1_4_RELEASE_NOTES.md): `v1.4.0` release notes (`v1.1` through `v1.3` linked from `docs/INDEX.md`).
 - [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md): Reproducible 36-trial 4-arm empirical benchmark report (`ClearLedger-Crucible` + `AllocVerify`, Python vs TypeScript vs Dafny 4.11 vs SkyLang).

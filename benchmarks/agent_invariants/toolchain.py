@@ -213,6 +213,7 @@ def prepare_host_tools(output_root: Path, arm: str) -> dict[str, str]:
     psql = outside_repo(psql)
     _verify_pg16_binary(psql)
     env = host_environment({"PATH": os.pathsep.join((str(psql.parent), path))})
+    env["npm_config_cache"] = str(outside_repo(root / ".npm-cache"))
     prefixes = []
     with _provision_lock(outside_repo(root / ".install.lock")):
         if arm in {"python", "skylang"}:

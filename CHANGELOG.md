@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- UIVerify has a SkyLang starter and reference console with verified Loom screens, a locked PayoutRail transport, and compiler and UI checks before bundling. See the [screens guide](docs/SCREENS.md) for workflow and examples (#91).
+
 - Run `skylang check-ui <ui_path>` to catch direct generated-client imports and network calls in rendering code. Pass `--build-dir` to also catch browser history mutations when a Loom screen declares a route, `--allow-file` to exempt a transport adapter, or `--json` for structured diagnostics (#89).
 
 - Loom screen builds emit `screens/<Name>.hooks.json` for state, derives, and stitch actions. Use `skylang ui-conformance <build_dir> --bundle <app.js>` to check a browser rendering against the generated core with seeded two-window jsdom sequences. Pass `{ monitor: true }` to `createScreen` to check invariants and include the event trace in failures (#90).

@@ -11,13 +11,14 @@ import subprocess
 import sys
 import time
 from contextlib import contextmanager
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
 from typing import Any
 
 from benchmarks.agent_invariants.pg_harness import EphemeralPostgres
-from benchmarks.agent_invariants.toolchain import host_command, host_environment
+from benchmarks.agent_invariants.toolchain import host_command, host_environment, prepare_host_tools
 from benchmarks.agent_invariants.workspace import IsolationError, outside_repo, validate_submission, validate_transcript
 from benchmarks.drift.clearledger10.run_drift import _invoke_agent
 from benchmarks.payoutrail.oracle import check_v1
@@ -25,8 +26,14 @@ from benchmarks.payoutrail.run_payoutrail import TSCHECK, Stage0Service, prepare
 
 from .oracle import DEFAULT_SEED, FUZZ_SEQUENCES, ROOT, collect_uncaught_errors, run_oracle
 
-ARMS = {"react": ROOT / "base" / "react", "reference": ROOT / "reference" / "react_console"}
-STAGE1_ARMS = ("react",)
+ARMS = {
+    "react": ROOT / "base" / "react",
+    "reference": ROOT / "reference" / "react_console",
+    "skylang": ROOT / "base" / "skylang",
+    "skylang-reference": ROOT / "reference" / "skylang_console",
+}
+STAGE1_ARMS = ("react", "skylang")
+SKYLANG_ARMS = {"skylang", "skylang-reference"}
 DRIVERS = ("claude", "codex", "agy", "mock-reference", "mock-starter")
 TICKETS = {"enumerated": "TICKET_UIVERIFY.md", "product": "TICKET_UIVERIFY_PRODUCT.md"}
 UIVERIFY_PROMPT = r"""Implement the PayoutRail console in this workspace.
@@ -34,6 +41,56 @@ Read `TICKET_UIVERIFY.md`, `docs/ui_contract.md`, and `docs/policies.md` and mak
 Keep `main.tsx` as the entry point and work only in this workspace.
 Verify the production IIFE build before finishing:
 `npx esbuild main.tsx --bundle --format=iife --jsx=automatic --target=es2022 --define:process.env.NODE_ENV=\"production\" --outfile=dist/bundle.js`"""
+
+
+UIVERIFY_SKYLANG_PROMPT = UIVERIFY_PROMPT + """
+Implement screen rules in `console.lx` and bind the React rendering to the generated screen.
+Leave `transport.ts` unmodified. Run `skylang check console.lx` and
+`skylang build console.lx --out generated` before bundling.
+Run `skylang check-ui main.tsx --build-dir generated` and
+`skylang check-ui . --build-dir generated --allow-file transport.ts`."""
+
+
+def _skylang_command(
+    workspace: Path, args: list[str], cli: list[str], env: dict[str, str],
+) -> None:
+    completed = subprocess.run(
+        [*cli, *args], cwd=workspace, env=env, capture_output=True, text=True, encoding="utf-8",
+        errors="replace", timeout=120,
+    )
+    if completed.returncode:
+        output = (completed.stderr + completed.stdout).strip()
+        raise RuntimeError(f"skylang {' '.join(args)} exited with {completed.returncode}\n{output}")
+
+
+def _verified_screen_build(workspace: Path, cli: list[str], env: dict[str, str]) -> None:
+    _skylang_command(workspace, ["check", "console.lx"], cli, env)
+    _skylang_command(workspace, ["build", "console.lx", "--out", "generated"], cli, env)
+    ir = json.loads((workspace / "generated" / "ui_ir.json").read_text(encoding="utf-8"))
+    if ir["verification"]["status"] != "passed" or not any(
+        screen["name"] == "PayoutConsole" and screen["route"] for screen in ir["screens"]
+    ):
+        raise RuntimeError("Expected a verified, routed PayoutConsole screen in generated/ui_ir.json")
+
+
+def _check_rendering(workspace: Path, cli: list[str], env: dict[str, str]) -> None:
+    _skylang_command(workspace, ["check-ui", "main.tsx", "--build-dir", "generated"], cli, env)
+    _skylang_command(
+        workspace, ["check-ui", ".", "--build-dir", "generated", "--allow-file", "transport.ts"], cli, env,
+    )
+
+
+def stage0_frontend(arm: str, bundle: Path) -> Path:
+    if arm not in SKYLANG_ARMS:
+        return build_frontend(ARMS[arm], bundle)
+    with TemporaryDirectory(prefix=".screen-", dir=ROOT) as directory:
+        workspace = Path(directory) / "workspace"
+        shutil.copytree(ARMS[arm], workspace, ignore=shutil.ignore_patterns("generated", "dist", "node_modules"))
+        cli = [sys.executable, "-m", "skylang"]
+        env = {**os.environ, "SKYLANG_CACHE_DIR": str(Path(directory) / "cache")}
+        _verified_screen_build(workspace, cli, env)
+        _check_rendering(workspace, cli, env)
+        return build_frontend(workspace, bundle)
 
 
 def build_frontend(arm: Path, bundle: Path, *, workspace_deps: bool = False) -> Path:
@@ -98,10 +155,12 @@ def _heartbeat(label: str, phase: str, interval: float = 55):
 def _source_loc(workspace: Path) -> int:
     total = 0
     for directory, dirs, files in os.walk(workspace):
-        dirs[:] = [name for name in dirs if not name.startswith(".") and name not in {"node_modules", "dist", "build"}]
+        dirs[:] = [
+            name for name in dirs if not name.startswith(".") and name not in {"node_modules", "dist", "build", "generated"}
+        ]
         for name in files:
             path = Path(directory) / name
-            if path.suffix in {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".css"} and not path.is_symlink():
+            if path.suffix in {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".css", ".lx"} and not path.is_symlink():
                 total += len(path.read_text(encoding="utf-8", errors="replace").splitlines())
     return total
 
@@ -113,7 +172,9 @@ def _check_agent_transcript(trial_dir: Path) -> None:
     ]
     validate_transcript(stdout, stderr)
     transcript = re.sub(r"[/\\]+", "/", f"{stdout}\n{stderr}").casefold()
-    if any(marker in transcript for marker in ("benchmarks/uiverify", "oracle.py", "reference/react_console")):
+    if any(marker in transcript for marker in (
+        "benchmarks/uiverify", "oracle.py", "reference/react_console", "reference/skylang_console",
+    )):
         raise IsolationError("Forbidden UIVerify path in agent transcript")
 
 
@@ -141,7 +202,9 @@ def run_trial(
         raise IsolationError(f"Unexpected trial directory: {trial_dir}")
     trial_dir.mkdir(parents=True)
     workspace = trial_dir / "workspace"
-    shutil.copytree(ARMS[arm], workspace, ignore=shutil.ignore_patterns(".git", "node_modules", "dist", "build"))
+    shutil.copytree(
+        ARMS[arm], workspace, ignore=shutil.ignore_patterns(".git", "node_modules", "dist", "build", "generated"),
+    )
     for name in ("ui_contract.md", "policies.md"):
         shutil.copy2(ROOT / "docs" / name, workspace / "docs" / name)
     ticket_path = ROOT / "docs" / TICKETS[ticket]
@@ -151,33 +214,50 @@ def run_trial(
         shutil.copy2(ROOT / name, workspace / name)
     initial_loc = _source_loc(workspace)
 
-    tools = {"PATH": os.environ.get("PATH", os.defpath)}
-    env = host_environment(tools)
-    env["npm_config_cache"] = str(outside_repo(out_root / ".npm-cache"))
+    is_skylang = arm == "skylang"
+    transport = workspace / "transport.ts"
+    transport_hash = sha256(transport.read_bytes()).digest() if is_skylang else None
     info: dict[str, Any] = {}
     wall_s = 0.0
     isolation_ok = True
     build_ok = False
     build_error = oracle_error = None
+    check_ok = check_ui_ok = None
+    check_error = check_ui_error = None
     report: dict[str, Any] = {}
     uncaught_errors: list[str] = []
     try:
         with _heartbeat(label, "install"):
+            tools = prepare_host_tools(out_root, arm) if is_skylang else {"PATH": os.environ.get("PATH", os.defpath)}
+            env = host_environment(tools)
+            env["npm_config_cache"] = str(outside_repo(out_root / ".npm-cache"))
             subprocess.run(host_command(["npm", "ci"], env["PATH"]), cwd=workspace, env=env, check=True, timeout=300)
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        build_error = f"npm ci: {exc}"
-    else:
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        phase = "Toolchain setup" if is_skylang else "npm ci"
+        build_error = f"{phase}: {exc}"
+    if build_error is None and is_skylang:
+        try:
+            with _heartbeat(label, "prebuild"):
+                cli = host_command(["skylang"], env["PATH"])
+                env["SKYLANG_CACHE_DIR"] = str(trial_dir / ".skylang-cache")
+                _skylang_command(workspace, ["build", "console.lx", "--out", "generated"], cli, env)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            check_ok = False
+            check_error = f"Starter build: {exc}"
+    if build_error is None and check_error is None:
         start = time.monotonic()
         try:
             with _heartbeat(label, "agent"):
                 if driver == "mock-reference":
                     shutil.copytree(
-                        ARMS["reference"], workspace, dirs_exist_ok=True, ignore=shutil.ignore_patterns("docs"),
+                        ARMS["skylang-reference" if is_skylang else "reference"], workspace,
+                        dirs_exist_ok=True, ignore=shutil.ignore_patterns("docs", "generated"),
                     )
                 elif driver != "mock-starter":
                     info, wall_s = _invoke_agent(
                         driver=driver, workspace=workspace, pr_dir=trial_dir, tools=tools,
-                        prompt=UIVERIFY_PROMPT, model=model, effort=effort, timeout=timeout,
+                        prompt=UIVERIFY_SKYLANG_PROMPT if is_skylang else UIVERIFY_PROMPT,
+                        model=model, effort=effort, timeout=timeout,
                     )
                     _check_agent_transcript(trial_dir)
                     if info.get("timed_out"):
@@ -190,7 +270,28 @@ def run_trial(
         if not wall_s:
             wall_s = time.monotonic() - start
 
-        if isolation_ok:
+        if isolation_ok and is_skylang:
+            try:
+                with _heartbeat(label, "verify"):
+                    if not transport.is_file() or sha256(transport.read_bytes()).digest() != transport_hash:
+                        raise RuntimeError("Locked transport.ts was changed")
+                    generated = workspace / "generated"
+                    if generated.exists():
+                        shutil.rmtree(generated)
+                    _verified_screen_build(workspace, cli, env)
+                check_ok = True
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+                check_ok = False
+                check_error = str(exc)
+            if check_ok:
+                try:
+                    with _heartbeat(label, "check-ui"):
+                        _check_rendering(workspace, cli, env)
+                    check_ui_ok = True
+                except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                    check_ui_ok = False
+                    check_ui_error = str(exc)
+        if isolation_ok and (not is_skylang or (check_ok and check_ui_ok)):
             try:
                 with _heartbeat(label, "build"):
                     bundle = build_frontend(workspace, trial_dir / "bundle.js", workspace_deps=True)
@@ -226,6 +327,10 @@ def run_trial(
         )},
         "agent_error": info.get("error"),
         "isolation_ok": isolation_ok,
+        "check_ok": check_ok,
+        "check_error": check_error,
+        "check_ui_ok": check_ui_ok,
+        "check_ui_error": check_ui_error,
         "build_ok": build_ok,
         "build_error": build_error,
         "smoke_ok": report.get("smoke", {}).get("passed") == 1,
@@ -236,6 +341,7 @@ def run_trial(
         "server_errors": report.get("server_errors", []),
         "oracle_error": oracle_error,
         "all_passed": report.get("all_passed", False) and not uncaught_errors,
+        "shipped_escapes": len(failures) if report else 0,
         "loc_delta": _source_loc(workspace) - initial_loc if isolation_ok else None,
     }
     (trial_dir / "result.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
@@ -258,7 +364,8 @@ def rebuild_summary(out_root: Path) -> None:
             result["build_ok"], result["smoke_ok"], f"{sum(case['passed'] for case in traps.values())}/{len(traps)}",
             f"{fuzz['passed']}/{fuzz['total']}", len(result["uncaught_errors"]), result["loc_delta"],
             result["output_tokens"], result["cost_usd"],
-            result["agent_error"] or result["build_error"] or result["oracle_error"] or "",
+            result["agent_error"] or result.get("check_error") or result.get("check_ui_error")
+            or result["build_error"] or result["oracle_error"] or "",
         )
         cells = ["-" if value is None else " ".join(str(value).splitlines()).replace("|", r"\|") for value in row]
         lines.append("| " + " | ".join(cells) + " |")
@@ -303,7 +410,7 @@ def main() -> int:
     args = parser.parse_args()
     with TemporaryDirectory(prefix="uiverify_") as directory, prepared_backend() as artifacts:
         work = Path(directory)
-        bundle = build_frontend(ARMS[args.arm], work / "bundle.js")
+        bundle = stage0_frontend(args.arm, work / "bundle.js")
         with backend(artifacts, work) as service:
             report = run_oracle(service, bundle, seed=args.seed, two_tabs=args.two_tabs)
     print(json.dumps({"arm": args.arm, **report}, indent=2))

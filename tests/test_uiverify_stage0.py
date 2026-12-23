@@ -10,7 +10,7 @@ import pytest
 from benchmarks.uiverify.oracle import (
     AMOUNT_ROUTE, CONFIRM_ROUTE, DEFAULT_SEED, ROOT, VENDOR_ROUTE, Driver, element, run_oracle,
 )
-from benchmarks.uiverify.run_uiverify import ARMS, backend, build_frontend, prepared_backend
+from benchmarks.uiverify.run_uiverify import ARMS, backend, prepared_backend, stage0_frontend
 
 
 def test_uiverify_contract_is_byte_identical():
@@ -25,7 +25,7 @@ def test_uiverify_contract_is_byte_identical():
 
 @pytest.fixture(scope="module", params=ARMS)
 def bundle(request, tmp_path_factory):
-    return build_frontend(ARMS[request.param], tmp_path_factory.mktemp("bundle") / "console.js")
+    return stage0_frontend(request.param, tmp_path_factory.mktemp("bundle") / "console.js")
 
 
 def test_uiverify_wizard_history_and_cancel(bundle):
@@ -67,10 +67,14 @@ def test_uiverify_wizard_history_and_cancel(bundle):
                 assert driver.step("click", testid="cancel")["hash"] == "#/payouts"
                 assert driver.step("back")["hash"] == VENDOR_ROUTE
                 assert element(driver.step("snapshot"), "vendor")["value"] == ""
+                assert driver.step("forward")["hash"] == "#/payouts"
+                assert driver.step("type", testid="tenant-switcher", value="south")["hash"] == "#/payouts"
+                assert driver.step("back")["hash"] == "#/payouts"
+                assert driver.step("back")["hash"] == VENDOR_ROUTE
         finally:
             server.shutdown()
             thread.join()
-    assert requests == ["/accounts/read"]
+    assert requests == ["/accounts/read", "/accounts/read"]
 
 
 @pytest.fixture(scope="module")
@@ -87,7 +91,7 @@ requires_postgres = pytest.mark.skipif(
 @requires_postgres
 @pytest.mark.parametrize("arm", ["react", "reference"])
 def test_uiverify_stage0(prepared, tmp_path, arm):
-    bundle = build_frontend(ARMS[arm], tmp_path / "console.js")
+    bundle = stage0_frontend(arm, tmp_path / "console.js")
     reports = []
     for index in range(2):
         work = tmp_path / str(index)
