@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "skylang"
-version = "1.6.0"
+version = "1.7.0"
 description = "SkyLang — Loom (X) / Forge (Z) / Clay (Y) verification & workbench stack"
 readme = "README.md"
 requires-python = ">=3.10"

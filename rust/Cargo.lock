@@ -4,18 +4,18 @@ version = 4
 
 [[package]]
 name = "skylang-core"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "skylang-e3",
 ]
 
 [[package]]
 name = "skylang-e3"
-version = "1.6.0"
+version = "1.7.0"
 
 [[package]]
 name = "skylang-wasm"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "skylang-core",
  "skylang-e3",
