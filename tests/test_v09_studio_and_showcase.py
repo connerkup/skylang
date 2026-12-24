@@ -59,7 +59,7 @@ def test_polyglot_control_plane_compile_worlds_build_and_studio(tmp_path: Path):
         code, health = _get_json(f"{base}/api/health")
         assert code == 200
         assert health["version"] == __version__
-        assert health["version"] == "1.4.0"
+        assert health["version"] == "1.6.0"
 
         code, payload = _get_json(f"{base}/api/project")
         assert code == 200

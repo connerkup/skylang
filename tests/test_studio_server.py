@@ -48,7 +48,7 @@ def test_studio_server_end_to_end(tmp_path: Path):
         assert code == 200
         assert health["ok"] is True
         assert health["version"] == __version__
-        assert health["version"] == "1.4.0"
+        assert health["version"] == "1.6.0"
         assert health["db_mode"] == "memory"
         assert health["studio_dist_ready"] is ((STUDIO_DIST_DIR / "index.html").is_file())
 
