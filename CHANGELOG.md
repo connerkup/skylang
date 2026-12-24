@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-24
+
+Closes five Loom compiler gaps surfaced by stress-testing five real full-stack applications (`launchfizz_core`, `vesperspatial_core`, `documenso/documenso`, `calcom/cal.com`, and `dubinc/dub`), and hardens generated workflow HTTP endpoints discovered during live PostgreSQL 16 + Express + fabric dogfooding. Full release notes: [`docs/V1_7_RELEASE_NOTES.md`](docs/V1_7_RELEASE_NOTES.md).
+
+### Added
+
+- Verified screens and `mirrors Entity.field` now support `Quantity`, `Currency`, `Optional<Quantity>`, and `Optional<Currency>`, including expected `Currency(CODE)` propagation for `Decimal` literals and `some(...)` widening (#120).
+- Workflow `call` steps now resolve field projections on `principals` and `entities` with FK-to-UUID compatibility (`LXF001`) (#121).
+- `Db.group` now supports grouping directly by FK `ref<Entity>` fields with `key: UUID` (or `Optional<UUID>` for optional FKs) alongside `key: ref<Entity>`, and entity names resolve before `record` fields so `ref<Entity>` works inside records (#121).
+- Partial unique index SQL emission now accepts the `row.` qualifier (`where row.<field>`, `row.<field>.isNone`, `row.<field>.isSome`) while keeping entity `CHECK` constraints strictly guarded (#121).
+- Cursor-paginated `Page<E, N>` queries now support `1 <= N <= 100` (`MAX_PAGE_LEN = 100`, keeping `MAX_BOUNDED_LIST_LEN = 32` for `List` and `Map`) using O(1) symbolic-length Z3 allocation whenever elements are not indexed, quantified, or iterated (#122).
+
+### Security
+
+- Generated `POST /api/workflows/<slug>` routes now mount `requirePrincipalMiddleware` whenever a workflow declares a `principal` parameter and overwrite `wfInput[principal]` from verified JWT claims (`res.locals[SKYLANG_PRINCIPAL_LOCAL]`). Generated `client.ts` now emits `<Workflow>WorkflowClientInput = Omit<<Workflow>WorkflowInput, "<principal>">` for authenticated workflows (#123).
+
 ## [1.6.0] - 2026-12-23
 
 Effect-safe polyglot fabrics, read-side queries with FK joins and cursor pagination, Verified Screens v2 (`mirrors`, `scope`, `scoped state`, `collection`, `canDispatch`, `check-ui`, `ui-conformance`), UIVerify Stage 1/1b/2/2b benchmarks with locked backend contracts, and the 60-second client-side Wasm interactive demo. Full release notes: [`docs/V1_6_RELEASE_NOTES.md`](docs/V1_6_RELEASE_NOTES.md). Benchmarks: [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
