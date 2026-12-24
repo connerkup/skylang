@@ -7,7 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-23
+
+Effect-safe polyglot fabrics, read-side queries with FK joins and cursor pagination, Verified Screens v2 (`mirrors`, `scope`, `scoped state`, `collection`, `canDispatch`, `check-ui`, `ui-conformance`), UIVerify Stage 1/1b/2/2b benchmarks with locked backend contracts, and the 60-second client-side Wasm interactive demo. Full release notes: [`docs/V1_6_RELEASE_NOTES.md`](docs/V1_6_RELEASE_NOTES.md). Benchmarks: [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
+
 ### Added
+
+- 60-second interactive Rust Wasm "Passes Tests, Fails Proof" demo in `academy/` (`https://learn.skylang.dev`) and inline live playground in `site/` (`https://skylang.dev`), with three live-editable scenarios (Reserve Floor Bypass, Support IDOR + State Jump, Forge `.z` Fee Kernel) (#16, #28).
 
 - Loom screens can declare `scope`, `scoped state`, and `collection` projections. LXU207 requires handlers to restore scoped state to its initial value when the scope changes. Generated stores clear collections on scope changes, ignore collection updates for a different scope, and use the declared scope for browser history (#113).
 
