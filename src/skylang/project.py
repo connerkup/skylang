@@ -237,7 +237,9 @@ def _merge_systems(target: System, addition: System, rel_file: str, origin_file:
     for stc in addition.stitches:
         _claim("stitch", stc.name)
         target.stitches.append(stc)
-    target.screens.extend(addition.screens)
+    for sc in addition.screens:
+        _claim("screen", sc.name)
+        target.screens.append(sc)
     for sm in addition.seams:
         _claim("seam", sm.name)
         target.seams.append(sm)
@@ -257,6 +259,10 @@ def _merge_systems(target: System, addition: System, rel_file: str, origin_file:
         fp = Path(fd.path)
         if not fp.is_absolute():
             fd.path = str((mod_dir / fp).resolve())
+        if getattr(fd, "manifest_path", None):
+            mp = Path(fd.manifest_path)
+            if not mp.is_absolute():
+                fd.manifest_path = str((mod_dir / mp).resolve())
         target.fabric_decls.append(fd)
 
 
@@ -304,6 +310,8 @@ def load_project(
     origin_file: Dict[str, str] = {}
     system_bodies: Dict[str, List[str]] = {}
     forge_files: Dict[str, Path] = {}
+    fabric_files: Dict[str, Path] = {}
+    fabric_manifests: Dict[str, Path] = {}
 
     for mod_path, raw_src, prog in ordered_modules:
         try:
@@ -321,6 +329,10 @@ def load_project(
             )
             for fj in sys_decl.forge_joints:
                 forge_files[fj.name] = Path(fj.path)
+            for fd in getattr(sys_decl, "fabric_decls", []):
+                fabric_files[fd.name] = Path(fd.path)
+                if getattr(fd, "manifest_path", None):
+                    fabric_manifests[fd.name] = Path(fd.manifest_path)
         for tr in prog.transitions:
             all_transitions.append(tr)
         for s_name, body_txt in _extract_system_inner_blocks(raw_src):
@@ -328,7 +340,7 @@ def load_project(
 
     canonical_parts: List[str] = []
     for s_name, chunks in system_bodies.items():
-        # Rewrite relative forge paths in canonical_lx to POSIX relative to project_dir
+        # Rewrite relative forge and fabric paths in canonical_lx to POSIX relative to project_dir
         joined = "\n".join(chunks)
         for j_name, f_path in forge_files.items():
             try:
@@ -336,6 +348,26 @@ def load_project(
                 joined = re.sub(
                     rf'(forge\s+{re.escape(j_name)}\s+from\s+)"([^"]+)"',
                     rf'\1"./{rel_z}"',
+                    joined,
+                )
+            except ValueError:
+                pass
+        for f_name, f_path in fabric_files.items():
+            try:
+                rel_f = f_path.relative_to(project_dir).as_posix()
+                joined = re.sub(
+                    rf'(fabric\s+{re.escape(f_name)}\s*\([^)]+\)\s+from\s+)"([^"]+)"',
+                    rf'\1"./{rel_f}"',
+                    joined,
+                )
+            except ValueError:
+                pass
+        for f_name, m_path in fabric_manifests.items():
+            try:
+                rel_m = m_path.relative_to(project_dir).as_posix()
+                joined = re.sub(
+                    rf'(fabric\s+{re.escape(f_name)}\s*\([^)]+\)\s+from\s+"[^"]+"[^\n{{]*\bmanifest\s+)"([^"]+)"',
+                    rf'\1"./{rel_m}"',
                     joined,
                 )
             except ValueError:
@@ -593,12 +625,20 @@ def diff_against_lock(project_or_file: Path | str) -> LockDiffReport:
         )
 
     old_prog = parse_source(lock["canonical_lx"])
-    # Resolve forge joints relative to project_dir if any
+    # Resolve forge joints and fabric declarations relative to project_dir if any
     for s in old_prog.systems:
         for fj in getattr(s, "forge_joints", []):
             jp = Path(fj.path)
             if not jp.is_absolute():
                 fj.path = str((project_dir / jp).resolve())
+        for fd in getattr(s, "fabric_decls", []):
+            fp = Path(fd.path)
+            if not fp.is_absolute():
+                fd.path = str((project_dir / fp).resolve())
+            if getattr(fd, "manifest_path", None):
+                mp = Path(fd.manifest_path)
+                if not mp.is_absolute():
+                    fd.manifest_path = str((project_dir / mp).resolve())
 
     # Pairwise WorldDiff across contracts
     from skylang.loom.worlds import compare_programs, pairwise_document
