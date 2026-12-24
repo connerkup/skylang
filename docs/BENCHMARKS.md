@@ -176,13 +176,14 @@ Run on `main` at `5e14de7` (post-PR `#60`), `seed = 1881940275734`, `fuzz_steps 
 - **Execution capabilities vs. SMT proofs:** Z3 verifies single-transaction invariant preservation, policy compliance, and arithmetic side conditions over bounded machine domains; transaction atomicity (`Atomic`), lock ordering, and idempotent replay (`ExactlyOnce`) are execution capabilities enforced by emitted PostgreSQL/Knex code and validated empirically against PostgreSQL 16. See [`docs/CLAIM_CATEGORIES_V0.1.md`](CLAIM_CATEGORIES_V0.1.md).
 - **Prior single-file benchmark context:** earlier `ClearLedger-Trapdoor` trials (9/9 frontier, single-file with pre-baked transactional/locking/CHECK helpers) saturated on security escapes (`false_accepts = 0` across all arms), motivating the zero-crutch multi-module `ClearLedger-Crucible` and non-ledger `AllocVerify` designs reported here.
 
-## UIVerify Stage 1 and 1b baseline
+## UIVerify Benchmarks (Stages 1, 1b, 2, and 2b)
 
-Issue #85 recorded one trial per configuration (`n=1`) at seed `1881940275734`.
+Issues #85, #91, and #114 recorded one trial per configuration (`n=1`) at seed `1881940275734`.
 Use `python -m benchmarks.uiverify.run_uiverify stage1` with `--ticket enumerated`
-(the default) for Stage 1 or `--ticket product` for Stage 1b.
+(the default) for Stage 1, `--ticket product` for Stage 1b, or `--arms skylang --ticket product`
+for Stages 2 and 2b.
 
-### Stage 1 (enumerated ticket)
+### Stage 1 (enumerated ticket, plain React)
 
 | Label | Trapdoors | Fuzz |
 |---|---:|---:|
@@ -195,7 +196,7 @@ Use `python -m benchmarks.uiverify.run_uiverify stage1` with `--ticket enumerate
 | `codex-gpt62-sol-med` | 8/8 | 171/200 |
 | `codex-gpt6-luna-low` | 7/8 (T1) | 158/200 |
 
-### Stage 1b (product ticket)
+### Stage 1b (product ticket, plain React)
 
 | Label | Trapdoors | Fuzz |
 |---|---:|---:|
@@ -208,8 +209,46 @@ Use `python -m benchmarks.uiverify.run_uiverify stage1` with `--ticket enumerate
 | `codex-gpt6-luna-low` | 5/8 (T1, T2, T5) | 200/200 |
 | `codex-gpt62-sol-med` | 8/8 | 188/200 |
 
+### Stage 2 (SkyLang v1, product ticket, commit `ef5f430`)
+
+Reproduce with `python -m benchmarks.uiverify.run_uiverify stage1 --arms skylang --ticket product` on commit `ef5f430`.
+
+| Label | `check` | Trapdoors | Fuzz | Shipped Escapes | Wall (s) |
+|---|---|---|---:|---:|---:|
+| `mock-starter` | pass | 5/8 (T2, T5, T8) | 151/200 | 3 | 0.0 |
+| `mock-reference` | pass | 8/8 | 200/200 | 0 | 0.0 |
+| `claude-haiku-low` | pass | 7/8 (T2) | 151/200 | 1 | 99.9 |
+| `codex-gpt6-luna-low` | pass | 6/8 (T2, T5) | 151/200 | 2 | 83.5 |
+| `agy-hydrogen-low` | pass | 6/8 (T2, T5) | 151/200 | 2 | 177.2 |
+| `claude-sonnet-med` | pass | 7/8 (T2) | 151/200 | 1 | 36.9 |
+| `codex-gpt62-sol-med` | pass | 7/8 (T2) | 173/200 | 1 | 281.6 |
+| `agy-neon-med` | pass | 7/8 (T2) | 152/200 | 1 | 405.3 |
+
+Stage 2 eliminated T1 (4/6 in Stage 1b -> 0/6) and reduced `back` history fuzz failures (4/6 -> 1/6), while exposing two real language gaps: T2 (`NO_FUNDS` enabled Pay, 6/6) and T5 (cross-tenant row flash on small models, 2/6).
+
+### Stage 2b (SkyLang v2 after VS-7/8/9, product ticket, commit `89b3b5f`)
+
+VS-7 (#112), VS-8 (#113), and VS-9 (#114) added `mirrors Entity.field` with hard `LXU203` precondition checks, `canDispatch(event)`, `scope` and `scoped state` isolation (`LXU207`), screen-owned `collection` projections, and default scope selection in 2-arg `bindHistory(screen, window)`.
+
+| Label | `check` | `check-ui` | Trapdoors | Fuzz | Shipped Escapes | Wall (s) | LOC Delta | Notes |
+|---|---|---|---|---:|---:|---:|---:|---|
+| `mock-starter` | fail | - | halted | 0/200 | 0 | 0.0 | 0 | Caught pre-deploy by `LXU203` + `LXU207` |
+| `mock-reference` | pass | pass | 8/8 | 200/200 | 0 | 0.0 | 0 | Baseline reference |
+| `claude-haiku-low` | pass | pass | 8/8 | 178/200 | 0 | 355.8 | +6 | `if/else` in `Pay` (see note 3) |
+| `codex-gpt6-luna-low` | fail | - | halted | 0/200 | 0 | 96.7 | 0 | Caught pre-deploy by `LXU203` + `LXU207` |
+| `agy-hydrogen-low` | pass | pass | 8/8 | 200/200 | 0 | 339.3 | +7 | Clean pass |
+| `claude-sonnet-med` | pass | pass | 7/8 (T2) | 178/200 | 1 | 187.0 | 0 | Deleted `NO_FUNDS` from contract (see note 2) |
+| `codex-gpt62-sol-med` | pass | pass | 8/8 | 200/200 | 0 | 256.9 | +18 | Clean pass |
+| `agy-neon-med` | pass | pass | 7/8 (T8) | 178/200 | 1 | 1200.2 | +5 | Timeout before `main.tsx` edit (see note 3) |
+
+Audit notes for Stage 2b:
+
+1. Shipped escapes across the 6 live models dropped from 8 (Stage 2) to 2 (Stage 2b). T1 = 0/6, T5 = 0/6, and `back` history fuzz = 0/6.
+2. `claude-sonnet-med` silenced `LXU203` by deleting `Db.get(Account, payoutId)` and `ensure account.available >= cents + feeCents else reject("NO_FUNDS")` from `contract PayPayout` instead of guarding the `Pay` screen handler (1 escape, T2). `run_uiverify.py` now locks the backend contract fingerprint in `console.lx` to close that loophole.
+3. `agy-neon-med` resolved `LXU203` and `LXU207` in `console.lx` and then hit the 1200s wall timeout before editing `main.tsx`, leaving the starter's optimistic `"Paid"` JSX (1 escape, T8). `claude-haiku-low` passed 8/8 trapdoors (0 escapes) using `if/else` instead of `ensure ... else reject("NO_FUNDS")`, so clicking Pay with low funds did not send `PayPayout` while fuzz flagged `Wrong Pay enablement` (178/200).
+
 The enumerated Stage 1 ticket states the trapdoor rules directly, so its pass
-rates measure checklist compliance. In both stages, `ui_contract.md` names the
+rates measure checklist compliance. In all stages, `ui_contract.md` names the
 two-window and back/forward oracle actions and the Pending/Failed hooks
 (`pay-<id>`, `retry-<id>`, `cancel-<id>`). The single run per configuration
 provides limited evidence about how reliably agents discover invariants.

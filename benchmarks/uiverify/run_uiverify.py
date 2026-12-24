@@ -23,6 +23,8 @@ from benchmarks.agent_invariants.workspace import IsolationError, outside_repo, 
 from benchmarks.drift.clearledger10.run_drift import _invoke_agent
 from benchmarks.payoutrail.oracle import check_v1
 from benchmarks.payoutrail.run_payoutrail import TSCHECK, Stage0Service, prepare
+from skylang.loom.ir.contract_ir import contract_ir, ir_digest
+from skylang.loom.parser import ParseError, parse_source
 
 from .oracle import DEFAULT_SEED, FUZZ_SEQUENCES, ROOT, collect_uncaught_errors, run_oracle
 
@@ -46,10 +48,44 @@ Verify the production IIFE build before finishing:
 UIVERIFY_SKYLANG_PROMPT = UIVERIFY_PROMPT + """
 Implement screen rules in `console.lx` and bind the React rendering to the generated screen.
 Use `state.payouts` from `useScreen(screen)` for payout rows and `canDispatch(event)` for control enablement.
-Leave `transport.ts` unmodified. Run `skylang check console.lx` and
+Leave `transport.ts` and the backend entity, store, record, and contract declarations in `console.lx` unmodified.
+Run `skylang check console.lx` and
 `skylang build console.lx --out generated` before bundling.
 Run `skylang check-ui main.tsx --build-dir generated` and
 `skylang check-ui . --build-dir generated --allow-file transport.ts`."""
+
+
+def _contract_reject_codes(statements: Any) -> list[list[Any]]:
+    codes: list[list[Any]] = []
+    for stmt in statements or ():
+        if hasattr(stmt, "reject_code"):
+            codes.append([type(stmt).__name__, getattr(stmt, "reject_code")])
+        for attr in ("body", "then_body", "else_body"):
+            nested = getattr(stmt, attr, None)
+            if isinstance(nested, (list, tuple)):
+                codes.extend(_contract_reject_codes(nested))
+    return codes
+
+
+def _backend_contract_fingerprint(console_path: Path) -> str:
+    program = parse_source(console_path.read_text(encoding="utf-8"))
+    payload = {
+        "contract_ir": ir_digest(contract_ir(program)),
+        "systems": [
+            {
+                "name": sys_decl.name,
+                "stores": [[st.name, st.kind, list(st.entities)] for st in sys_decl.stores],
+                "records": [
+                    [r.name, [[f.name, f.type_name, list(f.type_args)] for f in r.fields]]
+                    for r in sys_decl.records
+                ],
+                "rejects": [[c.name, _contract_reject_codes(c.body)] for c in sys_decl.contracts],
+            }
+            for sys_decl in program.systems
+        ],
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return sha256(encoded).hexdigest()
 
 
 def _skylang_command(
@@ -218,6 +254,8 @@ def run_trial(
     is_skylang = arm == "skylang"
     transport = workspace / "transport.ts"
     transport_hash = sha256(transport.read_bytes()).digest() if is_skylang else None
+    console_file = workspace / "console.lx"
+    contracts_hash = _backend_contract_fingerprint(console_file) if is_skylang else None
     info: dict[str, Any] = {}
     wall_s = 0.0
     isolation_ok = True
@@ -281,6 +319,13 @@ def run_trial(
                 with _heartbeat(label, "verify"):
                     if not transport.is_file() or sha256(transport.read_bytes()).digest() != transport_hash:
                         raise RuntimeError("Locked transport.ts was changed")
+                    if console_file.is_file():
+                        try:
+                            current_contracts_hash = _backend_contract_fingerprint(console_file)
+                        except ParseError:
+                            current_contracts_hash = contracts_hash
+                        if current_contracts_hash != contracts_hash:
+                            raise RuntimeError("Locked backend contracts in console.lx were changed")
                     generated = workspace / "generated"
                     if generated.exists():
                         shutil.rmtree(generated)

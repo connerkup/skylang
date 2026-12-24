@@ -43,6 +43,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- UIVerify's SkyLang arm now locks backend entity, store, record, and contract declarations in `console.lx` (by Contract IR digest, stores, records, and reject codes) so agents cannot silence `LXU203` by weakening server preconditions, and `docs/BENCHMARKS.md` records the Stage 2 and Stage 2b 6-model benchmark tables.
+
 - UIVerify's SkyLang arm uses a mirrored balance, tenant-scoped state and payout rows, and generated `canDispatch` checks. The unmodified starter halts before deployment with affordability and scope diagnostics (#114).
 
 - Fabric diagnostics `LXF001` and `LXF003` provide repair hints for invalid declarations and misplaced effect calls.
