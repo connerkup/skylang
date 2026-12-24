@@ -135,3 +135,67 @@ def test_page_requires_order_and_preserves_the_read_policy_proof():
     no_z3 = compile_source(PAGE_SPEC, run_surfaces=False, use_cache=False, no_z3=True)
     assert no_z3.halted
     assert any(ob.invariant == "query.order_by" and ob.status == "needs_z3" for ob in no_z3.verify.obligations)
+
+
+def test_page_supports_bounds_up_to_100_without_z3_blowup():
+    import time
+
+    for bound in (50, 100):
+        spec = PAGE_SPEC.replace("Page<Entry, 3>", f"Page<Entry, {bound}>").replace(
+            "result.items.length <= 3", f"result.items.length <= {bound}"
+        )
+        t0 = time.monotonic()
+        res = compile_source(spec, run_surfaces=False, use_cache=False)
+        elapsed = time.monotonic() - t0
+        assert not res.halted, res.diagnostics
+        assert elapsed < 5.0, f"Page<Entry, {bound}> took {elapsed:.2f}s"
+        assert f"$pageLimit(input.limit, {bound}, {bound})" in res.emissions["typescript"]
+        schemas = json.loads(res.emissions["openapi"])["components"]["schemas"]
+        assert schemas["ListEntries.Response"]["properties"]["items"]["maxItems"] == bound
+
+    with_limit = PAGE_SPEC.replace("Page<Entry, 3>", "Page<Entry, 50>").replace(
+        "result.items.length <= 3", "result.items.length <= 50"
+    ).replace(
+        "order_by: [postedAt asc, id desc]", "limit: 25, order_by: [postedAt asc, id desc]"
+    )
+    res_lim = compile_source(with_limit, run_surfaces=False, use_cache=False)
+    assert not res_lim.halted, res_lim.diagnostics
+    assert "$pageLimit(input.limit, 25, 50)" in res_lim.emissions["typescript"]
+
+    bad_limit = with_limit.replace("limit: 25", "limit: 51")
+    res_bad_lim = compile_source(bad_limit, run_surfaces=False, use_cache=False)
+    assert res_bad_lim.halted
+    assert any("where limit 51 must be in 1..50" in d["message"] for d in res_bad_lim.diagnostics), res_bad_lim.diagnostics
+
+
+def test_page_100_preserves_soundness_and_bound_limits():
+    unsound = PAGE_SPEC.replace("Page<Entry, 3>", "Page<Entry, 100>").replace(
+        "result.items.length <= 3", "result.items.length <= 50"
+    )
+    res_unsound = compile_source(unsound, run_surfaces=False, use_cache=False)
+    assert res_unsound.halted
+    assert any(ob.status == "sat" for ob in res_unsound.verify.obligations), res_unsound.verify.obligations
+
+    over_page = PAGE_SPEC.replace("Page<Entry, 3>", "Page<Entry, 101>").replace(
+        "result.items.length <= 3", "result.items.length <= 101"
+    )
+    res_over_page = compile_source(over_page, run_surfaces=False, use_cache=False)
+    assert res_over_page.halted
+    assert any(d["code"] == "LXR004" and "1..100" in d["message"] for d in res_over_page.diagnostics), res_over_page.diagnostics
+
+    over_list = PAGE_SPEC.replace(
+        "Page<Entry, 3> ensures result.items.length <= 3",
+        "List<Entry, 33>",
+    )
+    res_over_list = compile_source(over_list, run_surfaces=False, use_cache=False)
+    assert res_over_list.halted
+    assert any(d["code"] == "LXR004" for d in res_over_list.diagnostics), res_over_list.diagnostics
+
+
+def test_page_50_quantifier_allocates_full_elements_and_proves():
+    spec = PAGE_SPEC.replace(
+        "Page<Entry, 3> ensures result.items.length <= 3",
+        "Page<Entry, 50> ensures forall(result.items, r => r.tenantId == requester.tenantId)",
+    )
+    res = compile_source(spec, run_surfaces=False, use_cache=False)
+    assert not res.halted, (res.diagnostics, res.verify.obligations)

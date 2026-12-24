@@ -1250,9 +1250,10 @@ def _lower_system_execs(system: System, *, is_query: bool) -> List[Transition]:
                         raise TransitionLoweringError(
                             f"{contract.name}: Db.where requires a limit; hint: add limit: N in 1..32"
                         )
-                    if operation.limit is not None and not 1 <= operation.limit <= 32:
+                    max_limit = page[1] if paged and page else 32
+                    if operation.limit is not None and not 1 <= operation.limit <= max_limit:
                         raise TransitionLoweringError(
-                            f"{contract.name}: where limit {operation.limit} must be in 1..32"
+                            f"{contract.name}: where limit {operation.limit} must be in 1..{max_limit}"
                         )
                     if operation.order_by:
                         if not is_query:
