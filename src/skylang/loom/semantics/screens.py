@@ -59,6 +59,8 @@ def _expr_type(expr, scope, resolved, expected=None):
         candidates = {t for t in scope.values() if t[0] == "Enum" and expr.name in t[1]}
         return next(iter(candidates)) if len(candidates) == 1 else None
     if isinstance(expr, ast.LiteralExpr):
+        if expected and isinstance(expr.value, Decimal) and expected[0] == "Currency":
+            return expected
         return _LITERALS.get(type(expr.value))
     if isinstance(expr, ast.UnaryExpr):
         operand = _expr_type(expr.operand, scope, resolved, expected)
@@ -115,6 +117,8 @@ def _expr_type(expr, scope, resolved, expected=None):
             inner_name = _unwrap_optional(expected[0]) if expected else None
             inner = (inner_name, expected[1]) if inner_name else None
             value = _expr_type(expr.args[0], scope, resolved, inner)
+            if inner and _matches(inner, value, expr.args[0], resolved):
+                return f"Optional<{inner[0]}>", inner[1]
             if value and not _unwrap_optional(value[0]):
                 return f"Optional<{value[0]}>", value[1]
         if expr.function == "unwrapOr" and len(expr.args) == 2:
@@ -173,10 +177,14 @@ def _value_scope(screen, resolved):
             if _type(declared) != (name, args):
                 _error(screen, value, f"state {value.name!r} must match the type of {entity}.{field}", code="LXU106")
         base = _unwrap_optional(name) or name
-        allowed = {"Bool", "Int", "Enum"} if base != name else {"Bool", "Int", "Enum", "UUID", "String"}
+        allowed = (
+            {"Bool", "Int", "Quantity", "Currency", "Enum"}
+            if base != name
+            else {"Bool", "Int", "Quantity", "Currency", "Enum", "UUID", "String"}
+        )
         if base not in allowed:
             _error(screen, value, f"unsupported type for {value.name!r}: {name}",
-                   "Use Bool, Int, Enum, UUID, String, or Optional<Bool|Int|Enum>.")
+                   "Use Bool, Int, Quantity, Currency, Enum, UUID, String, or Optional<Bool|Int|Quantity|Currency|Enum>.")
         _check_expr(screen, value.expression, state, (name, args), resolved, f"initializer for {value.name}")
         state[value.name] = name, args
 

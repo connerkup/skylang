@@ -36,7 +36,9 @@ the event without changing state or sending a request.
 ## Mirror and scope server data
 
 Declare `mirrors Entity.field` on a state field with the same type as the
-entity field. For example, `scoped state available: Int = 0 mirrors Account.available`
+entity field. Supported scalar state and mirror types are `Bool`, `Int`,
+`Quantity`, `Currency`, `Enum`, `UUID`, `String`, and
+`Optional<Bool|Int|Quantity|Currency|Enum>`. For example, `scoped state available: Int = 0 mirrors Account.available`
 lets the verifier use the balance in the screen's current draft to check
 an affordability precondition at `send`. The transport supplies that balance
 from a server read. The contract still checks the current server balance when
