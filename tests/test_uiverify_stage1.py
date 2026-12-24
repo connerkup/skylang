@@ -129,7 +129,7 @@ def test_stage1_rejects_hidden_paths_after_timeout(tmp_path, monkeypatch, marker
     assert not result["isolation_ok"] and not result["build_ok"]
 
 
-@pytest.mark.parametrize("failure", ["transport", "check", "check-ui", "starter-check"])
+@pytest.mark.parametrize("failure", ["transport", "contract", "check", "check-ui", "starter-check"])
 def test_stage1_skylang_gate_halts_before_bundle(tmp_path, monkeypatch, failure):
     commands = []
 
@@ -154,6 +154,12 @@ def test_stage1_skylang_gate_halts_before_bundle(tmp_path, monkeypatch, failure)
         assert prompt == runner.UIVERIFY_SKYLANG_PROMPT
         if failure == "transport":
             (workspace / "transport.ts").write_text("// modified", encoding="utf-8")
+        elif failure == "contract":
+            console_path = workspace / "console.lx"
+            text = console_path.read_text(encoding="utf-8")
+            text = text.replace('      account = Db.get(Account, payoutId) else reject("NOT_FOUND")\n', "")
+            text = text.replace('      ensure account.available >= cents + feeCents else reject("NO_FUNDS")\n', "")
+            console_path.write_text(text, encoding="utf-8")
         (pr_dir / "agent.stdout.log").touch()
         (pr_dir / "agent.stderr.log").touch()
         return {}, 1
@@ -175,6 +181,10 @@ def test_stage1_skylang_gate_halts_before_bundle(tmp_path, monkeypatch, failure)
         assert result["check_ok"] is False and result["check_ui_ok"] is None
         assert result["check_error"] == "failed starter-check"
         assert commands == ["check", "check"]
+    elif failure == "contract":
+        assert result["check_ok"] is False and result["check_ui_ok"] is None
+        assert result["check_error"] == "Locked backend contracts in console.lx were changed"
+        assert commands == ["check", "build"]
     else:
         assert result["check_ok"] is False and result["check_ui_ok"] is None
         assert result["check_error"] == ("Locked transport.ts was changed" if failure == "transport" else "failed check")
@@ -184,6 +194,11 @@ def test_stage1_skylang_gate_halts_before_bundle(tmp_path, monkeypatch, failure)
 def test_stage1_skylang_transport_is_shared():
     starter = (runner.ARMS["skylang"] / "transport.ts").read_bytes()
     assert starter == (runner.ARMS["skylang-reference"] / "transport.ts").read_bytes()
+
+
+def test_stage1_skylang_contracts_are_shared():
+    starter = runner._backend_contract_fingerprint(runner.ARMS["skylang"] / "console.lx")
+    assert starter == runner._backend_contract_fingerprint(runner.ARMS["skylang-reference"] / "console.lx")
 
 
 def test_stage1_heartbeat_repeats(monkeypatch):
