@@ -13,5 +13,5 @@ description = "Zero-dependency WebAssembly bindings for SkyLang parser, E3 prove
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-skylang-e3 = { version = "1.4.0", path = "../skylang-e3" }
-skylang-core = { version = "1.4.0", path = "../skylang-core" }
+skylang-e3 = { version = "1.6.0", path = "../skylang-e3" }
+skylang-core = { version = "1.6.0", path = "../skylang-core" }
