@@ -43,6 +43,7 @@ editors/vscode/out/
 !academy/package-lock.json
 academy/dist/
 academy/public/skylang_wasm.wasm
+site/skylang_wasm.wasm
 *.vsix
 release-dist/
 *.png

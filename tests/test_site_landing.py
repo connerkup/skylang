@@ -23,7 +23,7 @@ class _TagCollector(HTMLParser):
 
 
 def test_site_assets_exist():
-    for rel in ("index.html", "styles.css", "favicon.svg", "og-card.png", "README.md"):
+    for rel in ("index.html", "styles.css", "demo.js", "favicon.svg", "og-card.png", "README.md"):
         assert (SITE / rel).is_file(), f"missing site/{rel}"
 
 

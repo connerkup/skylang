@@ -18,7 +18,7 @@
     <meta property="og:title" content="SkyLang | Verification-First Compiler &amp; Polyglot Weaving Frame" />
     <meta
       property="og:description"
-      content="Verify invariants, state machines, policies, and compute kernels before emitting a single line of backend code. Try interactive verification in SkyLang Academy."
+      content="Verify invariants, state machines, policies, and compute kernels before emitting a single line of backend code. Try live E3 verification right in your browser."
     />
     <meta property="og:image" content="https://skylang.dev/og-card.png" />
     <meta property="og:image:width" content="1200" />
@@ -47,11 +47,12 @@
           <span>SkyLang</span>
         </a>
         <nav class="nav-links" aria-label="Primary navigation">
+          <a href="#playground">Live Wasm Demo</a>
           <a href="#architecture">Architecture</a>
-          <a href="#code">Verified Loom</a>
+          <a href="#benchmarks">Receipts</a>
           <a href="#quickstart">Quickstart</a>
           <a href="https://github.com/connerkup/skylang">GitHub</a>
-          <a class="nav-cta" href="https://learn.skylang.dev">Launch Academy</a>
+          <a class="nav-cta" href="https://learn.skylang.dev">Academy IDE</a>
         </nav>
       </div>
     </header>
@@ -59,19 +60,89 @@
     <main>
       <section class="hero">
         <div class="container">
-          <div class="status-pill">MIT Licensed · Public on GitHub · Re-locked E3 v2 Kernel</div>
+          <div class="status-pill">MIT Licensed · Zero-Dep Rust/Wasm E3 v2 · Zero LLMs Inside Compiler</div>
           <h1>Separate what must never break from how code executes.</h1>
           <p class="hero-lead">
             SkyLang is a verification-first deterministic compiler and polyglot weaving frame. Declare invariants,
-            authorization policies, state machines, and atomic contracts in Loom (<code>.lx</code>), bind native or
-            WebAssembly compute kernels in Forge (<code>.z</code>) and Clay (<code>.ly</code>), verify proofs via
-            zero-dependency E3 Rust/Wasm checkers and Z3, and emit verified PostgreSQL 16, Express/TypeScript, Wasm,
-            and OpenAPI artifacts in one pass.
+            authorization policies, state machines, and atomic contracts in Loom (<code>.lx</code>), bind verified
+            WebAssembly compute kernels in Forge (<code>.z</code>) and Clay (<code>.ly</code>), check source-bound
+            proofs in zero-dependency Rust/Wasm, and emit PostgreSQL 16, Express/TypeScript, and OpenAPI in one pass.
           </p>
           <div class="cta-row">
-            <a class="btn btn-primary" href="https://learn.skylang.dev">Try SkyLang Academy in Browser</a>
-            <a class="btn btn-secondary" href="https://github.com/connerkup/skylang">View Public Repository</a>
-            <a class="btn btn-secondary" href="#quickstart">Install CLI</a>
+            <a class="btn btn-primary" href="#playground">Try Live Wasm Prover Below</a>
+            <a class="btn btn-secondary" href="https://learn.skylang.dev/?mode=demo">Open Full 60s Demo &amp; Academy</a>
+            <a class="btn btn-secondary" href="https://github.com/connerkup/skylang">View on GitHub</a>
+          </div>
+
+          <div id="benchmarks" class="metrics-strip">
+            <div class="metric-card">
+              <span class="metric-val">0.0521 ms</span>
+              <span class="metric-label">Rust <code>skylang-native</code> E3 check (vs 110.7 ms Z3)</span>
+            </div>
+            <div class="metric-card">
+              <span class="metric-val">0 crates</span>
+              <span class="metric-label">External dependencies in <code>skylang-e3</code> / <code>core</code> / <code>wasm</code></span>
+            </div>
+            <div class="metric-card">
+              <span class="metric-val">IR v1.5</span>
+              <span class="metric-label">Source-bound <code>skylang.proof_cert.v2</code> certificates</span>
+            </div>
+            <div class="metric-card">
+              <span class="metric-val">100% Local</span>
+              <span class="metric-label">Real Rust Wasm prover running in your browser tab</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="playground" class="section">
+        <div class="container">
+          <div class="section-header pg-header-row">
+            <div>
+              <h2>Passes Unit Tests, Fails Proof (Live Rust Wasm)</h2>
+              <p id="pg-explain">
+                Loading real <code>skylang_wasm.wasm</code> compiler...
+              </p>
+            </div>
+            <span id="pg-wasm-badge" class="status-pill">loading skylang_wasm.wasm...</span>
+          </div>
+
+          <div class="pg-toolbar">
+            <div class="pg-scenarios" role="tablist" aria-label="Live Demo Scenarios">
+              <button type="button" class="pg-pill active" data-pg-scenario="reserve">01 · Reserve Floor Bypass</button>
+              <button type="button" class="pg-pill" data-pg-scenario="support">02 · Support IDOR + State Jump</button>
+              <button type="button" class="pg-pill" data-pg-scenario="forge">03 · Forge (.z) Fee Kernel</button>
+            </div>
+            <div class="pg-actions">
+              <button type="button" id="pg-btn-unit" class="btn btn-secondary">Run Unit Test (Happy Path)</button>
+              <button type="button" id="pg-btn-fix" class="btn btn-primary">Apply 1-Line Fix</button>
+              <button type="button" id="pg-btn-tamper" class="btn btn-secondary" disabled>Tamper 1 Byte of Cert</button>
+              <button type="button" id="pg-btn-cheat" class="btn btn-ghost">Try Vacuous Spec</button>
+            </div>
+          </div>
+
+          <div id="pg-unit-banner" class="pg-unit-banner" hidden></div>
+
+          <div class="pg-grid">
+            <div class="pg-editor-wrap">
+              <textarea id="pg-editor" class="pg-editor" spellcheck="false" aria-label="SkyLang live source editor"></textarea>
+            </div>
+
+            <div class="pg-inspector">
+              <div id="pg-verdict" class="pg-verdict fail">
+                <strong id="pg-verdict-title">Initializing Wasm Prover...</strong>
+                <span id="pg-verdict-meta"></span>
+              </div>
+
+              <div class="pg-tabs" role="tablist">
+                <button type="button" class="pg-tab active" data-pg-tab="diagnostics">Diagnostics</button>
+                <button type="button" class="pg-tab" data-pg-tab="sql">PostgreSQL DDL / Clay</button>
+                <button type="button" class="pg-tab" data-pg-tab="ts">TypeScript Router</button>
+                <button type="button" class="pg-tab" data-pg-tab="cert">Proof Cert v2</button>
+              </div>
+
+              <pre id="pg-output" class="pg-output">Waiting for skylang_wasm.wasm...</pre>
+            </div>
           </div>
         </div>
       </section>
@@ -91,8 +162,9 @@
               <h3>Polyglot Weaving Frame</h3>
               <p>
                 Model entities, invariants, finite-enum <code>transitions</code>, tenant/role <code>policy</code> rules,
-                refinement types, durable PostgreSQL sagas, and explicit <code>fabric</code>, <code>seam</code>, and
-                <code>stitch</code> boundaries across modules resolved with multi-file <code>import</code>.
+                refinement types, read-side queries (<code>include</code>, cursor <code>Page</code>, aggregates),
+                durable PostgreSQL sagas, effect-safe <code>fabric</code> boundaries, and Verified Screens
+                (<code>scope</code>, <code>mirrors</code>, <code>canDispatch</code>) with multi-file <code>import</code>.
               </p>
             </article>
             <article class="card">
@@ -118,77 +190,11 @@
               <h3>Small Zero-Dep Rust &amp; Wasm Checkers</h3>
               <p>
                 <code>skylang-e3</code>, <code>skylang-core</code>, and <code>skylang-wasm</code> check source-bound
-                <code>skylang.proof_cert.v2</code> certificates (<code>Contract IR v1.4</code>:
+                <code>skylang.proof_cert.v2</code> certificates (<code>Contract IR v1.5</code>:
                 <code>ir_farkas</code>, <code>ir_transitions</code>, <code>ir_policy</code>,
                 <code>ir_non_vacuity</code>) natively and client-side in your browser, with Z3 as the host oracle.
               </p>
             </article>
-          </div>
-        </div>
-      </section>
-
-      <section id="code" class="section">
-        <div class="container">
-          <div class="section-header">
-            <h2>Fail-Closed Before Codegen</h2>
-            <p>
-              Every mutating contract proves entity invariants, transitions, access policies, and overflow bounds
-              against concrete domains before any PostgreSQL or TypeScript file is written.
-            </p>
-          </div>
-          <div class="split">
-            <pre><code>system Treasury:
-  dof: 1
-  principal Operator:
-    id: UUID
-    orgId: UUID
-    role: Enum(Viewer, Approver)
-
-  entity Account:
-    id: UUID
-    orgId: UUID
-    balance: Currency(USD)
-    status: Enum(Active, Frozen)
-    transitions status:
-      Active -&gt; Frozen
-    invariant solvent: balance &gt;= 0.00
-
-  store Db: Relational&lt;Account&gt;
-  policy org_approver on Account:
-    actor.orgId == row.orgId &amp;&amp; actor.role == Approver
-
-  contract Withdraw(actor: Operator, id: UUID, amount: Currency(USD)):
-    guarantee: Atomic
-    require amount &gt;= 0.01 &amp;&amp; amount &lt;= 10000.00 else "BAD_AMOUNT"
-    acct = Db.get(Account, id) else "NOT_FOUND"
-    require actor.orgId == acct.orgId &amp;&amp; actor.role == Approver else "FORBIDDEN"
-    require acct.balance &gt;= amount else "INSUFFICIENT_FUNDS"
-    acct.balance = acct.balance - amount
-    Db.save(acct)</code></pre>
-            <ul class="check-list">
-              <li>
-                <strong>Zero-Z3 E3 Verification</strong>
-                <span>
-                  <code>skylang check --no-z3</code>, <code>skylang-native check</code>, and
-                  <code>learn.skylang.dev</code> prove <code>solvent</code>, <code>org_approver</code>, and
-                  non-vacuity witnesses constructively, emitting a source-bound <code>skylang.proof_cert.v2</code>.
-                </span>
-              </li>
-              <li>
-                <strong>Concrete Counterexamples (LXV001)</strong>
-                <span>
-                  Drop the approver role check, remove the balance guard, or flip a state edge: compilation halts with
-                  a concrete counterexample witness and emits zero backend code.
-                </span>
-              </li>
-              <li>
-                <strong>Verified Emission (skylang build)</strong>
-                <span>
-                  Emits PostgreSQL 16 DDL, Express/Knex routers with canonical lock ordering, transactional outbox,
-                  OpenAPI 3.0.3, typed <code>client.ts</code> SDK, Wasm kernels, and <code>proof_cert.json</code>.
-                </span>
-              </li>
-            </ul>
           </div>
         </div>
       </section>
@@ -214,8 +220,8 @@ skylang check my-ledger
 skylang build my-ledger --out my-ledger/dist
 skylang verify-cert my-ledger/dist/proof_cert.json --native --source my-ledger</code></pre>
             <div class="cta-row">
-              <a class="btn btn-primary" href="https://learn.skylang.dev">
-                Open SkyLang Academy (22 Lessons + 13 Sandbox Templates)
+              <a class="btn btn-primary" href="https://learn.skylang.dev/?mode=demo">
+                Open 60s Demo &amp; 22-Lesson Academy
               </a>
               <a class="btn btn-secondary" href="https://github.com/connerkup/skylang/blob/main/docs/ROADMAP.md">
                 Read Architecture Roadmap
@@ -238,5 +244,7 @@ skylang verify-cert my-ledger/dist/proof_cert.json --native --source my-ledger</
         </div>
       </div>
     </footer>
+
+    <script type="module" src="/demo.js"></script>
   </body>
 </html>
