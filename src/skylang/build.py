@@ -528,9 +528,6 @@ def _emit_server_ts(
         )
 
     openapi_literal = json.dumps(openapi_obj, indent=2)
-    mw_block = "\n".join(middleware_mounts)
-    if mw_block:
-        mw_block += "\n"
     mounts_block = "\n".join(router_mounts)
     if seam_routes:
         seam_block = "\n" + "\n".join(seam_routes)
@@ -544,11 +541,25 @@ def _emit_server_ts(
         router_imports.append(fn_name)
         workflow_names.append(wf.name)
         slug = _camel_case(wf.name)
+        wf_principal = next((p for p in wf.params if p.type_name in principals), None)
+        if wf_principal is not None:
+            p_param, p_type = wf_principal.name, wf_principal.type_name
+            req_specs = _principal_field_specs(principals[p_type], refinements)
+            req_json = json.dumps(req_specs)
+            middleware_mounts.append(
+                f'  app.post("/api/workflows/{slug}", requirePrincipalMiddleware({json.dumps(p_param)}, {req_json}, getSecret, false));'
+            )
+            principal_override = (
+                f"\n      wfInput[{json.dumps(p_param)}] = "
+                "(res.locals as Record<string, unknown>)[SKYLANG_PRINCIPAL_LOCAL];"
+            )
+        else:
+            principal_override = ""
         workflow_routes.append(
             f'''  app.post("/api/workflows/{slug}", async (req, res) => {{
     try {{
       const rawBody = (req.body || {{}}) as Record<string, any>;
-      const {{ runId, crashAfterStep, ...wfInput }} = rawBody;
+      const {{ runId, crashAfterStep, ...wfInput }} = rawBody;{principal_override}
       const out = await {fn_name}(wfInput as any, {{ runId, crashAfterStep }});
       return res.json(out);
     }} catch (err: any) {{
@@ -580,6 +591,9 @@ def _emit_server_ts(
   });'''
         )
         seam_block += "\n" + "\n".join(workflow_routes)
+    mw_block = "\n".join(middleware_mounts)
+    if mw_block:
+        mw_block += "\n"
     fabric_metrics = ""
     if any(fd.lang != "forge" for fd in getattr(system, "fabric_decls", [])):
         router_imports.append("getFabricMetrics")
@@ -594,6 +608,7 @@ import express from "express";
 import {{ randomBytes }} from "node:crypto";
 import {{ db }} from "./infrastructure";
 import {{
+  SKYLANG_PRINCIPAL_LOCAL,
   requirePrincipalMiddleware,
   signJwtHs256,
   verifyJwtHs256,
@@ -993,13 +1008,21 @@ export function is{name}Reject(error: unknown): error is SkyLangApiError<{reject
       return request("POST", "/api/seams/{slug}", {{ event, params: params ?? {{}} }});
     }}"""
             )
+    principal_names = {p.name for p in getattr(system, "principals", [])}
     workflows = getattr(system, "workflows", [])
     for wf in workflows:
         slug = _camel_case(wf.name)
         wf_fields = "; ".join(f"{p.name}: {_ts_type(p.type_name, refinements)}" for p in wf.params)
         type_defs.append(f"export interface {wf.name}WorkflowInput {{ {wf_fields}; }}")
+        wf_principal = next((p.name for p in wf.params if p.type_name in principal_names), None)
+        if wf_principal is not None:
+            client_iface = f"{wf.name}WorkflowClientInput"
+            type_defs.append(f'export type {client_iface} = Omit<{wf.name}WorkflowInput, "{wf_principal}">;')
+            wf_arg_type = client_iface
+        else:
+            wf_arg_type = f"{wf.name}WorkflowInput"
         client_methods.append(
-            f"""    async run{wf.name}(input: {wf.name}WorkflowInput & {{ runId?: string; crashAfterStep?: string }}): Promise<WorkflowRunResult> {{
+            f"""    async run{wf.name}(input: {wf_arg_type} & {{ runId?: string; crashAfterStep?: string }}): Promise<WorkflowRunResult> {{
       return request("POST", "/api/workflows/{slug}", input);
     }}"""
         )
