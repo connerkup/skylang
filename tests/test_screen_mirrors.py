@@ -84,3 +84,93 @@ def test_guarded_precondition_passes_and_unmirrored_checks_still_warn():
     funds, = [item for item in verification["server_checked"] if item["reject_code"] == "INSUFFICIENT_FUNDS"]
     assert funds["code"] == "LXU204"
     assert funds["severity"] == "warning"
+
+
+QTY_CURRENCY_SPEC = """system BillingConsole {
+  entity Account {
+    id: UUID
+    balance_cents: Quantity
+    fee: Currency(USD)
+    invariant NonNegativeBalance: balance_cents >= 0
+    invariant NonNegativeFee: fee >= 0.00
+  }
+  store Db: Relational<Account>
+
+  contract Debit(accountId: UUID, amount_cents: Quantity, min_fee: Currency(USD)) {
+    guarantee: Atomic
+    onExecute {
+      account = Db.get(Account, accountId) else reject("NOT_FOUND")
+      ensure amount_cents > 0 else reject("BAD_AMOUNT")
+      ensure account.balance_cents >= amount_cents else reject("INSUFFICIENT_BALANCE")
+      ensure account.fee >= min_fee else reject("FEE_TOO_LOW")
+      account.balance_cents -= amount_cents
+      Db.save(account)
+    }
+  }
+
+  stitch Actions {
+    Submit(accountId: UUID, amount_cents: Quantity, min_fee: Currency(USD))
+  }
+
+  screen Console via Actions {
+    state balance_cents: Quantity = 0 mirrors Account.balance_cents
+    state budget: Optional<Quantity> = some(0)
+    state fee: Currency(USD) = 0.00 mirrors Account.fee
+    state fee_cap: Optional<Currency(USD)> = some(10.00)
+    state busy: Bool = false
+    state last_error: String = ""
+
+    on Submit(accountId, amount_cents, min_fee) {
+      ensure !busy else reject("BUSY")
+      ensure amount_cents > 0 else reject("BAD_AMOUNT")
+      ensure balance_cents >= amount_cents else reject("INSUFFICIENT_BALANCE")
+      ensure fee >= min_fee else reject("FEE_TOO_LOW")
+      busy = true
+      send Debit(accountId: accountId, amount_cents: amount_cents, min_fee: min_fee)
+    }
+    on accept Debit(result) {
+      busy = false
+      last_error = ""
+    }
+    on reject Debit(code) {
+      busy = false
+      last_error = code
+    }
+  }
+}
+"""
+
+
+def test_quantity_and_currency_mirrors_verify_and_emit_ts():
+    result = compile_source(QTY_CURRENCY_SPEC, use_cache=False)
+    assert not result.halted, result.diagnostics
+    assert result.ui_ir["verification"]["status"] == "passed"
+    assert {item["code"] for item in result.diagnostics} == {"LXU204"}
+    assert {item["reject_code"] for item in result.ui_ir["verification"]["server_checked"]} == {"NOT_FOUND"}
+    state = {field["name"]: field for field in result.ui_ir["screens"][0]["state"]}
+    assert state["balance_cents"]["type"] == "Quantity"
+    assert state["budget"]["type"] == "Optional<Quantity>"
+    assert state["fee"]["type"] == "Currency"
+    assert state["fee_cap"]["type"] == "Optional<Currency>"
+
+
+@pytest.mark.parametrize(("removed_guard", "expected_msg"), [
+    ('      ensure balance_cents >= amount_cents else reject("INSUFFICIENT_BALANCE")\n', "account.balance_cents >= amount_cents"),
+    ('      ensure fee >= min_fee else reject("FEE_TOO_LOW")\n', "account.fee >= min_fee"),
+])
+def test_quantity_and_currency_unguarded_send_fails_lxu203(removed_guard, expected_msg):
+    result = compile_source(QTY_CURRENCY_SPEC.replace(removed_guard, ""), use_cache=False)
+    assert result.halted
+    errors = [item for item in result.diagnostics if item["code"] == "LXU203"]
+    assert errors and any(expected_msg in err["message"] for err in errors), result.diagnostics
+
+
+def test_quantity_mirror_type_mismatch_fails_lxu106():
+    bad = QTY_CURRENCY_SPEC.replace(
+        "state balance_cents: Quantity = 0 mirrors Account.balance_cents",
+        "state balance_cents: Int = 0 mirrors Account.balance_cents",
+    )
+    result = compile_source(bad, use_cache=False)
+    assert result.halted
+    assert any(d["code"] == "LXU106" and "must match the type" in d["message"] for d in result.diagnostics)
+
