@@ -404,3 +404,35 @@ def test_workflow_call_accepts_principal_field_projection(tmp_path):
     r_missing = compile_source(missing_field, source_dir=tmp_path, run_surfaces=False, use_cache=False)
     assert r_missing.halted
     assert any(d["code"] == "LXF001" for d in r_missing.diagnostics), r_missing.diagnostics
+
+
+def test_workflow_with_principal_mounts_jwt_auth_and_omits_client_principal(tmp_path):
+    (tmp_path / "scanner.py").write_text(
+        "def run_scan(workspaceId: str, targetId: str) -> bool:\n    return True\n",
+        encoding="utf-8",
+    )
+    entry = tmp_path / "main.lx"
+    entry.write_text(
+        """system ScanAuth:
+  principal User:
+    workspace_id: UUID
+    display_name: String
+
+  fabric Scanner (python) from "scanner.py":
+    effect fn run_scan(workspaceId: UUID, targetId: UUID) -> Bool
+
+  workflow DeepScan(requester: User, targetId: UUID):
+    scan: call Scanner.run_scan(workspaceId: requester.workspace_id, targetId: targetId) -> ok
+""",
+        encoding="utf-8",
+    )
+    out = tmp_path / "dist"
+    res = build_project(entry, out, use_cache=False)
+    assert not res.halted, res.diagnostics
+    server = (out / "server.ts").read_text(encoding="utf-8")
+    assert "SKYLANG_PRINCIPAL_LOCAL" in server
+    assert 'app.post("/api/workflows/deepScan", requirePrincipalMiddleware("requester",' in server
+    assert 'wfInput["requester"] = (res.locals as Record<string, unknown>)[SKYLANG_PRINCIPAL_LOCAL];' in server
+    client = (out / "client.ts").read_text(encoding="utf-8")
+    assert 'export type DeepScanWorkflowClientInput = Omit<DeepScanWorkflowInput, "requester">;' in client
+    assert "async runDeepScan(input: DeepScanWorkflowClientInput &" in client
