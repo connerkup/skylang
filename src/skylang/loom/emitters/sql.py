@@ -160,7 +160,7 @@ def _table_name(entity: Entity) -> str:
     return f"{entity.name.lower()}s"
 
 
-def _sql_expr(expr, enum_values: set[str] | None = None) -> str:
+def _sql_expr(expr, enum_values: set[str] | None = None, *, allow_row_qualifier: bool = False) -> str:
     if isinstance(expr, NameExpr):
         if enum_values and expr.name in enum_values:
             return f"'{expr.name}'"
@@ -178,38 +178,55 @@ def _sql_expr(expr, enum_values: set[str] | None = None) -> str:
         return str(expr.value)
     if isinstance(expr, UnaryExpr):
         if expr.op == "!":
-            return f"(NOT {_sql_expr(expr.operand, enum_values)})"
+            return f"(NOT {_sql_expr(expr.operand, enum_values, allow_row_qualifier=allow_row_qualifier)})"
         if expr.op == "-":
-            return f"(-{_sql_expr(expr.operand, enum_values)})"
+            return f"(-{_sql_expr(expr.operand, enum_values, allow_row_qualifier=allow_row_qualifier)})"
         raise ValueError(f"unsupported SQL unary operator {expr.op!r}")
     if isinstance(expr, IfExpr):
-        c_sql = _sql_expr(expr.condition, enum_values)
-        t_sql = _sql_expr(expr.then_expr, enum_values)
-        e_sql = _sql_expr(expr.else_expr, enum_values)
+        c_sql = _sql_expr(expr.condition, enum_values, allow_row_qualifier=allow_row_qualifier)
+        t_sql = _sql_expr(expr.then_expr, enum_values, allow_row_qualifier=allow_row_qualifier)
+        e_sql = _sql_expr(expr.else_expr, enum_values, allow_row_qualifier=allow_row_qualifier)
         return f"(CASE WHEN {c_sql} THEN {t_sql} ELSE {e_sql} END)"
     if isinstance(expr, FieldExpr):
-        if isinstance(expr.target, NameExpr):
-            if expr.field == "isNone":
-                return f"({_col(expr.target.name)} IS NULL)"
-            if expr.field == "isSome":
-                return f"({_col(expr.target.name)} IS NOT NULL)"
+        if allow_row_qualifier and isinstance(expr.target, NameExpr) and expr.target.name == "row":
+            return _col(expr.field)
+        if expr.field in {"isNone", "isSome"}:
+            null_sql = "IS NULL" if expr.field == "isNone" else "IS NOT NULL"
+            if isinstance(expr.target, NameExpr):
+                return f"({_col(expr.target.name)} {null_sql})"
+            if (
+                allow_row_qualifier
+                and isinstance(expr.target, FieldExpr)
+                and isinstance(expr.target.target, NameExpr)
+                and expr.target.target.name == "row"
+            ):
+                return f"({_col(expr.target.field)} {null_sql})"
         raise ValueError("qualified fields are not valid in entity CHECK constraints")
     if isinstance(expr, CallExpr):
         if expr.function == "unwrapOr" and len(expr.args) == 2:
-            return f"COALESCE({_sql_expr(expr.args[0], enum_values)}, {_sql_expr(expr.args[1], enum_values)})"
+            return (
+                f"COALESCE({_sql_expr(expr.args[0], enum_values, allow_row_qualifier=allow_row_qualifier)}, "
+                f"{_sql_expr(expr.args[1], enum_values, allow_row_qualifier=allow_row_qualifier)})"
+            )
         if expr.function == "str.len" and len(expr.args) == 1:
-            return f"char_length({_sql_expr(expr.args[0], enum_values)})"
+            return f"char_length({_sql_expr(expr.args[0], enum_values, allow_row_qualifier=allow_row_qualifier)})"
         if expr.function in {"Duration.seconds", "Duration.minutes", "Duration.hours", "Duration.days"} and len(expr.args) == 1:
             mult = {"Duration.seconds": 1000, "Duration.minutes": 60000, "Duration.hours": 3600000, "Duration.days": 86400000}[expr.function]
-            return f"({_sql_expr(expr.args[0], enum_values)} * {mult})"
+            return f"({_sql_expr(expr.args[0], enum_values, allow_row_qualifier=allow_row_qualifier)} * {mult})"
         if expr.function == "abs" and len(expr.args) == 1:
-            return f"ABS({_sql_expr(expr.args[0], enum_values)})"
+            return f"ABS({_sql_expr(expr.args[0], enum_values, allow_row_qualifier=allow_row_qualifier)})"
         if expr.function == "min" and len(expr.args) == 2:
-            return f"LEAST({_sql_expr(expr.args[0], enum_values)}, {_sql_expr(expr.args[1], enum_values)})"
+            return (
+                f"LEAST({_sql_expr(expr.args[0], enum_values, allow_row_qualifier=allow_row_qualifier)}, "
+                f"{_sql_expr(expr.args[1], enum_values, allow_row_qualifier=allow_row_qualifier)})"
+            )
         if expr.function == "max" and len(expr.args) == 2:
-            return f"GREATEST({_sql_expr(expr.args[0], enum_values)}, {_sql_expr(expr.args[1], enum_values)})"
+            return (
+                f"GREATEST({_sql_expr(expr.args[0], enum_values, allow_row_qualifier=allow_row_qualifier)}, "
+                f"{_sql_expr(expr.args[1], enum_values, allow_row_qualifier=allow_row_qualifier)})"
+            )
         if expr.function == "distinct" and len(expr.args) >= 2:
-            rendered = [_sql_expr(a, enum_values) for a in expr.args]
+            rendered = [_sql_expr(a, enum_values, allow_row_qualifier=allow_row_qualifier) for a in expr.args]
             pairs = [
                 f"({rendered[i]} <> {rendered[j]})"
                 for i in range(len(rendered))
@@ -224,20 +241,26 @@ def _sql_expr(expr, enum_values: set[str] | None = None) -> str:
         "+", "-", "*", "/", "%", ">=", "<=", ">", "<", "==", "!=", "&&", "||", "==>"
     }:
         if expr.op == "==>":
-            lhs = _sql_expr(expr.left, enum_values)
-            rhs = _sql_expr(expr.right, enum_values)
+            lhs = _sql_expr(expr.left, enum_values, allow_row_qualifier=allow_row_qualifier)
+            rhs = _sql_expr(expr.right, enum_values, allow_row_qualifier=allow_row_qualifier)
             return f"((NOT ({lhs})) OR ({rhs}))"
         if expr.op == "%":
-            return f"MOD({_sql_expr(expr.left, enum_values)}, {_sql_expr(expr.right, enum_values)})"
+            return (
+                f"MOD({_sql_expr(expr.left, enum_values, allow_row_qualifier=allow_row_qualifier)}, "
+                f"{_sql_expr(expr.right, enum_values, allow_row_qualifier=allow_row_qualifier)})"
+            )
         if expr.op in {"==", "!="}:
             left_none = isinstance(expr.left, LiteralExpr) and expr.left.value is None
             right_none = isinstance(expr.right, LiteralExpr) and expr.right.value is None
             if left_none or right_none:
                 other = expr.right if left_none else expr.left
                 null_op = "IS NULL" if expr.op == "==" else "IS NOT NULL"
-                return f"({_sql_expr(other, enum_values)} {null_op})"
+                return f"({_sql_expr(other, enum_values, allow_row_qualifier=allow_row_qualifier)} {null_op})"
         op = {"==": "=", "!=": "<>", "&&": "AND", "||": "OR"}.get(expr.op, expr.op)
-        return f"({_sql_expr(expr.left, enum_values)} {op} {_sql_expr(expr.right, enum_values)})"
+        return (
+            f"({_sql_expr(expr.left, enum_values, allow_row_qualifier=allow_row_qualifier)} {op} "
+            f"{_sql_expr(expr.right, enum_values, allow_row_qualifier=allow_row_qualifier)})"
+        )
     raise ValueError(f"unsupported SQL invariant expression {type(expr).__name__}")
 
 
@@ -328,7 +351,7 @@ def emit_sql(
                 continue
             uq_cols = ", ".join(_col(f) for f in uq.fields)
             uq_suffix = "_".join(_col(f) for f in uq.fields)
-            where_sql = _sql_expr(uq_where, entity_enums)
+            where_sql = _sql_expr(uq_where, entity_enums, allow_row_qualifier=True)
             if where_sql.startswith("(") and where_sql.endswith(")"):
                 where_sql = where_sql[1:-1]
             chunks.append(

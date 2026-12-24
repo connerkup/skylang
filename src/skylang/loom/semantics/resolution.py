@@ -317,6 +317,12 @@ def _workflow_expr_type(expr, scope, resolved, expected=None):
         if target and target[0] in resolved.records:
             record = resolved.records[target[0]].record
             return next(((f.type_name, f.type_args) for f in record.fields if f.name == expr.field), None)
+        if target and target[0] in resolved.principals:
+            principal = resolved.principals[target[0]].principal
+            return next(((f.type_name, f.type_args) for f in principal.fields if f.name == expr.field), None)
+        if target and target[0] in resolved.entities:
+            entity = resolved.entities[target[0]].entity
+            return next(((f.type_name, f.type_args) for f in entity.fields if f.name == expr.field), None)
         if target and target[0].startswith("Optional<"):
             if expr.field in {"isSome", "isNone"}:
                 return ("Bool", [])
@@ -361,12 +367,25 @@ def _workflow_expr_type(expr, scope, resolved, expected=None):
     return None
 
 
+def _fk_as_uuid(type_name: str) -> str:
+    if type_name.startswith("Ref<") and type_name.endswith(">"):
+        return "UUID"
+    if type_name.startswith("Optional<Ref<") and type_name.endswith(">>"):
+        return "Optional<UUID>"
+    return type_name
+
+
 def _check_workflow_arg_types(args, params, scope, resolved, *, context, code, span):
     for param in params:
         expr = args[param.name]
         expected = (param.type_name, param.type_args)
         actual = _workflow_expr_type(expr, scope, resolved, expected)
-        if actual != expected:
+        compatible = actual == expected or (
+            actual is not None
+            and not expected[1]
+            and _fk_as_uuid(actual[0]) == expected[0]
+        )
+        if not compatible:
             hint = "; hint: pass a value matching the fabric parameter type" if code == "LXF001" else ""
             raise ResolutionError(
                 f"{context} argument {param.name!r} expects {expected}, got "
@@ -654,6 +673,13 @@ def resolve_system(system: System, *, source_dir: Optional[Path] = None) -> Reso
             )
         _register(resolved.refinements, ref.name, ref, span=ref.span, kind="refinement")
 
+    # Pass 1: register all entity names so forward ref<Target> references resolve
+    # in both entities and records.
+    for entity in system.entities:
+        item = ResolvedEntity(system.name, entity)
+        _register(resolved.entities, entity.name, item, span=entity.span, kind="entity")
+        _register(local, item.id, item, span=entity.span, kind="entity")
+
     for record in system.records:
         if record.name in {e.name for e in system.entities}:
             raise ResolutionError(
@@ -693,12 +719,6 @@ def resolve_system(system: System, *, source_dir: Optional[Path] = None) -> Reso
                 allow_collection=False,
                 strict_scalar=True,
             )
-
-    # Pass 1: register all entity names so forward ref<Target> references resolve.
-    for entity in system.entities:
-        item = ResolvedEntity(system.name, entity)
-        _register(resolved.entities, entity.name, item, span=entity.span, kind="entity")
-        _register(local, item.id, item, span=entity.span, kind="entity")
 
     # Pass 2: validate entity fields and unique constraints.
     for entity in system.entities:

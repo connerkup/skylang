@@ -373,3 +373,34 @@ main().then(() => {
   process.exit(1);
 });
 """
+
+
+def test_workflow_call_accepts_principal_field_projection(tmp_path):
+    (tmp_path / "scanner.py").write_text(
+        "def run_scan(workspaceId: str, targetId: str) -> bool:\n    return True\n",
+        encoding="utf-8",
+    )
+    spec = """system ScanDemo:
+  principal User:
+    workspace_id: UUID
+    display_name: String
+
+  fabric Scanner (python) from "scanner.py":
+    effect fn run_scan(workspaceId: UUID, targetId: UUID) -> Bool
+
+  workflow DeepScan(requester: User, targetId: UUID):
+    scan: call Scanner.run_scan(workspaceId: requester.workspace_id, targetId: targetId) -> ok
+"""
+    res = compile_source(spec, source_dir=tmp_path, run_surfaces=False, use_cache=False)
+    assert not res.halted, res.diagnostics
+    assert "input.requester.workspace_id" in res.emissions["typescript"]
+
+    bad_type = spec.replace("workspaceId: requester.workspace_id", "workspaceId: requester.display_name")
+    r_bad = compile_source(bad_type, source_dir=tmp_path, run_surfaces=False, use_cache=False)
+    assert r_bad.halted
+    assert any(d["code"] == "LXF001" for d in r_bad.diagnostics), r_bad.diagnostics
+
+    missing_field = spec.replace("workspaceId: requester.workspace_id", "workspaceId: requester.missing")
+    r_missing = compile_source(missing_field, source_dir=tmp_path, run_surfaces=False, use_cache=False)
+    assert r_missing.halted
+    assert any(d["code"] == "LXF001" for d in r_missing.diagnostics), r_missing.diagnostics

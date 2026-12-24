@@ -440,3 +440,36 @@ def test_reschedule_without_target_lookup_still_fails_closed_when_overlap_unchec
     res = compile_source(spec, run_surfaces=False, use_cache=False)
     assert res.halted is True
     assert any(o.contract == "RescheduleUnchecked" and o.invariant == "NoOverlap" and o.status == "sat" for o in res.verify.obligations)
+
+
+def test_partial_unique_where_accepts_row_qualifier_in_sql_and_z3():
+    spec = """system ShareLinks {
+  entity Report {
+    id: UUID
+    tenantId: UUID
+    slug: String
+    isPublic: Bool
+    deletedAt: Optional<Timestamp>
+    unique (tenantId, slug) where row.isPublic == true
+    unique (tenantId, slug) where row.deletedAt.isNone
+  }
+  store Db: Relational<Report>
+
+  contract PublishPublic(tenantId: UUID, slug: String) {
+    guarantee: Atomic
+    onExecute {
+      pubDups = Db.where(Report, r => r.tenantId == tenantId && r.slug == slug && r.isPublic == true, limit: 4)
+      ensure pubDups.length == 0 else reject("DUPLICATE_PUBLIC")
+      liveDups = Db.where(Report, r => r.tenantId == tenantId && r.slug == slug && r.deletedAt.isNone, limit: 4)
+      ensure liveDups.length == 0 else reject("DUPLICATE_LIVE")
+      rep = Report(id: UUID.generate(), tenantId: tenantId, slug: slug, isPublic: true, deletedAt: none)
+      Db.save(rep)
+    }
+  }
+}
+"""
+    res = compile_source(spec, run_surfaces=False, use_cache=False)
+    assert not res.halted, (res.diagnostics, res.verify.obligations)
+    sql = res.emissions["sql"]
+    assert "WHERE (is_public = TRUE)" in sql, sql
+    assert "WHERE (deleted_at IS NULL)" in sql, sql
