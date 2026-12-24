@@ -49,6 +49,7 @@ from skylang.loom.verify.cache import (
 )
 from skylang.loom.ast.nodes import (
     AggregateStatement,
+    ArrayAccess,
     AssignmentStatement,
     BinaryExpr,
     CallExpr,
@@ -68,6 +69,7 @@ from skylang.loom.ast.nodes import (
     NameExpr,
     OutcomeStatement,
     Program,
+    QuantifierExpr,
     WhileStatement,
     RelationDecl,
     ReturnStatement,
@@ -1459,13 +1461,70 @@ def _verify_program_impl(
                     cur_types[operation.binding] = result_type
                 elif isinstance(operation, WhereStatement):
                     list_type = transition.local_types[operation.binding]
-                    w_val, _w_free, w_prems = symbolic_alloc(
-                        f"where_{operation.binding}",
-                        list_type,
-                        records=records,
-                        principals=principals,
-                        entities=entities,
-                    )
+                    page_list_info = _unwrap_list(list_type)
+                    needs_elements = True
+                    if (
+                        operation.binding == transition.query_page_binding
+                        and page_list_info is not None
+                        and page_list_info[1] > 32
+                    ):
+                        def _expr_uses_page_elements(node: Any) -> bool:
+                            if node is None:
+                                return False
+                            if isinstance(node, (ArrayAccess, QuantifierExpr)):
+                                target = node.array if isinstance(node, ArrayAccess) else node.collection
+                                if isinstance(target, NameExpr) and target.name == operation.binding:
+                                    return True
+                                if (
+                                    isinstance(target, FieldExpr)
+                                    and isinstance(target.target, NameExpr)
+                                    and target.target.name == "result"
+                                    and target.field == "items"
+                                ):
+                                    return True
+                            if isinstance(node, (list, tuple)):
+                                return any(_expr_uses_page_elements(c) for c in node)
+                            if hasattr(node, "__dataclass_fields__"):
+                                return any(
+                                    _expr_uses_page_elements(getattr(node, fn))
+                                    for fn in node.__dataclass_fields__
+                                    if fn != "span"
+                                )
+                            return False
+
+                        def _ops_use_page_elements(ops: List[Statement]) -> bool:
+                            for op in ops:
+                                if isinstance(op, ForStatement):
+                                    it = op.iterable
+                                    if isinstance(it, NameExpr) and it.name == operation.binding:
+                                        return True
+                                    if (
+                                        isinstance(it, FieldExpr)
+                                        and isinstance(it.target, NameExpr)
+                                        and it.target.name == "result"
+                                        and it.field == "items"
+                                    ):
+                                        return True
+                                if _expr_uses_page_elements(op):
+                                    return True
+                            return False
+
+                        needs_elements = _ops_use_page_elements(transition.operations) or any(
+                            _expr_uses_page_elements(ens) for ens in transition.ensures_exprs
+                        )
+                    if not needs_elements and page_list_info is not None:
+                        _elem_type, p_bound = page_list_info
+                        len_sym = z3.Int(f"where_{operation.binding}$len")
+                        w_val = Z3List(elem_type=operation.entity, bound=p_bound, length=len_sym, elements=[])
+                        w_prems = [len_sym >= 0, len_sym <= p_bound]
+                    else:
+                        w_val, _w_free, w_prems = symbolic_alloc(
+                            f"where_{operation.binding}",
+                            list_type,
+                            records=records,
+                            principals=principals,
+                            entities=entities,
+                        )
                     premises.extend(w_prems)
                     w_ent = entities[operation.entity]
                     w_ent_field_types = {f.name: f.type_name for f in w_ent.fields}

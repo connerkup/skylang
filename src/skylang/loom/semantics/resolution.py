@@ -296,6 +296,7 @@ _SCALAR_FIELD_TYPES = frozenset(
     {"UUID", "String", "Int", "Quantity", "Currency", "Bool", "Timestamp", "Enum"}
 )
 MAX_BOUNDED_LIST_LEN = 32
+MAX_PAGE_LEN = 100
 
 
 def _workflow_expr_type(expr, scope, resolved, expected=None):
@@ -1051,9 +1052,9 @@ def resolve_system(system: System, *, source_dir: Optional[Path] = None) -> Reso
         ret_args: List[str] = []
         if is_page:
             entity, bound = query.return_type[5:-1].split(",", 1)
-            if entity not in resolved.entities or not bound.isdecimal() or not 1 <= int(bound) <= MAX_BOUNDED_LIST_LEN:
+            if entity not in resolved.entities or not bound.isdecimal() or not 1 <= int(bound) <= MAX_PAGE_LEN:
                 raise ResolutionError(
-                    f"Page<E, N> requires a declared entity and an integer bound in 1..{MAX_BOUNDED_LIST_LEN}",
+                    f"Page<E, N> requires a declared entity and an integer bound in 1..{MAX_PAGE_LEN}",
                     code="LXR004",
                     span=query.span,
                 )
