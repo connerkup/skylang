@@ -699,57 +699,115 @@ def _emit_where_filters(
             clauses.append(e)
 
     flatten_and(pred)
-    lines: list[str] = []
-    for clause in clauses:
+    def _is_row_field(expr: Expression) -> bool:
+        return (
+            isinstance(expr, FieldExpr)
+            and isinstance(expr.target, NameExpr)
+            and expr.target.name == row_var
+        )
+
+    def _emit_clause(clause: Expression, *, target: str = "", or_mode: bool = False) -> str:
+        w = "orWhere" if or_mode else "where"
+        w_null = "orWhereNull" if or_mode else "whereNull"
+        w_not_null = "orWhereNotNull" if or_mode else "whereNotNull"
+        w_raw = "orWhereRaw" if or_mode else "whereRaw"
+        w_not = "orWhereNot" if or_mode else "whereNot"
+
         if isinstance(clause, LiteralExpr) and isinstance(clause.value, bool):
-            if not clause.value:
-                lines.append('.whereRaw("FALSE")')
-            continue
+            if clause.value:
+                return f'{target}.{w_raw}("TRUE")' if target or or_mode else ""
+            return f'{target}.{w_raw}("FALSE")'
         if isinstance(clause, FieldExpr) and isinstance(clause.target, FieldExpr):
-            if isinstance(clause.target.target, NameExpr) and clause.target.target.name == row_var:
+            if _is_row_field(clause.target):
                 col = table_alias + _col(clause.target.field)
                 if clause.field == "isNone":
-                    lines.append(f'.whereNull("{col}")')
-                    continue
+                    return f'{target}.{w_null}("{col}")'
                 if clause.field == "isSome":
-                    lines.append(f'.whereNotNull("{col}")')
-                    continue
+                    return f'{target}.{w_not_null}("{col}")'
+        if _is_row_field(clause):
+            col = table_alias + _col(clause.field)
+            return f'{target}.{w}("{col}", "=", true)'
+        if isinstance(clause, UnaryExpr) and clause.op == "!":
+            inner = clause.operand
+            if _is_row_field(inner):
+                col = table_alias + _col(inner.field)
+                return f'{target}.{w}("{col}", "=", false)'
+            if isinstance(inner, FieldExpr) and isinstance(inner.target, FieldExpr) and _is_row_field(inner.target):
+                col = table_alias + _col(inner.target.field)
+                if inner.field == "isNone":
+                    return f'{target}.{w_not_null}("{col}")'
+                if inner.field == "isSome":
+                    return f'{target}.{w_null}("{col}")'
+            inner_sql = _emit_clause(inner, target="this", or_mode=False)
+            return f"{target}.{w_not}(function (this: any) {{ {inner_sql}; }})"
+        if isinstance(clause, BinaryExpr) and clause.op == "||":
+            arms: list[Expression] = []
+
+            def flatten_or(e: Expression) -> None:
+                if isinstance(e, BinaryExpr) and e.op == "||":
+                    flatten_or(e.left)
+                    flatten_or(e.right)
+                else:
+                    arms.append(e)
+
+            flatten_or(clause)
+            rendered = [
+                _emit_clause(arm, target=("this" if idx == 0 else ""), or_mode=(idx > 0))
+                for idx, arm in enumerate(arms)
+            ]
+            return f"{target}.{w}(function (this: any) {{ {''.join(rendered)}; }})"
+        if isinstance(clause, BinaryExpr) and clause.op == "&&":
+            sub: list[Expression] = []
+
+            def flatten_sub_and(e: Expression) -> None:
+                if isinstance(e, BinaryExpr) and e.op == "&&":
+                    flatten_sub_and(e.left)
+                    flatten_sub_and(e.right)
+                else:
+                    sub.append(e)
+
+            flatten_sub_and(clause)
+            rendered = [
+                _emit_clause(item, target=("this" if idx == 0 else ""), or_mode=False)
+                for idx, item in enumerate(sub)
+            ]
+            return f"{target}.{w}(function (this: any) {{ {''.join(rendered)}; }})"
         if isinstance(clause, BinaryExpr) and clause.op in {"==", "!=", "<", "<=", ">", ">="}:
-            left_is_row = (
-                isinstance(clause.left, FieldExpr)
-                and isinstance(clause.left.target, NameExpr)
-                and clause.left.target.name == row_var
-            )
-            right_is_row = (
-                isinstance(clause.right, FieldExpr)
-                and isinstance(clause.right.target, NameExpr)
-                and clause.right.target.name == row_var
-            )
+            left_is_row = _is_row_field(clause.left)
+            right_is_row = _is_row_field(clause.right)
+            if left_is_row and right_is_row:
+                col_l = table_alias + _col(clause.left.field)
+                col_r = table_alias + _col(clause.right.field)
+                sql_op = {"==": "IS NOT DISTINCT FROM", "!=": "IS DISTINCT FROM"}.get(clause.op, clause.op)
+                return (
+                    f'{target}.{w_raw}({json.dumps(f"?? {sql_op} ??")}, '
+                    f'[{json.dumps(col_l)}, {json.dumps(col_r)}])'
+                )
             if left_is_row and not right_is_row:
                 col = table_alias + _col(clause.left.field)
                 rhs_js = _constructor_value(clause.right, {}, value_names, entity_bindings, fabric_names)
                 if clause.op == "==" and rhs_js == "null":
-                    lines.append(f'.whereNull("{col}")')
-                    continue
+                    return f'{target}.{w_null}("{col}")'
                 if clause.op == "!=" and rhs_js == "null":
-                    lines.append(f'.whereNotNull("{col}")')
-                    continue
+                    return f'{target}.{w_not_null}("{col}")'
                 sql_op = {"==": "=", "!=": "<>"}.get(clause.op, clause.op)
-                lines.append(f'.where("{col}", "{sql_op}", {rhs_js})')
-                continue
+                return f'{target}.{w}("{col}", "{sql_op}", {rhs_js})'
             if right_is_row and not left_is_row:
                 col = table_alias + _col(clause.right.field)
                 lhs_js = _constructor_value(clause.left, {}, value_names, entity_bindings, fabric_names)
                 if clause.op == "==" and lhs_js == "null":
-                    lines.append(f'.whereNull("{col}")')
-                    continue
+                    return f'{target}.{w_null}("{col}")'
                 if clause.op == "!=" and lhs_js == "null":
-                    lines.append(f'.whereNotNull("{col}")')
-                    continue
+                    return f'{target}.{w_not_null}("{col}")'
                 sql_op = {"==": "=", "!=": "<>", "<": ">", "<=": ">=", ">": "<", ">=": "<="}[clause.op]
-                lines.append(f'.where("{col}", "{sql_op}", {lhs_js})')
-                continue
+                return f'{target}.{w}("{col}", "{sql_op}", {lhs_js})'
         raise ValueError(f"unsupported Db.where predicate clause {type(clause).__name__}")
+
+    lines: list[str] = []
+    for clause in clauses:
+        part = _emit_clause(clause)
+        if part:
+            lines.append(part)
     return lines
 
 
