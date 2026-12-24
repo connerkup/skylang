@@ -1,0 +1,15 @@
+import "./pools.lx"
+import "./leases.lx"
+import "./ext_a.lx"
+import "./ext_b.lx"
+
+system LeaseMesh:
+  store Db: Relational<Pool, Lease>
+
+  query GetPool(actor: Operator, pool_id: UUID) -> List<Pool, 1>:
+    rows = Db.where(Pool, row => row.id == pool_id && row.org_id == actor.org_id, limit: 1)
+    return rows
+
+  query GetLease(actor: Operator, lease_id: UUID) -> List<Lease, 1>:
+    rows = Db.where(Lease, row => row.id == lease_id && row.org_id == actor.org_id, limit: 1)
+    return rows

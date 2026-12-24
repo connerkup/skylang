@@ -44,6 +44,15 @@ fn symbols_json(prog: &Program) -> JsonValue {
         for st in &sys.stores {
             children.push(sym_obj(&st.name, &format!("store:{}", st.kind), st.span));
         }
+        for sm in &sys.streams {
+            children.push(sym_obj(&sm.name, &format!("stream:{}", sm.kind), sm.span));
+        }
+        for sx in &sys.stitches {
+            children.push(sym_obj(&sx.name, "stitch", sx.span));
+        }
+        for se in &sys.seams {
+            children.push(sym_obj(&se.name, "seam", se.span));
+        }
         for con in &sys.contracts {
             children.push(sym_obj(&con.name, "contract", con.span));
         }

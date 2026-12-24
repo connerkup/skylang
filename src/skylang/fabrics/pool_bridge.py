@@ -1,18 +1,171 @@
-"""Shared persistent Worker + SharedArrayBuffer + Atomics.wait pool bridge for polyglot fabrics (`v0.7`)."""
+"""Shared asynchronous bridge for persistent and one-shot polyglot fabrics."""
 
 from __future__ import annotations
 
+# Share the source with the eval worker so it runs without transpiler helpers.
+_FABRIC_STDERR_CAPTURE = r'''(stderr, emit) => {
+  const lineLimit = 2048;
+  let line = "";
+  let windowStart = -Infinity;
+  let count = 0;
+
+  function flush() {
+    const message = line.trimEnd();
+    line = "";
+    if (!message) return;
+    const now = performance.now();
+    if (now - windowStart >= 1000) {
+      windowStart = now;
+      count = 0;
+    }
+    if (count++ < 10) emit(message);
+  }
+
+  stderr.setEncoding("utf8");
+  stderr.on("data", (chunk) => {
+    let start = 0;
+    let end;
+    while ((end = chunk.indexOf("\n", start)) !== -1) {
+      line += chunk.slice(start, Math.min(end, start + lineLimit - line.length));
+      flush();
+      start = end + 1;
+    }
+    line += chunk.slice(start, start + lineLimit - line.length);
+  });
+  stderr.on("end", flush);
+}'''
+
 FABRIC_POOL_HELPER = '''
 import { Worker as _FabricWorker } from "node:worker_threads";
-import { spawnSync as _fabricOneShotSpawnSync } from "node:child_process";
+import { spawn as _fabricSpawn } from "node:child_process";
 
-const _FABRIC_WORKER_JS = `
+type _FabricOutcome = "ok" | "timeout" | "error" | "precondition" | "postcondition" | "type" | "payload" | "circuit_open";
+
+interface _FabricTransportOptions {
+  name: string;
+  maxPayloadBytes: number;
+}
+
+interface _FabricOptions extends _FabricTransportOptions {
+  breakerFailures: number;
+  breakerCooldownMs: number;
+}
+
+interface _FabricCallState {
+  calls: Record<_FabricOutcome, number>;
+  durationSum: number;
+  durationCount: number;
+  failures: number;
+  generation: number;
+  openUntil?: number;
+  probing: boolean;
+}
+
+const _FABRIC_CALLS = new Map<string, _FabricCallState>();
+
+function _fabricOutcome(error: unknown): _FabricOutcome {
+  if (!(error instanceof HttpError)) return "error";
+  switch (error.code) {
+    case "FABRIC_TIMEOUT": return "timeout";
+    case "FABRIC_PRECONDITION_FAILED": return "precondition";
+    case "FABRIC_POSTCONDITION_FAILED": return "postcondition";
+    case "FABRIC_ARGUMENT_TYPE_MISMATCH":
+    case "FABRIC_RETURN_TYPE_MISMATCH": return "type";
+    case "FABRIC_PAYLOAD_TOO_LARGE": return "payload";
+    case "FABRIC_CIRCUIT_OPEN": return "circuit_open";
+    default: return "error";
+  }
+}
+
+async function _runFabricCall<T>(options: _FabricOptions, fn: string, call: () => Promise<T>): Promise<T> {
+  const labels = `fabric=${JSON.stringify(options.name)},function=${JSON.stringify(fn)}`;
+  let state = _FABRIC_CALLS.get(labels);
+  if (!state) {
+    state = {
+      calls: { ok: 0, timeout: 0, error: 0, precondition: 0, postcondition: 0, type: 0, payload: 0, circuit_open: 0 },
+      durationSum: 0, durationCount: 0, failures: 0, generation: 0, probing: false,
+    };
+    _FABRIC_CALLS.set(labels, state);
+  }
+  const start = performance.now();
+  const generation = state.generation;
+  let outcome: _FabricOutcome = "ok";
+  try {
+    if (state.openUntil !== undefined) {
+      if (start < state.openUntil || state.probing) throw new HttpError(503, "FABRIC_CIRCUIT_OPEN");
+      state.probing = true;
+    }
+    const value = await call();
+    if (generation === state.generation) {
+      state.failures = 0;
+      state.openUntil = undefined;
+      state.probing = false;
+    }
+    return value;
+  } catch (error) {
+    outcome = _fabricOutcome(error);
+    // Calls already in flight when the breaker opened cannot change its new state.
+    if (outcome !== "circuit_open" && generation === state.generation) {
+      state.probing = false;
+      const clientRejected = error instanceof HttpError &&
+        (outcome === "precondition" || error.code === "FABRIC_ARGUMENT_TYPE_MISMATCH" ||
+          (outcome === "payload" && error.status === 413));
+      if (!clientRejected && (state.openUntil !== undefined || ++state.failures >= options.breakerFailures)) {
+        state.openUntil = performance.now() + options.breakerCooldownMs;
+        state.generation++;
+      }
+    }
+    throw error;
+  } finally {
+    state.calls[outcome]++;
+    state.durationCount++;
+    state.durationSum += performance.now() - start;
+  }
+}
+
+export function getFabricMetrics(): string {
+  const lines = [
+    "# TYPE skylang_fabric_calls_total counter",
+    "# TYPE skylang_fabric_duration_ms_sum counter",
+    "# TYPE skylang_fabric_duration_ms_count counter",
+  ];
+  for (const [labels, state] of _FABRIC_CALLS) {
+    for (const [outcome, count] of Object.entries(state.calls)) {
+      lines.push(`skylang_fabric_calls_total{${labels},outcome="${outcome}"} ${count}`);
+    }
+    lines.push(`skylang_fabric_duration_ms_sum{${labels}} ${state.durationSum}`, `skylang_fabric_duration_ms_count{${labels}} ${state.durationCount}`);
+  }
+  return lines.join("\\n") + "\\n";
+}
+
+const _DEFAULT_FABRIC_TRANSPORT = { name: "unknown", maxPayloadBytes: 1024 * 1024 };
+
+function _checkFabricPayload(payload: string, options: _FabricTransportOptions, status: 413 | 502): void {
+  if (Buffer.byteLength(payload) > options.maxPayloadBytes) {
+    throw new HttpError(status, "FABRIC_PAYLOAD_TOO_LARGE");
+  }
+}
+
+const _FABRIC_LOG_WINDOWS = new Map<string, { start: number; count: number }>();
+
+function _logFabricStderr(name: string, line: string): void {
+  const now = performance.now();
+  let window = _FABRIC_LOG_WINDOWS.get(name);
+  if (!window || now - window.start >= 1000) {
+    window = { start: now, count: 0 };
+    _FABRIC_LOG_WINDOWS.set(name, window);
+  }
+  if (window.count++ < 10) console.error(`[fabric:${name}] ${line}`);
+}
+
+const _captureFabricStderr: (
+  stderr: import("node:stream").Readable, emit: (line: string) => void,
+) => void = _FABRIC_STDERR_CAPTURE_SOURCE;
+
+const _FABRIC_WORKER_JS = String.raw`
 const { parentPort, workerData } = require("node:worker_threads");
 const { spawn } = require("node:child_process");
 
-const sig = new Int32Array(workerData.sab, 0, 4);
-const dataView = new Uint8Array(workerData.sab, 16);
-const cap = dataView.byteLength;
 const child = spawn(workerData.cmd, workerData.cmdArgs, {
   stdio: ["pipe", "pipe", "pipe"],
   windowsHide: true,
@@ -21,204 +174,274 @@ const child = spawn(workerData.cmd, workerData.cmdArgs, {
     SKYLANG_FABRIC_MEMORY_MB: String(workerData.memoryMb || 256),
   },
 });
-Atomics.store(sig, 2, child.pid || 0);
+parentPort.postMessage({ type: "pid", pid: child.pid });
+const captureStderr = _FABRIC_STDERR_CAPTURE_SOURCE;
+captureStderr(child.stderr, (line) => parentPort.postMessage({ type: "stderr", line }));
 
-let buf = "";
-let exited = false;
+let parts = [];
+let outputBytes = 0;
+let failed = false;
 
-function writePayload(status, text) {
-  const bytes = Buffer.from(text, "utf8");
-  const n = Math.min(bytes.length, cap);
-  dataView.set(bytes.subarray(0, n), 0);
-  Atomics.store(sig, 1, n);
-  Atomics.store(sig, 0, status);
-  Atomics.notify(sig, 0);
+function fail(type = "error") {
+  if (failed) return;
+  failed = true;
+  child.stdout.pause();
+  parentPort.postMessage({ type });
 }
 
 child.stdout.on("data", (chunk) => {
-  buf += chunk.toString("utf8");
-  let idx;
-  while ((idx = buf.indexOf(String.fromCharCode(10))) >= 0) {
-    const line = buf.slice(0, idx).trim();
-    buf = buf.slice(idx + 1);
+  if (failed) return;
+  for (let start = 0; start < chunk.length;) {
+    const end = chunk.indexOf(10, start);
+    const part = chunk.subarray(start, end === -1 ? chunk.length : end);
+    outputBytes += part.length;
+    if (outputBytes > workerData.outputLimit) {
+      fail("payload");
+      return;
+    }
+    parts.push(part);
+    if (end === -1) return;
+    const line = Buffer.concat(parts, outputBytes).toString("utf8").trim();
+    parts = [];
+    outputBytes = 0;
+    start = end + 1;
     if (!line) continue;
     try {
       const msg = JSON.parse(line);
       if (msg && msg.ready === true) {
-        Atomics.store(sig, 0, 3);
-        Atomics.notify(sig, 0);
+        if (workerData.waitForReady) parentPort.postMessage({ type: "ready" });
       } else {
-        writePayload(1, line);
+        parentPort.postMessage({ type: "response", result: msg });
       }
     } catch {
-      writePayload(2, JSON.stringify({ ok: false, error: "INVALID_JSON_FROM_FABRIC" }));
-    }
-  }
-});
-
-child.on("error", (err) => {
-  exited = true;
-  writePayload(2, JSON.stringify({ ok: false, error: String(err && err.message ? err.message : err) }));
-});
-
-child.on("exit", (code) => {
-  exited = true;
-  if (Atomics.load(sig, 0) === 0) {
-    writePayload(2, JSON.stringify({ ok: false, error: "FABRIC_EXITED_" + String(code) }));
-  }
-});
-
-parentPort.on("message", (m) => {
-  if (m && m.type === "shutdown") {
-    try { child.kill("SIGKILL"); } catch {}
-    process.exit(0);
-  }
-  if (m && m.type === "call") {
-    if (exited || !child.stdin || child.stdin.destroyed) {
-      writePayload(2, JSON.stringify({ ok: false, error: "FABRIC_STREAM_CLOSED" }));
+      fail();
       return;
     }
-    child.stdin.write(m.payload);
+  }
+});
+
+child.on("error", () => fail());
+child.on("exit", () => parentPort.postMessage({ type: "pid", pid: undefined }));
+child.on("close", () => fail());
+child.stdin.on("error", () => fail());
+
+parentPort.on("message", (msg) => {
+  if (msg.type === "shutdown") {
+    child.kill("SIGKILL");
+    parentPort.close();
+  } else {
+    child.stdin.write(msg.payload);
   }
 });
 `;
 
-interface _FabricPoolEntry {
-  worker: _FabricWorker;
-  sab: SharedArrayBuffer;
-  sig: Int32Array;
-  buf: Uint8Array;
-  ready: boolean;
+interface _FabricRequest {
+  type: "ready" | "response";
+  resolve: (result: any) => void;
+  reject: (error: HttpError) => void;
+  timer: ReturnType<typeof setTimeout>;
 }
 
-const _FABRIC_POOLS = new Map<string, _FabricPoolEntry>();
+interface _FabricPoolEntry {
+  worker: _FabricWorker;
+  pid?: number;
+  pending?: _FabricRequest;
+}
+
+interface _FabricPoolSlot {
+  tail: Promise<void>;
+  entry?: _FabricPoolEntry;
+}
+
+const _FABRIC_POOLS = new Map<string, _FabricPoolSlot>();
 const _FABRIC_RR = new Map<string, number>();
 
-function _destroyFabricPool(poolKey: string): void {
-  const entry = _FABRIC_POOLS.get(poolKey);
-  if (!entry) return;
-  _FABRIC_POOLS.delete(poolKey);
-  const pid = Atomics.load(entry.sig, 2);
-  if (pid > 0) {
-    try { process.kill(pid, "SIGKILL"); } catch {}
+function _destroyFabricWorker(
+  slot: _FabricPoolSlot,
+  entry: _FabricPoolEntry,
+  error = new HttpError(502, "FABRIC_RUNTIME_ERROR")
+): void {
+  if (slot.entry !== entry) return;
+  slot.entry = undefined;
+  if (entry.pending) {
+    clearTimeout(entry.pending.timer);
+    entry.pending.reject(error);
+    entry.pending = undefined;
   }
-  try { entry.worker.terminate(); } catch {}
+  if (entry.pid) {
+    try { process.kill(entry.pid, "SIGKILL"); } catch {}
+    void entry.worker.terminate();
+  } else {
+    // The worker may still be starting. Let it kill its child before exiting.
+    entry.worker.ref();
+    entry.worker.postMessage({ type: "shutdown" });
+  }
 }
 
 export function shutdownFabricPools(): void {
-  for (const key of Array.from(_FABRIC_POOLS.keys())) {
-    _destroyFabricPool(key);
+  for (const slot of _FABRIC_POOLS.values()) {
+    if (slot.entry) _destroyFabricWorker(slot, slot.entry);
   }
+  _FABRIC_POOLS.clear();
+  _FABRIC_RR.clear();
 }
 
-process.once("exit", () => {
-  shutdownFabricPools();
-});
+process.once("exit", shutdownFabricPools);
 
-function _getOrSpawnPool(
-  poolKey: string,
+function _spawnFabricWorker(
+  slot: _FabricPoolSlot,
   cmd: string,
   cmdArgs: string[],
-  bootTimeoutMs: number,
   waitForReady: boolean,
-  memoryMb = 256
+  memoryMb: number,
+  options: _FabricTransportOptions
 ): _FabricPoolEntry {
-  const existing = _FABRIC_POOLS.get(poolKey);
-  if (existing && existing.ready) {
-    const pid = Atomics.load(existing.sig, 2);
-    if (pid > 0) return existing;
-    _destroyFabricPool(poolKey);
-  }
-  if (existing) _destroyFabricPool(poolKey);
-
-  const sab = new SharedArrayBuffer(1024 * 1024 + 16);
-  const sig = new Int32Array(sab, 0, 4);
-  const buf = new Uint8Array(sab, 16);
   const worker = new _FabricWorker(_FABRIC_WORKER_JS, {
     eval: true,
-    workerData: { sab, cmd, cmdArgs, memoryMb },
+    workerData: { cmd, cmdArgs, waitForReady, memoryMb, outputLimit: options.maxPayloadBytes },
+  });
+  const entry: _FabricPoolEntry = { worker };
+  slot.entry = entry;
+  const fail = () => _destroyFabricWorker(slot, entry);
+  worker.on("error", fail);
+  worker.on("exit", fail);
+  worker.on("message", (msg) => {
+    if (msg.type === "pid") {
+      entry.pid = msg.pid;
+    } else if (msg.type === "stderr") {
+      _logFabricStderr(options.name, msg.line);
+    } else if (msg.type === "payload") {
+      _destroyFabricWorker(slot, entry, new HttpError(502, "FABRIC_PAYLOAD_TOO_LARGE"));
+    } else if (msg.type === "error") {
+      fail();
+    } else if (entry.pending) {
+      const pending = entry.pending;
+      if (msg.type !== pending.type) {
+        fail();
+        return;
+      }
+      entry.pending = undefined;
+      clearTimeout(pending.timer);
+      pending.resolve(msg.result);
+    }
   });
   worker.unref();
-  const entry: _FabricPoolEntry = { worker, sab, sig, buf, ready: !waitForReady };
-  _FABRIC_POOLS.set(poolKey, entry);
-
-  if (waitForReady) {
-    Atomics.store(sig, 0, 0);
-    const w = Atomics.wait(sig, 0, 0, Math.max(bootTimeoutMs, 10000));
-    const st = Atomics.load(sig, 0);
-    if (w === "timed-out" || st !== 3) {
-      _destroyFabricPool(poolKey);
-      throw new HttpError(502, "FABRIC_RUNTIME_ERROR");
-    }
-    entry.ready = true;
-  }
   return entry;
 }
 
-function _invokePooledFabric(
+function _waitForFabricWorker(
+  slot: _FabricPoolSlot,
+  entry: _FabricPoolEntry,
+  timeoutMs: number,
+  payload?: string
+): Promise<any> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      _destroyFabricWorker(slot, entry, new HttpError(504, "FABRIC_TIMEOUT"));
+    }, timeoutMs);
+    entry.pending = { type: payload === undefined ? "ready" : "response", resolve, reject, timer };
+    if (payload !== undefined) {
+      try {
+        entry.worker.postMessage({ type: "call", payload });
+      } catch {
+        _destroyFabricWorker(slot, entry);
+      }
+    }
+  });
+}
+
+async function _invokePooledFabric(
   poolKey: string,
-  cmd: string,
+  cmd: string | (() => Promise<string>),
   cmdArgs: string[],
   reqObj: Record<string, unknown>,
   timeoutMs: number,
   waitForReady = true,
   poolSize = 1,
-  memoryMb = 256
-): any {
+  memoryMb = 256,
+  options = _DEFAULT_FABRIC_TRANSPORT
+): Promise<any> {
+  const input = JSON.stringify(reqObj);
+  _checkFabricPayload(input, options, 413);
+  const payload = input + "\\n";
+  const executable = typeof cmd === "string" ? cmd : await cmd();
   const capped = Math.max(1, Math.min(8, Math.floor(poolSize || 1)));
-  const slot = (_FABRIC_RR.get(poolKey) ?? 0) % capped;
-  _FABRIC_RR.set(poolKey, slot + 1);
-  const slotKey = `${poolKey}#${slot}`;
-  const entry = _getOrSpawnPool(slotKey, cmd, cmdArgs, timeoutMs, waitForReady, memoryMb);
-  Atomics.store(entry.sig, 1, 0);
-  Atomics.store(entry.sig, 0, 0);
-  entry.worker.postMessage({ type: "call", payload: JSON.stringify(reqObj) + "\\n" });
-  const waitRes = Atomics.wait(entry.sig, 0, 0, timeoutMs);
-  if (waitRes === "timed-out") {
-    _destroyFabricPool(slotKey);
-    throw new HttpError(504, "FABRIC_TIMEOUT");
+  const index = (_FABRIC_RR.get(poolKey) ?? 0) % capped;
+  _FABRIC_RR.set(poolKey, index + 1);
+  const slotKey = `${poolKey}#${index}`;
+  let slot = _FABRIC_POOLS.get(slotKey);
+  if (!slot) {
+    slot = { tail: Promise.resolve() };
+    _FABRIC_POOLS.set(slotKey, slot);
   }
-  const status = Atomics.load(entry.sig, 0);
-  const byteLen = Atomics.load(entry.sig, 1);
-  const raw = Buffer.from(entry.sab, 16, byteLen).toString("utf8");
-  if (status !== 1) {
-    _destroyFabricPool(slotKey);
-    throw new HttpError(502, "FABRIC_RUNTIME_ERROR");
-  }
-  let parsed: any;
-  try {
-    parsed = JSON.parse(raw || "{}");
-  } catch {
-    _destroyFabricPool(slotKey);
-    throw new HttpError(502, "FABRIC_RUNTIME_ERROR");
-  }
-  if (!parsed || parsed.ok !== true) {
-    throw new HttpError(502, "FABRIC_RUNTIME_ERROR");
-  }
-  Atomics.add(entry.sig, 3, 1);
-  return parsed.value;
+
+  // Only the head of each slot's queue can use its child's line protocol.
+  const call = slot.tail.then(async () => {
+    if (_FABRIC_POOLS.get(slotKey) !== slot) throw new HttpError(502, "FABRIC_RUNTIME_ERROR");
+    let entry = slot.entry;
+    if (!entry) {
+      entry = _spawnFabricWorker(slot, executable, cmdArgs, waitForReady, memoryMb, options);
+      if (waitForReady) {
+        await _waitForFabricWorker(slot, entry, Math.max(timeoutMs, 10000));
+      }
+    }
+    const result = await _waitForFabricWorker(slot, entry, timeoutMs, payload);
+    if (reqObj.idempotency_key !== undefined && result?.code === "FABRIC_RETURN_TYPE_MISMATCH") {
+      throw new HttpError(502, "FABRIC_RETURN_TYPE_MISMATCH");
+    }
+    if (!result || result.ok !== true) throw new HttpError(502, "FABRIC_RUNTIME_ERROR");
+    return result.value;
+  });
+  slot.tail = call.then(() => {}, () => {});
+  return call;
 }
 
-function _invokeOneShotFabric(binPath: string, fnName: string, args: unknown[], timeoutMs: number): any {
-  const res = _fabricOneShotSpawnSync(binPath, [fnName], {
-    input: JSON.stringify({ fn: fnName, args }),
-    encoding: "utf8",
-    timeout: timeoutMs,
-    windowsHide: true,
+function _invokeOneShotFabric(
+  binPath: string, fnName: string, args: unknown[], timeoutMs: number, idempotencyKey?: string,
+  options = _DEFAULT_FABRIC_TRANSPORT,
+): Promise<any> {
+  return new Promise((resolve, reject) => {
+    const input = JSON.stringify({ idempotency_key: idempotencyKey, fn: fnName, args });
+    _checkFabricPayload(input, options, 413);
+    const child = _fabricSpawn(binPath, [fnName], { windowsHide: true });
+    const stdout: Buffer[] = [];
+    let stdoutBytes = 0;
+    let stdinFailed = false;
+
+    function fail(error = new HttpError(502, "FABRIC_RUNTIME_ERROR")) {
+      clearTimeout(timer);
+      reject(error);
+      child.kill("SIGKILL");
+    }
+
+    const timer = setTimeout(() => fail(new HttpError(504, "FABRIC_TIMEOUT")), timeoutMs);
+    child.on("error", () => fail());
+    // Let close map a child exit even if it closed stdin before reading the request.
+    child.stdin.on("error", () => { stdinFailed = true; });
+    child.stdout.on("data", (chunk: Buffer) => {
+      stdoutBytes += chunk.length;
+      if (stdoutBytes > options.maxPayloadBytes) fail(new HttpError(502, "FABRIC_PAYLOAD_TOO_LARGE"));
+      else stdout.push(chunk);
+    });
+    _captureFabricStderr(child.stderr, (line) => _logFabricStderr(options.name, line));
+    child.on("close", (code, signal) => {
+      clearTimeout(timer);
+      if (signal === "SIGTERM" || signal === "SIGKILL") {
+        reject(new HttpError(504, "FABRIC_TIMEOUT"));
+        return;
+      }
+      if (code === 0 && !stdinFailed) {
+        try {
+          const result = JSON.parse(Buffer.concat(stdout).toString("utf8").trim());
+          if (result && result.ok === true) {
+            resolve(result.value);
+            return;
+          }
+        } catch {}
+      }
+      reject(new HttpError(502, "FABRIC_RUNTIME_ERROR"));
+    });
+    child.stdin.end(input);
   });
-  if ((res.error && (res.error as any).code === "ETIMEDOUT") || res.signal === "SIGTERM" || res.signal === "SIGKILL") {
-    throw new HttpError(504, "FABRIC_TIMEOUT");
-  }
-  if (res.error || res.status !== 0) {
-    throw new HttpError(502, "FABRIC_RUNTIME_ERROR");
-  }
-  try {
-    const parsed = JSON.parse((res.stdout || "").trim() || "{}");
-    if (!parsed || parsed.ok !== true) throw new HttpError(502, "FABRIC_RUNTIME_ERROR");
-    return parsed.value;
-  } catch (e) {
-    if (e instanceof HttpError) throw e;
-    throw new HttpError(502, "FABRIC_RUNTIME_ERROR");
-  }
 }
-'''
+'''.replace("_FABRIC_STDERR_CAPTURE_SOURCE", _FABRIC_STDERR_CAPTURE)

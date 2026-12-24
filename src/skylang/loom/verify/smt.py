@@ -41,11 +41,14 @@ from skylang.forge.verify import (
 from skylang.loom.verify.cache import (
     DEFAULT_PROOF_CACHE,
     ProofCache,
+    _MISSING as _WITNESS_MISSING,
+    canonical_hash,
     compute_forge_key,
     compute_system_context_digest,
     compute_transition_key,
 )
 from skylang.loom.ast.nodes import (
+    AggregateStatement,
     AssignmentStatement,
     BinaryExpr,
     CallExpr,
@@ -84,6 +87,7 @@ from skylang.loom.ir.transition import (
     _unwrap_list,
     _unwrap_optional,
     _widen_zero,
+    collect_system_enum_values,
     expression_to_source,
     expression_type_resolver,
     lower_program,
@@ -93,6 +97,7 @@ from skylang.loom.verify.symbolic import (
     SymbolicUnsupported,
     Z3List,
     Z3Optional,
+    _sym_equal,
     coerce_optional,
     invariant_expr,
     ite_sym,
@@ -137,7 +142,8 @@ _WITNESS_CACHE: Dict[Tuple[str, str, str, str], Dict[str, Any]] = {}
 
 def _farkas_multipliers(rows: List[Tuple[Dict[str, int], int, Optional[str]]]) -> Optional[List[int]]:
     """Non-negative integer multipliers refuting `rows`, preferring rows no callee contract produced."""
-    for allow_callees in (False, True):
+    passes = (False, True) if any(callee for _c, _r, callee in rows) else (False,)
+    for allow_callees in passes:
         solver = z3.Solver()
         solver.set("timeout", 2000)
         lams = [z3.Int(f"__fl_{i}") for i in range(len(rows))]
@@ -157,22 +163,67 @@ def _farkas_multipliers(rows: List[Tuple[Dict[str, int], int, Optional[str]]]) -
     return None
 
 
-def _ir_farkas_witness(ir: Dict[str, Any], contract: str, entity: str, invariant: str) -> Optional[Tuple[Dict[str, Any], List[str]]]:
+def _ir_farkas_witness(
+    ir: Dict[str, Any],
+    contract: str,
+    entity: str,
+    invariant: str,
+    *,
+    ir_digest: Optional[str] = None,
+    use_cache: bool = True,
+    cache: Optional[ProofCache] = None,
+) -> Optional[Tuple[Dict[str, Any], List[str]]]:
     """Search (with Z3) for an `ir_farkas` witness over the rows the E3 checker derives from the IR."""
+    active_cache = cache or DEFAULT_PROOF_CACHE
+    wkey = None
+    if use_cache:
+        wkey = canonical_hash(
+            {
+                "kind": "ir_farkas",
+                "ir": ir_digest if ir_digest is not None else canonical_hash(ir),
+                "contract": contract,
+                "entity": entity,
+                "invariant": invariant,
+            }
+        )
+        cached = active_cache.get_witness(wkey)
+        if cached is not _WITNESS_MISSING:
+            if cached is None:
+                return None
+            cand_witness, _cand_used = cached
+            check_entry = {
+                "contract": contract,
+                "entity": entity,
+                "invariant": invariant,
+                "witness": cand_witness,
+            }
+            try:
+                ok, _reason, used = check_ir_farkas(ir, check_entry)
+            except (KeyError, IndexError, TypeError, AttributeError, ValueError, StopIteration):
+                ok, used = False, []
+            if ok:
+                return (cand_witness, used)
     try:
         cases = derive_cases(ir, contract, entity, invariant)
     except (KeyError, IndexError, TypeError, AttributeError, ValueError, StopIteration):
+        if wkey is not None:
+            active_cache.put_witness(wkey, None)
         return None
     lams = []
     for rows in cases:
         lam = _farkas_multipliers(rows)
         if lam is None:
+            if wkey is not None:
+                active_cache.put_witness(wkey, None)
             return None
         lams.append(lam)
     witness = {"kind": "ir_farkas", "cases": lams}
     entry = {"contract": contract, "entity": entity, "invariant": invariant, "witness": witness}
     ok, _reason, used = check_ir_farkas(ir, entry)
-    return (witness, used) if ok else None
+    result = (witness, used) if ok else None
+    if wkey is not None:
+        active_cache.put_witness(wkey, result)
+    return result
 
 
 def _check_satisfiable_tracked(
@@ -259,6 +310,7 @@ def _verify_program_impl(
                         principals=princs,
                         entities=ents,
                         refinements=refs,
+                        type_args=f.type_args,
                     )
                     efields[f.name] = sym
                     for pi, p in enumerate(fprems):
@@ -316,6 +368,7 @@ def _verify_program_impl(
                             principals=princs,
                             entities=ents,
                             refinements=refs,
+                            type_args=f.type_args,
                         )
                         bmap[f.name] = sym
                         for pi, p in enumerate(fprems):
@@ -393,6 +446,7 @@ def _verify_program_impl(
                         principals=princs,
                         entities=ents,
                         refinements=refs,
+                        type_args=getattr(p, "type_args", None),
                     )
                     abs_names[p.name] = psym
                     for pi, pr in enumerate(pprems):
@@ -408,6 +462,7 @@ def _verify_program_impl(
                             principals=princs,
                             entities=ents,
                             refinements=refs,
+                            type_args=f.type_args,
                         )
                         efmap[f.name] = fsym
                         for pi, pr in enumerate(fprems):
@@ -580,19 +635,7 @@ def _verify_program_impl(
                         "kind": "rely_guarantee_runtime_checked",
                     }
                 )
-        enum_values = {
-            value
-            for entity in system.entities
-            for declared in entity.fields
-            if declared.type_name == "Enum"
-            for value in declared.type_args
-        } | {
-            value
-            for p in getattr(system, "principals", [])
-            for declared in p.fields
-            if declared.type_name == "Enum"
-            for value in declared.type_args
-        }
+        enum_values = collect_system_enum_values(system)
         names: Dict[str, Any] = {}
         live_types: Dict[str, str] = dict(transition.params)
         premises: List[z3.BoolRef] = []
@@ -603,6 +646,8 @@ def _verify_program_impl(
         write_guards: Dict[str, List[Any]] = {}
         construct_guards: Dict[str, List[Any]] = {}
         constructed: set[str] = set()
+        ret_state: Dict[str, Any] = {"has_returned": z3.BoolVal(False), "value": None}
+        executed_wheres: List[Tuple[WhereStatement, Any, Optional[z3.BoolRef], Dict[str, Any], Dict[str, str], Dict[str, Dict[str, Any]]]] = []
         # Side conditions are discharged against the premises in force where the
         # expression appears, so a later guard cannot retroactively justify
         # arithmetic that already happened.
@@ -684,6 +729,166 @@ def _verify_program_impl(
                 )
             )
 
+        phantom_targets: List[Tuple[str, str, Optional[z3.BoolRef]]] = []
+        phantom_fields: Dict[str, Dict[str, Any]] = {}
+
+        def _all_target_cands(target_entity: str) -> List[Tuple[str, Dict[str, Any], Optional[z3.BoolRef]]]:
+            out_cands: List[Tuple[str, Dict[str, Any], Optional[z3.BoolRef]]] = [
+                (c, pre_fields[c], None) for c, ce in read_lookups if ce == target_entity
+            ]
+            out_cands.extend(
+                (pname, phantom_fields[pname], pguard)
+                for pname, pent, pguard in phantom_targets
+                if pent == target_entity
+            )
+            return out_cands
+
+        def _pre_relations_for_row(ent_name: str, row_map: Dict[str, Any]) -> List[z3.BoolRef]:
+            out: List[z3.BoolRef] = []
+            for rel in relations_by_entity.get(ent_name, []):
+                if getattr(rel, "scope", None) is not None:
+                    continue
+                cands_per_binding = [
+                    _all_target_cands(rb.target_entity)
+                    for rb in rel.bindings
+                ]
+                if not cands_per_binding or not all(cands_per_binding):
+                    continue
+                for combo in itertools.product(*cands_per_binding):
+                    id_matches: List[z3.BoolRef] = []
+                    opt_guards: List[z3.BoolRef] = []
+                    bound_maps: Dict[str, Dict[str, Any]] = {}
+                    for rb, (_cname, cmap, cguard) in zip(rel.bindings, combo):
+                        if cguard is not None:
+                            opt_guards.append(cguard)
+                        fk_val = row_map[rb.fk_field]
+                        if isinstance(fk_val, Z3Optional):
+                            opt_guards.append(fk_val.is_some)
+                            fk_uuid = fk_val.value
+                        else:
+                            fk_uuid = fk_val
+                        id_matches.append(fk_uuid == cmap["id"])
+                        bound_maps[rb.fk_field] = cmap
+                    rel_names = {
+                        **names,
+                        **row_map,
+                        "row": row_map,
+                        **bound_maps,
+                    }
+                    rel_fields = {
+                        **pre_fields,
+                        "row": row_map,
+                        **bound_maps,
+                    }
+                    rel_z3 = z3_expr(
+                        rel.expression,
+                        rel_names,
+                        rel_fields,
+                        enum_values,
+                        fresh,
+                        side=None,
+                        forge_sigs=forge_sigs,
+                        records=records,
+                        adts=adts,
+                    )
+                    out.append(z3.Implies(z3.And(*id_matches, *opt_guards), rel_z3))
+            return out
+
+        def prove_read_policies(operation, cur_names, cur_types, cur_fields, guard):
+            entity = entities[operation.entity]
+            method = operation.method if isinstance(operation, AggregateStatement) else "where"
+            ent_policies = [
+                pol
+                for pol in policies_by_entity.get(operation.entity, [])
+                if pol.field_name is None and getattr(pol, "action", None) in (None, "read")
+            ]
+            if ent_policies:
+                # Witness row to check policy holds for EVERY matching row
+                rw_map: Dict[str, Any] = {}
+                rw_prems: List[z3.BoolRef] = []
+                for fld in entity.fields:
+                    sym, _f, pr = symbolic_alloc(
+                        f"where_witness_{operation.binding}_{fld.name}",
+                        fld.type_name,
+                        records=records,
+                        principals=principals,
+                        entities=entities,
+                        type_args=fld.type_args,
+                    )
+                    rw_map[fld.name] = sym
+                    rw_prems.extend(pr)
+                w_names = dict(cur_names)
+                w_names[operation.row_var] = rw_map
+                w_types = dict(cur_types)
+                w_types[operation.row_var] = operation.entity
+                w_fields = dict(cur_fields)
+                w_fields[operation.row_var] = rw_map
+                for inv in entity.invariants:
+                    if getattr(inv, "scope", None) is not None:
+                        continue
+                    rw_inv_names = {**cur_names, **rw_map}
+                    rw_prems.append(
+                        z3_expr(
+                            inv.expression,
+                            rw_inv_names,
+                            w_fields,
+                            enum_values,
+                            fresh,
+                            side=None,
+                        )
+                    )
+                rw_prems.extend(_pre_relations_for_row(operation.entity, rw_map))
+                rw_prems.append(
+                    collect(
+                        operation.predicate,
+                        guard=guard,
+                        active_names=w_names,
+                        active_types=w_types,
+                        active_fields=w_fields,
+                    )
+                )
+                scope = list(premises) + rw_prems + ([guard] if guard is not None else [])
+                for pol in ent_policies:
+                    if transition.principal_param is None:
+                        pending.append(
+                            (
+                                SideCondition(
+                                    f"policy.{pol.name}",
+                                    z3.BoolVal(False),
+                                    f"{pol.name}: Db.{method}({operation.entity}) requires a principal parameter",
+                                    entity=operation.entity,
+                                ),
+                                scope,
+                            )
+                        )
+                    else:
+                        actor_name, actor_t = transition.principal_param
+                        p_names = dict(w_names)
+                        p_names["actor"] = cur_names[actor_name]
+                        p_names["row"] = rw_map
+                        p_types = dict(w_types)
+                        p_types["actor"] = actor_t
+                        p_types["row"] = operation.entity
+                        p_fields = {k: v for k, v in w_fields.items() if k not in ("row", "actor")}
+                        pol_z3 = collect(
+                            pol.expression,
+                            guard=guard,
+                            active_names=p_names,
+                            active_types=p_types,
+                            active_fields=p_fields,
+                        )
+                        pending.append(
+                            (
+                                SideCondition(
+                                    f"policy.{pol.name}",
+                                    pol_z3,
+                                    f"{pol.name} across Db.{method}({operation.entity})",
+                                    entity=operation.entity,
+                                ),
+                                scope,
+                            )
+                        )
+
         def exec_smt_block(
             ops: List[Statement],
             cur_names: Dict[str, Any],
@@ -695,6 +900,13 @@ def _verify_program_impl(
                 return z3.Implies(guard, cond_f) if guard is not None else cond_f
 
             for operation in ops:
+                hr = ret_state["has_returned"]
+                if transition.is_query and not z3.is_false(hr):
+                    eff_guard: Optional[z3.BoolRef] = (
+                        z3.Not(hr) if guard is None else z3.And(guard, z3.Not(hr))
+                    )
+                else:
+                    eff_guard = guard
                 if isinstance(operation, AssignmentStatement):
                     if not isinstance(operation.target.target, NameExpr):
                         raise SymbolicUnsupported(
@@ -778,23 +990,27 @@ def _verify_program_impl(
                                     )
                                 )
                             else:
-                                actor_name, _actor_t = transition.principal_param
+                                actor_name, actor_t = transition.principal_param
                                 p_names = dict(cur_names)
                                 p_names["actor"] = cur_names[actor_name]
                                 p_names["row"] = cur_fields[binding]
+                                p_types = dict(cur_types)
+                                p_types["actor"] = actor_t
+                                p_types["row"] = entity.name
+                                p_fields = {k: v for k, v in cur_fields.items() if k not in ("row", "actor")}
                                 p_pre_names: Optional[Dict[str, Any]] = None
                                 p_pre_fields: Optional[Dict[str, Dict[str, Any]]] = None
                                 if getattr(pol, "action", None) == "update" and binding in pre_fields:
                                     p_pre_names = dict(pre_names_snap)
                                     p_pre_names["actor"] = cur_names[actor_name]
                                     p_pre_names["row"] = pre_fields[binding]
-                                    p_pre_fields = pre_fields
+                                    p_pre_fields = {k: v for k, v in pre_fields.items() if k not in ("row", "actor")}
                                 pol_z3 = collect(
                                     pol.expression,
                                     guard=guard,
                                     active_names=p_names,
-                                    active_types=cur_types,
-                                    active_fields=cur_fields,
+                                    active_types=p_types,
+                                    active_fields=p_fields,
                                     pre_names=p_pre_names,
                                     pre_fields=p_pre_fields,
                                     allow_old=(getattr(pol, "action", None) == "update"),
@@ -1228,8 +1444,21 @@ def _verify_program_impl(
                     construct_guards.setdefault(operation.binding, []).append(
                         guard if guard is not None else z3.BoolVal(True)
                     )
+                elif isinstance(operation, AggregateStatement):
+                    prove_read_policies(operation, cur_names, cur_types, cur_fields, eff_guard)
+                    result_type = transition.local_types[operation.binding]
+                    # SQL computes the value. Only results that fit their Loom type continue.
+                    value, _, result_prems = symbolic_alloc(
+                        f"aggregate_{operation.binding}", result_type, records=records,
+                        refinements=refinements,
+                    )
+                    if operation.method == "count":
+                        result_prems.append(value >= 0)
+                    premises.extend(result_prems)
+                    cur_names[operation.binding] = value
+                    cur_types[operation.binding] = result_type
                 elif isinstance(operation, WhereStatement):
-                    list_type = f"List<{operation.entity},{operation.limit}>"
+                    list_type = transition.local_types[operation.binding]
                     w_val, _w_free, w_prems = symbolic_alloc(
                         f"where_{operation.binding}",
                         list_type,
@@ -1270,91 +1499,61 @@ def _verify_program_impl(
                         premises.append(z3.Implies(idx_row < w_val.length, pred_z3))
                     cur_names[operation.binding] = w_val
                     cur_types[operation.binding] = list_type
-                    ent_policies = [
-                        pol
-                        for pol in policies_by_entity.get(operation.entity, [])
-                        if pol.field_name is None and getattr(pol, "action", None) in (None, "read")
-                    ]
-                    if ent_policies:
-                        # Witness row to check policy holds for EVERY matching row
-                        rw_map: Dict[str, Any] = {}
-                        rw_prems: List[z3.BoolRef] = []
-                        for fld in w_ent.fields:
-                            sym, _f, pr = symbolic_alloc(
-                                f"where_witness_{operation.binding}_{fld.name}",
-                                fld.type_name,
-                                records=records,
-                                principals=principals,
-                                entities=entities,
+                    prove_read_policies(operation, cur_names, cur_types, cur_fields, guard)
+                    for join_index, include in enumerate(transition.query_includes.get(operation.binding, [])):
+                        if not include.policies:
+                            continue
+                        assert transition.principal_param is not None
+                        actor_name, actor_type = transition.principal_param
+                        label = f"where_join_{operation.binding}_{join_index}"
+                        target_row = {}
+                        target_prems = []
+                        for fld in entities[include.target].fields:
+                            target_row[fld.name], _, fld_prems = symbolic_alloc(
+                                f"{label}_{fld.name}", fld.type_name, records=records,
+                                principals=principals, entities=entities, type_args=fld.type_args,
                             )
-                            rw_map[fld.name] = sym
-                            rw_prems.extend(pr)
-                        w_names = dict(cur_names)
-                        w_names[operation.row_var] = rw_map
-                        w_types = dict(cur_types)
-                        w_types[operation.row_var] = operation.entity
-                        w_fields = dict(cur_fields)
-                        w_fields[operation.row_var] = rw_map
-                        for inv in w_ent.invariants:
-                            if getattr(inv, "scope", None) is not None:
-                                continue
-                            rw_inv_names = {**cur_names, **rw_map}
-                            rw_prems.append(
-                                z3_expr(
-                                    inv.expression,
-                                    rw_inv_names,
-                                    w_fields,
-                                    enum_values,
-                                    fresh,
-                                    side=None,
+                            target_prems.extend(fld_prems)
+                        matched = z3.Bool(f"{label}_matched")
+                        present = z3.Bool(f"{label}_present")
+                        predicates = []
+                        for policy in include.policies:
+                            predicates.append(
+                                collect(
+                                    policy.expression,
+                                    guard=z3.And(*([guard] if guard is not None else []), matched, *target_prems, *predicates),
+                                    active_names={"actor": cur_names[actor_name], "row": target_row},
+                                    active_types={"actor": actor_type, "row": include.target},
+                                    active_fields={},
                                 )
                             )
-                        rw_prems.append(
-                            collect(
-                                operation.predicate,
-                                guard=guard,
-                                active_names=w_names,
-                                active_types=w_types,
-                                active_fields=w_fields,
+                        # A LEFT JOIN projection is present exactly when a matching
+                        # target exists and passes the generated policy condition.
+                        projection = present == z3.And(matched, *predicates)
+                        scope = list(premises) + target_prems + [projection, present]
+                        if guard is not None:
+                            scope.append(guard)
+                        for policy, predicate in zip(include.policies, predicates):
+                            pending.append(
+                                (
+                                    SideCondition(
+                                        f"policy.{policy.name}", predicate,
+                                        f"{policy.name} on included {operation.entity}.{include.field}",
+                                        entity=include.target,
+                                    ),
+                                    scope,
+                                )
                             )
+                    executed_wheres.append(
+                        (
+                            operation,
+                            w_val,
+                            guard,
+                            dict(cur_names),
+                            dict(cur_types),
+                            {k: dict(v) for k, v in cur_fields.items()},
                         )
-                        scope = list(premises) + rw_prems + ([guard] if guard is not None else [])
-                        for pol in ent_policies:
-                            if transition.principal_param is None:
-                                pending.append(
-                                    (
-                                        SideCondition(
-                                            f"policy.{pol.name}",
-                                            z3.BoolVal(False),
-                                            f"{pol.name}: Db.where({operation.entity}) requires a principal parameter",
-                                            entity=operation.entity,
-                                        ),
-                                        scope,
-                                    )
-                                )
-                            else:
-                                actor_name, _actor_t = transition.principal_param
-                                p_names = dict(w_names)
-                                p_names["actor"] = cur_names[actor_name]
-                                p_names["row"] = rw_map
-                                pol_z3 = collect(
-                                    pol.expression,
-                                    guard=guard,
-                                    active_names=p_names,
-                                    active_types=w_types,
-                                    active_fields=w_fields,
-                                )
-                                pending.append(
-                                    (
-                                        SideCondition(
-                                            f"policy.{pol.name}",
-                                            pol_z3,
-                                            f"{pol.name} across Db.where({operation.entity})",
-                                            entity=operation.entity,
-                                        ),
-                                        scope,
-                                    )
-                                )
+                    )
                 elif isinstance(operation, LookupStatement):
                     key_val = collect(
                         operation.key,
@@ -1370,22 +1569,67 @@ def _verify_program_impl(
                 elif isinstance(operation, OutcomeStatement):
                     continue
                 elif isinstance(operation, ReturnStatement):
-                    _ = collect(
+                    val = collect(
                         operation.value,
-                        guard=guard,
+                        guard=eff_guard,
                         active_names=cur_names,
                         active_types=cur_types,
                         active_fields=cur_fields,
                     )
+                    opt_inner = _unwrap_optional(transition.return_type) if transition.is_query else None
+                    if opt_inner is not None:
+                        val = coerce_optional(val, opt_inner)
+                    if transition.is_query and transition.return_type:
+                        return_type = (
+                            transition.local_types[transition.query_page_binding]
+                            if transition.query_page_binding else transition.return_type
+                        )
+                        require_range(
+                            val,
+                            return_type,
+                            f"return value stays inside {return_type}",
+                            guard=eff_guard,
+                        )
+                        if (
+                            transition.return_type in refinements
+                            and refinements[transition.return_type].predicate is not None
+                        ):
+                            ref = refinements[transition.return_type]
+                            ref_z3 = z3_expr(ref.predicate, {"self": val}, {}, set(), {})
+                            pending.append(
+                                (
+                                    SideCondition(
+                                        "refinement",
+                                        ref_z3,
+                                        f"return value satisfies refinement {ref.name}",
+                                    ),
+                                    list(premises) + ([eff_guard] if eff_guard is not None else []),
+                                )
+                            )
+                        ret_cond = eff_guard if eff_guard is not None else z3.BoolVal(True)
+                        ret_state["value"] = (
+                            val
+                            if ret_state["value"] is None
+                            else ite_sym(ret_cond, val, ret_state["value"])
+                        )
+                        ret_state["has_returned"] = (
+                            z3.BoolVal(True)
+                            if eff_guard is None
+                            else z3.Or(ret_state["has_returned"], eff_guard)
+                        )
                 elif isinstance(operation, EnsureStatement):
                     cond_val = collect(
                         operation.condition,
-                        guard=guard,
+                        guard=eff_guard,
                         active_names=cur_names,
                         active_types=cur_types,
                         active_fields=cur_fields,
                     )
-                    gf = guard_f(cond_val)
+                    gf = (
+                        z3.Implies(eff_guard, cond_val)
+                        if eff_guard is not None
+                        else cond_val
+                    )
                     premises.append(gf)
                     tracked_premises.append((f"ensure:{operation.reject_code}", gf))
 
@@ -1399,6 +1643,7 @@ def _verify_program_impl(
                     entities=entities,
                     refinements=refinements,
                     adts=adts,
+                    type_args=getattr(transition, "param_type_args", {}).get(param_name),
                 )
                 names[param_name] = symbol
                 premises.extend(prems)
@@ -1409,7 +1654,7 @@ def _verify_program_impl(
             pre_names_snap: Dict[str, Any] = dict(names)
             read_lookups: List[Tuple[str, str]] = []
             for access in transition.reads:
-                if access.field == "__where__":
+                if access.field in {"__where__", "__aggregate__"}:
                     continue
                 read_lookups.append((access.binding, access.entity))
                 entity = entities[access.entity]
@@ -1423,6 +1668,7 @@ def _verify_program_impl(
                         entities=entities,
                         refinements=refinements,
                         adts=adts,
+                        type_args=declared.type_args,
                     )
                     fields[access.binding][declared.name] = symbol
                     premises.extend(prems)
@@ -1436,12 +1682,97 @@ def _verify_program_impl(
                     premises.append(inv_f)
                     tracked_premises.append((f"pre_invariant:{entity.name}.{invariant.name}", inv_f))
 
+            # PK -> Row functional congruence: two lookups of the same entity with equal primary
+            # keys must observe identical pre-state field values.
+            for i in range(len(read_lookups)):
+                b1, e1 = read_lookups[i]
+                if "id" not in pre_fields.get(b1, {}):
+                    continue
+                for j in range(i + 1, len(read_lookups)):
+                    b2, e2 = read_lookups[j]
+                    if e1 != e2 or "id" not in pre_fields.get(b2, {}):
+                        continue
+                    eq_fields = [
+                        _sym_equal(pre_fields[b1][fname], pre_fields[b2][fname])
+                        for fname in pre_fields[b1]
+                        if fname != "id" and fname in pre_fields[b2]
+                    ]
+                    if eq_fields:
+                        cong_f = z3.Implies(
+                            pre_fields[b1]["id"] == pre_fields[b2]["id"],
+                            z3.And(*eq_fields),
+                        )
+                        premises.append(cong_f)
+                        tracked_premises.append((f"pk_congruence:{b1}={b2}", cong_f))
+
+            seen_phantom_keys: set[Tuple[str, str, str]] = set()
+            for read_b, read_ent_name in read_lookups:
+                for rel in relations_by_entity.get(read_ent_name, []):
+                    if getattr(rel, "scope", None) is not None:
+                        continue
+                    for rb in rel.bindings:
+                        if rb.target_entity not in entities:
+                            continue
+                        if any(ce == rb.target_entity for _, ce in read_lookups):
+                            continue
+                        pkey = (read_b, rb.fk_field, rb.target_entity)
+                        if pkey in seen_phantom_keys:
+                            continue
+                        seen_phantom_keys.add(pkey)
+                        target_ent = entities[rb.target_entity]
+                        phantom_name = f"__fk_{read_b}_{rb.fk_field}"
+                        p_map: Dict[str, Any] = {}
+                        p_prems: List[z3.BoolRef] = []
+                        for declared in target_ent.fields:
+                            sym, _fr, fprems = symbolic_alloc(
+                                f"{phantom_name}_{declared.name}",
+                                declared.type_name,
+                                records=records,
+                                principals=principals,
+                                entities=entities,
+                                refinements=refinements,
+                                adts=adts,
+                                type_args=declared.type_args,
+                            )
+                            p_map[declared.name] = sym
+                            p_prems.extend(fprems)
+                        fk_val = pre_fields[read_b][rb.fk_field]
+                        if isinstance(fk_val, Z3Optional):
+                            fk_guard: Optional[z3.BoolRef] = fk_val.is_some
+                            fk_uuid = fk_val.value
+                        else:
+                            fk_guard = None
+                            fk_uuid = fk_val
+                        if "id" in p_map:
+                            p_prems.append(p_map["id"] == fk_uuid)
+                        for inv in target_ent.invariants:
+                            if getattr(inv, "scope", None) is not None:
+                                continue
+                            p_inv = z3_expr(
+                                inv.expression,
+                                {**names, **p_map, "row": p_map},
+                                {**pre_fields, "row": p_map},
+                                enum_values,
+                                fresh,
+                                side=None,
+                                forge_sigs=forge_sigs,
+                                records=records,
+                                adts=adts,
+                            )
+                            p_prems.append(p_inv)
+                        if fk_guard is not None:
+                            premises.extend(z3.Implies(fk_guard, p) for p in p_prems)
+                        else:
+                            premises.extend(p_prems)
+                        phantom_targets.append((phantom_name, rb.target_entity, fk_guard))
+                        phantom_fields[phantom_name] = p_map
+
             for read_b, read_ent_name in read_lookups:
                 for rel in relations_by_entity.get(read_ent_name, []):
                     if getattr(rel, "scope", None) is not None:
                         continue
                     cands_per_binding = [
-                        [c for c, ce in read_lookups if ce == rb.target_entity]
+                        _all_target_cands(rb.target_entity)
                         for rb in rel.bindings
                     ]
                     if not cands_per_binding or not all(cands_per_binding):
@@ -1449,23 +1780,27 @@ def _verify_program_impl(
                     for combo in itertools.product(*cands_per_binding):
                         id_matches: List[z3.BoolRef] = []
                         opt_guards: List[z3.BoolRef] = []
-                        for rb, cand in zip(rel.bindings, combo):
+                        bound_maps: Dict[str, Dict[str, Any]] = {}
+                        for rb, (_cname, cmap, cguard) in zip(rel.bindings, combo):
+                            if cguard is not None:
+                                opt_guards.append(cguard)
                             fk_val = pre_fields[read_b][rb.fk_field]
                             if isinstance(fk_val, Z3Optional):
                                 opt_guards.append(fk_val.is_some)
                                 fk_uuid = fk_val.value
                             else:
                                 fk_uuid = fk_val
-                            id_matches.append(fk_uuid == pre_fields[cand]["id"])
+                            id_matches.append(fk_uuid == cmap["id"])
+                            bound_maps[rb.fk_field] = cmap
                         rel_names = {
                             **names,
                             **pre_fields[read_b],
                             "row": pre_fields[read_b],
-                            **{rb.fk_field: pre_fields[c] for rb, c in zip(rel.bindings, combo)},
+                            **bound_maps,
                         }
                         rel_fields = {
                             **pre_fields,
-                            **{rb.fk_field: pre_fields[c] for rb, c in zip(rel.bindings, combo)},
+                            **bound_maps,
                         }
                         rel_pre_z3 = collect(
                             rel.expression,
@@ -1476,6 +1811,33 @@ def _verify_program_impl(
                         premises.append(z3.Implies(z3.And(*id_matches, *opt_guards), rel_pre_z3))
 
             exec_smt_block(transition.operations, names, live_types, fields, None)
+            if transition.is_query and ret_state["value"] is not None:
+                result = ret_state["value"]
+                if transition.query_page_binding:
+                    result = {"items": result}
+                names["result"] = result
+                live_types["result"] = transition.return_type
+                if isinstance(result, dict):
+                    fields["result"] = result
+
+            # Universal co-mutation non-aliasing premise: matches the emitted runtime's
+            # HTTP 409 ALIASED_ROW_MUTATION check across all same-entity lookup bindings.
+            for i in range(len(read_lookups)):
+                b1, e1 = read_lookups[i]
+                if b1 not in changed or "id" not in pre_fields.get(b1, {}):
+                    continue
+                for j in range(i + 1, len(read_lookups)):
+                    b2, e2 = read_lookups[j]
+                    if e1 != e2 or b2 not in changed or "id" not in pre_fields.get(b2, {}):
+                        continue
+                    w1 = z3.Or(*write_guards.get(b1, [z3.BoolVal(True)]))
+                    w2 = z3.Or(*write_guards.get(b2, [z3.BoolVal(True)]))
+                    distinct_f = z3.Implies(
+                        z3.And(w1, w2),
+                        pre_fields[b1]["id"] != pre_fields[b2]["id"],
+                    )
+                    premises.append(distinct_f)
+                    tracked_premises.append((f"distinct_mut:{b1}!={b2}", distinct_f))
 
             read_or_create = [(b, e, "read", None) for b, e in read_lookups]
             read_or_create.extend(
@@ -1505,16 +1867,20 @@ def _verify_program_impl(
                             )
                         )
                     else:
-                        actor_name, _actor_t = transition.principal_param
+                        actor_name, actor_t = transition.principal_param
                         p_names = dict(names)
                         p_names["actor"] = names[actor_name]
                         p_names["row"] = fields[binding_name]
+                        p_types = dict(live_types)
+                        p_types["actor"] = actor_t
+                        p_types["row"] = entity_name
+                        p_fields = {k: v for k, v in fields.items() if k not in ("row", "actor")}
                         pol_z3 = collect(
                             pol.expression,
                             guard=guard,
                             active_names=p_names,
-                            active_types=live_types,
-                            active_fields=fields,
+                            active_types=p_types,
+                            active_fields=p_fields,
                         )
                         pending.append(
                             (
@@ -1551,20 +1917,26 @@ def _verify_program_impl(
                             )
                         )
                     else:
-                        actor_name, _actor_t = transition.principal_param
+                        actor_name, actor_t = transition.principal_param
                         p_names = dict(names)
                         p_names["actor"] = names[actor_name]
                         p_names["row"] = fields[binding_name]
+                        p_types = dict(live_types)
+                        p_types["actor"] = actor_t
+                        p_types["row"] = entity_name
+                        p_fields = {k: v for k, v in fields.items() if k not in ("row", "actor")}
                         p_pre_names = dict(pre_names_snap)
                         p_pre_names["actor"] = names[actor_name]
                         p_pre_names["row"] = pre_fields[binding_name]
+                        p_pre_fields = {k: v for k, v in pre_fields.items() if k not in ("row", "actor")}
                         pol_z3 = collect(
                             pol.expression,
+                            guard=z3.Or(*write_guards[binding_name]),
                             active_names=p_names,
-                            active_types=live_types,
-                            active_fields=fields,
+                            active_types=p_types,
+                            active_fields=p_fields,
                             pre_names=p_pre_names,
-                            pre_fields=pre_fields,
+                            pre_fields=p_pre_fields,
                             allow_old=True,
                         )
                         pending.append(
@@ -1652,6 +2024,8 @@ def _verify_program_impl(
             entity = entities[transition.bindings[binding]]
             for invariant in entity.invariants:
                 sc = getattr(invariant, "scope", None)
+                if sc == "pairwise":
+                    continue
                 if sc == "create" and binding not in constructed:
                     continue
                 if sc == "update" and (binding not in changed or binding not in pre_fields):
@@ -1702,6 +2076,228 @@ def _verify_program_impl(
                         )
                     )
                     report.passed = False
+
+        # --- Pairwise Entity Invariants & Partial Unique Indexes -------------
+        def _pw_sym_eq(a: Any, b: Any) -> z3.BoolRef:
+            if isinstance(a, Z3Optional) and isinstance(b, Z3Optional):
+                return z3.And(a.is_some == b.is_some, z3.Implies(a.is_some, _pw_sym_eq(a.value, b.value)))
+            if isinstance(a, dict) and isinstance(b, dict):
+                common = set(a.keys()) & set(b.keys())
+                return z3.And(*[_pw_sym_eq(a[k], b[k]) for k in sorted(common)]) if common else z3.BoolVal(True)
+            if isinstance(a, Z3List) and isinstance(b, Z3List):
+                n = min(len(a.elements), len(b.elements))
+                return z3.And(
+                    a.length == b.length,
+                    *[z3.Implies(k < a.length, _pw_sym_eq(a.elements[k], b.elements[k])) for k in range(n)],
+                )
+            return a == b
+
+        def _pw_eval_inv(inv_expr: Any, va: str, vb: str, row_a: Dict[str, Any], row_b: Dict[str, Any]) -> z3.BoolRef:
+            p_names = dict(names)
+            p_names[va] = row_a
+            p_names[vb] = row_b
+            p_fields = dict(fields)
+            p_fields[va] = row_a
+            p_fields[vb] = row_b
+            return z3_expr(
+                inv_expr,
+                p_names,
+                p_fields,
+                enum_values,
+                fresh,
+                side=None,
+                forge_sigs=forge_sigs,
+                records=records,
+                adts=adts,
+            )
+
+        def _pw_eval_uq(uq_fields: List[str], uq_where: Any, row_a: Dict[str, Any], row_b: Dict[str, Any]) -> z3.BoolRef:
+            wa_names = {**names, **row_a, "row": row_a}
+            wb_names = {**names, **row_b, "row": row_b}
+            where_a = z3_expr(uq_where, wa_names, {**fields, "row": row_a}, enum_values, fresh, side=None, forge_sigs=forge_sigs, records=records, adts=adts)
+            where_b = z3_expr(uq_where, wb_names, {**fields, "row": row_b}, enum_values, fresh, side=None, forge_sigs=forge_sigs, records=records, adts=adts)
+            cols_eq = z3.And(*[_pw_sym_eq(row_a[fn], row_b[fn]) for fn in uq_fields])
+            return z3.Implies(z3.And(where_a, where_b), z3.Not(cols_eq))
+
+        for binding in sorted(changed | constructed):
+            entity = entities[transition.bindings[binding]]
+            pw_invs = [
+                inv
+                for inv in entity.invariants
+                if getattr(inv, "scope", None) == "pairwise" and getattr(inv, "pairwise_vars", None)
+            ]
+            partial_uqs = [
+                uq for uq in getattr(entity, "uniques", []) if getattr(uq, "where", None) is not None
+            ]
+            if not pw_invs and not partial_uqs:
+                continue
+            try:
+                sib_map: Dict[str, Any] = {}
+                sib_prems: List[z3.BoolRef] = []
+                for fld in entity.fields:
+                    sym, _fr, fprems = symbolic_alloc(
+                        f"sib_{binding}_{fld.name}",
+                        fld.type_name,
+                        records=records,
+                        principals=principals,
+                        entities=entities,
+                        refinements=refinements,
+                        adts=adts,
+                        type_args=fld.type_args,
+                    )
+                    sib_map[fld.name] = sym
+                    sib_prems.extend(fprems)
+                for inv in entity.invariants:
+                    if getattr(inv, "scope", None) is not None:
+                        continue
+                    sib_inv = z3_expr(
+                        inv.expression,
+                        {**names, **sib_map, "row": sib_map},
+                        {**fields, "row": sib_map},
+                        enum_values,
+                        fresh,
+                        side=None,
+                        forge_sigs=forge_sigs,
+                        records=records,
+                        adts=adts,
+                    )
+                    sib_prems.append(sib_inv)
+                sib_prems.extend(_pre_relations_for_row(entity.name, sib_map))
+                if "id" in sib_map:
+                    if binding in pre_fields and "id" in pre_fields[binding]:
+                        sib_prems.append(sib_map["id"] != pre_fields[binding]["id"])
+                        for inv in pw_invs:
+                            va, vb = inv.pairwise_vars
+                            sib_prems.append(_pw_eval_inv(inv.expression, va, vb, pre_fields[binding], sib_map))
+                            sib_prems.append(_pw_eval_inv(inv.expression, va, vb, sib_map, pre_fields[binding]))
+                        for uq in partial_uqs:
+                            sib_prems.append(_pw_eval_uq(uq.fields, uq.where, pre_fields[binding], sib_map))
+                    if "id" in fields[binding]:
+                        sib_prems.append(sib_map["id"] != fields[binding]["id"])
+                    for other_b, other_ent in read_lookups:
+                        if other_b == binding or other_ent != entity.name:
+                            continue
+                        if other_b in changed:
+                            sib_prems.append(sib_map["id"] != pre_fields[other_b]["id"])
+                        else:
+                            eq_fields = [_pw_sym_eq(sib_map[fn], pre_fields[other_b][fn]) for fn in sib_map if fn in pre_fields[other_b]]
+                            if eq_fields:
+                                sib_prems.append(z3.Implies(sib_map["id"] == pre_fields[other_b]["id"], z3.And(*eq_fields)))
+                for w_op, w_val, w_guard, w_names, _w_types, w_fields in executed_wheres:
+                    if w_op.entity != entity.name:
+                        continue
+                    pw_w_names = dict(w_names)
+                    pw_w_names[w_op.row_var] = sib_map
+                    pw_w_fields = dict(w_fields)
+                    pw_w_fields[w_op.row_var] = sib_map
+                    pred_on_sib = z3_expr(
+                        w_op.predicate,
+                        pw_w_names,
+                        pw_w_fields,
+                        enum_values,
+                        fresh,
+                        side=None,
+                        forge_sigs=forge_sigs,
+                        records=records,
+                        adts=adts,
+                    )
+                    elem_matches = [
+                        z3.And(
+                            k < w_val.length,
+                            *[_pw_sym_eq(sib_map[fn], w_val.elements[k][fn]) for fn in sib_map if isinstance(w_val.elements[k], dict) and fn in w_val.elements[k]],
+                        )
+                        for k in range(w_val.bound)
+                    ]
+                    in_returned = z3.Or(*elem_matches) if elem_matches else z3.BoolVal(False)
+                    guard_clause = w_guard if w_guard is not None else z3.BoolVal(True)
+                    sib_prems.append(
+                        z3.Implies(
+                            z3.And(guard_clause, w_val.length < w_op.limit, pred_on_sib),
+                            in_returned,
+                        )
+                    )
+                co_writes = [
+                    b2
+                    for b2 in sorted(changed | constructed)
+                    if b2 != binding and transition.bindings.get(b2) == entity.name
+                ]
+                all_prems = premises + sib_prems
+                for inv in pw_invs:
+                    va, vb = inv.pairwise_vars
+                    conj = [
+                        _pw_eval_inv(inv.expression, va, vb, fields[binding], sib_map),
+                        _pw_eval_inv(inv.expression, va, vb, sib_map, fields[binding]),
+                    ]
+                    for b2 in co_writes:
+                        cow_f = _pw_eval_inv(inv.expression, va, vb, fields[binding], fields[b2])
+                        if "id" in fields[binding] and "id" in fields[b2]:
+                            conj.append(z3.Implies(fields[binding]["id"] != fields[b2]["id"], cow_f))
+                        else:
+                            conj.append(cow_f)
+                    status, counterexample = _discharge(all_prems, z3.And(*conj))
+                    if status != "unsat":
+                        report.passed = False
+                    report.obligations.append(
+                        Obligation(
+                            contract=transition.contract,
+                            entity=entity.name,
+                            invariant=inv.name,
+                            formula=f"pairwise ({va}, {vb}): {expression_to_source(inv.expression)}",
+                            status=status,
+                            counterexample=counterexample,
+                            proof_tier=TIER_Z3_ORACLE,
+                        )
+                    )
+                for uq in partial_uqs:
+                    uq_name = f"unique_{'_'.join(uq.fields)}_where"
+                    conj = [_pw_eval_uq(uq.fields, uq.where, fields[binding], sib_map)]
+                    for b2 in co_writes:
+                        cow_f = _pw_eval_uq(uq.fields, uq.where, fields[binding], fields[b2])
+                        if "id" in fields[binding] and "id" in fields[b2]:
+                            conj.append(z3.Implies(fields[binding]["id"] != fields[b2]["id"], cow_f))
+                        else:
+                            conj.append(cow_f)
+                    status, counterexample = _discharge(all_prems, z3.And(*conj))
+                    if status != "unsat":
+                        report.passed = False
+                    report.obligations.append(
+                        Obligation(
+                            contract=transition.contract,
+                            entity=entity.name,
+                            invariant=uq_name,
+                            formula=f"unique ({', '.join(uq.fields)}) where {expression_to_source(uq.where)}",
+                            status=status,
+                            counterexample=counterexample,
+                            proof_tier=TIER_Z3_ORACLE,
+                        )
+                    )
+            except (
+                SymbolicUnsupported,
+                ValueError,
+                TypeError,
+                z3.Z3Exception,
+            ) as exc:
+                for inv in pw_invs:
+                    report.obligations.append(
+                        Obligation(
+                            contract=transition.contract,
+                            entity=entity.name,
+                            invariant=inv.name,
+                            formula=str(exc),
+                            status="unsupported",
+                        )
+                    )
+                for uq in partial_uqs:
+                    report.obligations.append(
+                        Obligation(
+                            contract=transition.contract,
+                            entity=entity.name,
+                            invariant=f"unique_{'_'.join(uq.fields)}_where",
+                            formula=str(exc),
+                            status="unsupported",
+                        )
+                    )
+                report.passed = False
 
         # --- Lifecycle Enum Transitions Proofs -------------------------------
         for binding in sorted(changed):
@@ -2134,7 +2730,9 @@ def _verify_program_impl(
                 fields[binding] = {}
                 for declared in entity_from.fields:
                     symbol, _free, prems = symbolic_alloc(
-                        f"{binding}_{declared.name}_pre", declared.type_name
+                        f"{binding}_{declared.name}_pre",
+                        declared.type_name,
+                        type_args=declared.type_args,
                     )
                     fields[binding][declared.name] = symbol
                     premises.extend(prems)
@@ -2239,6 +2837,7 @@ def _verify_program_impl(
     # Only obligations the checker can derive from the contract IR may carry a non-oracle
     # witness (E3 v2 source binding); the rest are reported as Z3 oracle proofs.
     bindable = derive_obligations(ir)[1] if ir is not None else set()
+    ir_digest = canonical_hash(ir) if ir is not None else None
     overflow_cache: Dict[str, Optional[Tuple[Dict[str, Any], List[str]]]] = {}
 
     def _ir_sec_ok(ob: Obligation, is_policy: bool) -> bool:
@@ -2271,7 +2870,10 @@ def _verify_program_impl(
                 witness = w_cand
             elif ob.entity == "arithmetic" and ob.invariant == "overflow":
                 if ob.contract not in overflow_cache:
-                    overflow_cache[ob.contract] = _ir_farkas_witness(ir, ob.contract, "arithmetic", "overflow")
+                    overflow_cache[ob.contract] = _ir_farkas_witness(
+                        ir, ob.contract, "arithmetic", "overflow",
+                        ir_digest=ir_digest, use_cache=use_cache, cache=cache,
+                    )
                 bound = overflow_cache[ob.contract]
                 if bound is not None:
                     ob.proof_tier = TIER_CERTIFICATE
@@ -2279,7 +2881,11 @@ def _verify_program_impl(
                 else:
                     ob.proof_tier = TIER_Z3_ORACLE
                     witness = {"kind": "z3_oracle"}
-            elif ob.entity != "arithmetic" and (bound := _ir_farkas_witness(ir, *ckey)) is not None:
+            elif ob.entity != "arithmetic" and (
+                bound := _ir_farkas_witness(
+                    ir, *ckey, ir_digest=ir_digest, use_cache=use_cache, cache=cache,
+                )
+            ) is not None:
                 ob.proof_tier = TIER_CERTIFICATE
                 witness, assumes = bound
             else:

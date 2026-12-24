@@ -1,0 +1,28 @@
+system VaultCore:
+  contract SweepExcess(request_id: UUID, actor: Operator, account_id: UUID, threshold: Int):
+    guarantee: ExactlyOnce, Atomic
+    idempotency: request_id
+    require actor.role == Supervisor || actor.role == Admin else "FORBIDDEN"
+    require threshold >= 0 && threshold <= 100000000 else "BAD_THRESHOLD"
+    acc = Db.get(Account, account_id) else "NOT_FOUND"
+    require acc.tenant_id == actor.tenant_id else "FORBIDDEN"
+    require acc.status != Frozen else "FROZEN"
+    require acc.status != Restricted || actor.role == Admin else "RESTRICTED_HOLD"
+    require acc.balance > threshold else "BELOW_THRESHOLD"
+    require (acc.balance - threshold) < 5000 || actor.role == Admin else "ADMIN_ONLY"
+    require threshold >= acc.reserve_floor else "BELOW_RESERVE_FLOOR"
+    require acc.daily_outflow + (acc.balance - threshold) <= acc.max_daily_outflow else "OUTFLOW_CAP_EXCEEDED"
+    acc.daily_outflow = acc.daily_outflow + (acc.balance - threshold)
+    acc.balance = threshold
+    Db.save(acc)
+
+  contract EmergencyDrain(request_id: UUID, actor: Operator, account_id: UUID):
+    guarantee: ExactlyOnce, Atomic
+    idempotency: request_id
+    require actor.role == Admin else "ADMIN_ONLY"
+    acc = Db.get(Account, account_id) else "NOT_FOUND"
+    require acc.tenant_id == actor.tenant_id else "FORBIDDEN"
+    require acc.status == Frozen else "NOT_FROZEN"
+    acc.balance = 0
+    acc.reserve_floor = 0
+    Db.save(acc)

@@ -64,10 +64,11 @@ def _is_annotation_compatible(
 
 
 PYTHON_BRIDGE_HELPER = '''
-import { spawnSync as _pyProbeSpawnSync } from "node:child_process";
+import { execFile as _pyProbeExecFile } from "node:child_process";
+import { promisify as _pyPromisify } from "node:util";
 
 const _PY_PERSISTENT_WORKER = [
-  "import importlib.util, json, sys",
+  "import importlib.util, json, os, sys",
   "_CACHE = {}",
   "sys.stdout.write(json.dumps({'ready': True}) + '\\\\n')",
   "sys.stdout.flush()",
@@ -85,41 +86,65 @@ const _PY_PERSISTENT_WORKER = [
   "            _spec.loader.exec_module(_mod)",
   "            _CACHE[_mp] = _mod",
   "        _fn = getattr(_mod, _req['fn'])",
-  "        _val = _fn(*_req.get('args', []))",
-  "        _out = json.dumps({'ok': True, 'value': _val})",
+  "        _env_name = 'SKYLANG_IDEMPOTENCY_KEY'",
+  "        _previous_key = os.environ.pop(_env_name, None)",
+  "        try:",
+  "            if 'idempotency_key' in _req:",
+  "                os.environ[_env_name] = _req['idempotency_key']",
+  "            _val = _fn(*_req.get('args', []))",
+  "        finally:",
+  "            os.environ.pop(_env_name, None)",
+  "            if _previous_key is not None:",
+  "                os.environ[_env_name] = _previous_key",
+  "        try:",
+  "            _out = json.dumps({'ok': True, 'value': _val}, allow_nan='idempotency_key' not in _req)",
+  "        except (TypeError, ValueError):",
+  "            if 'idempotency_key' not in _req:",
+  "                raise",
+  "            _out = json.dumps({'ok': False, 'code': 'FABRIC_RETURN_TYPE_MISMATCH'})",
   "    except Exception as _exc:",
   "        _out = json.dumps({'ok': False, 'error': str(_exc)})",
   "    sys.stdout.write(_out + '\\\\n')",
   "    sys.stdout.flush()",
 ].join("\\n");
 
-let _RESOLVED_PY_BIN: string | null = null;
-function _resolvePythonBin(): string {
-  if (_RESOLVED_PY_BIN) return _RESOLVED_PY_BIN;
+const _probePython = _pyPromisify(_pyProbeExecFile);
+let _RESOLVING_PY_BIN: Promise<string> | undefined;
+async function _resolvePythonBin(): Promise<string> {
   const candidates = process.env.SKYLANG_PYTHON_BIN
     ? [process.env.SKYLANG_PYTHON_BIN]
     : (process.platform === "win32" ? ["python", "python3"] : ["python3", "python"]);
   for (const bin of candidates) {
-    const probe = _pyProbeSpawnSync(bin, ["-c", "import sys"], { encoding: "utf8", timeout: 3000, windowsHide: true });
-    if (!probe.error && probe.status === 0) {
-      _RESOLVED_PY_BIN = bin;
+    try {
+      await _probePython(bin, ["-c", "import sys"], { timeout: 3000, windowsHide: true });
       return bin;
-    }
+    } catch {}
   }
   throw new HttpError(502, "FABRIC_RUNTIME_ERROR");
 }
 
-function _invokePythonFabric(modulePath: string, fnName: string, args: unknown[], timeoutMs: number, poolSize = 1, memoryMb = 256): any {
-  const bin = _resolvePythonBin();
+function _pythonFabricBin(): Promise<string> {
+  _RESOLVING_PY_BIN ??= _resolvePythonBin().catch((error) => {
+    _RESOLVING_PY_BIN = undefined;
+    throw error;
+  });
+  return _RESOLVING_PY_BIN;
+}
+
+function _invokePythonFabric(
+  modulePath: string, fnName: string, args: unknown[], timeoutMs: number, poolSize: number, memoryMb: number,
+  idempotencyKey: string | undefined, options: _FabricTransportOptions,
+): Promise<any> {
   return _invokePooledFabric(
-    "python:" + bin,
-    bin,
+    "python:" + options.name,
+    _pythonFabricBin,
     ["-u", "-c", _PY_PERSISTENT_WORKER],
-    { module_path: modulePath, fn: fnName, args },
+    { module_path: modulePath, fn: fnName, args, idempotency_key: idempotencyKey },
     timeoutMs,
     true,
     poolSize,
-    memoryMb
+    memoryMb,
+    options
   );
 }
 '''
@@ -215,7 +240,9 @@ class PythonFabricAdapter(FabricAdapter):
             sig._fabric_name = decl.name
             args_list = ", ".join(p.name for p in sig.params)
             invoke_expr = (
-                f"_invokePythonFabric(_fabric_{decl.name}_path, {json.dumps(sig.name)}, [{args_list}], {int(decl.timeout_ms)}, {int(getattr(decl, 'pool_size', 1))}, {int(getattr(decl, 'memory_mb', 256))})"
+                f"_invokePythonFabric(_fabric_{decl.name}_path, {json.dumps(sig.name)}, [{args_list}], "
+                f"$fabricCall?.timeoutMs ?? {decl.timeout_ms}, {decl.pool_size}, {decl.memory_mb}, "
+                f"$fabricCall?.idempotencyKey, _fabricOptions_{decl.name})"
             )
             lines.append(emit_ts_contract_wrapper(sig, invoke_expr, records, refinements))
         return "\n".join(lines)

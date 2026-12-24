@@ -21,6 +21,7 @@ impl Span {
 
 #[derive(Debug, Clone)]
 pub struct Program {
+    pub fabrics: Vec<String>,
     pub imports: Vec<(String, Span)>,
     pub systems: Vec<System>,
     /// Top-level `transition Name(from: A, to: B)` migrations (structure only; their
@@ -52,6 +53,9 @@ pub struct System {
     /// Read-only `query` names (bodies are verified only by the Python compiler).
     pub queries: Vec<String>,
     pub stores: Vec<Store>,
+    pub streams: Vec<Stream>,
+    pub stitches: Vec<Stitch>,
+    pub seams: Vec<Seam>,
     pub principals: Vec<Principal>,
     pub contracts: Vec<Contract>,
     pub workflows: Vec<String>,
@@ -172,6 +176,32 @@ pub struct Store {
 }
 
 #[derive(Debug, Clone)]
+pub struct Stream {
+    pub name: String,
+    pub kind: String,
+    pub payload: String,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct Stitch {
+    pub name: String,
+    pub items: Vec<(String, Vec<Param>)>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct Seam {
+    pub name: String,
+    pub params: Vec<Param>,
+    pub binds: Option<String>,
+    pub guarantees: Vec<String>,
+    pub has_on_stitch: bool,
+    pub has_on_run: bool,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
 pub struct Principal {
     pub name: String,
     pub fields: Vec<Field>,
@@ -237,6 +267,24 @@ pub enum Stmt {
         else_body: Vec<Stmt>,
         span: Span,
     },
+    For {
+        var: String,
+        iterable: Expr,
+        body: Vec<Stmt>,
+        span: Span,
+    },
+    While {
+        condition: Expr,
+        invariants: Vec<Expr>,
+        decreases: Vec<Expr>,
+        body: Vec<Stmt>,
+        span: Span,
+    },
+    Emit {
+        stream: String,
+        value: Expr,
+        span: Span,
+    },
     Save {
         bindings: Vec<String>,
         span: Span,
@@ -287,6 +335,25 @@ pub enum Expr {
     Unary(String, Box<Expr>),
     Binary(Box<Expr>, String, Box<Expr>),
     Call(String, Vec<Expr>),
+    IfExpr {
+        condition: Box<Expr>,
+        then_expr: Box<Expr>,
+        else_expr: Box<Expr>,
+    },
+    Index(Box<Expr>, Box<Expr>),
+    Quantifier {
+        kind: String,
+        collection: Box<Expr>,
+        var: String,
+        body: Box<Expr>,
+    },
+    Comprehension {
+        kind: String,
+        expr: Box<Expr>,
+        var: String,
+        collection: Box<Expr>,
+        filter: Option<Box<Expr>>,
+    },
 }
 
 impl Expr {
@@ -305,6 +372,20 @@ impl Expr {
                 let a: Vec<String> = args.iter().map(Expr::to_source).collect();
                 format!("{name}({})", a.join(", "))
             }
+            Expr::IfExpr { condition, then_expr, else_expr } => format!(
+                "(if {} then {} else {})",
+                condition.to_source(),
+                then_expr.to_source(),
+                else_expr.to_source()
+            ),
+            Expr::Index(arr, idx) => format!("{}[{}]", arr.to_source(), idx.to_source()),
+            Expr::Quantifier { kind, collection, var, body } => {
+                format!("{kind}({}, {var} => {})", collection.to_source(), body.to_source())
+            }
+            Expr::Comprehension { kind, expr, var, collection, filter } => match filter {
+                Some(flt) => format!("{kind}({} for {var} in {} if {})", expr.to_source(), collection.to_source(), flt.to_source()),
+                None => format!("{kind}({} for {var} in {})", expr.to_source(), collection.to_source()),
+            },
         }
     }
 }

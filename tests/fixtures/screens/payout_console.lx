@@ -1,0 +1,139 @@
+system Payouts {
+  entity Payout {
+    id: UUID
+    amount: Int
+    mode: Int
+    paid: Bool
+    available_funds: Int
+    invariant ValidAmount: amount >= 1 && amount <= 10000
+  }
+
+  store Db: Relational<Payout>
+
+  contract CreatePayout(amount: Int, mode: Int) {
+    guarantee: Atomic
+    onExecute {
+      ensure amount >= 1 && amount <= 10000 else reject("BAD_AMOUNT")
+      ensure mode > 0 else reject("BAD_MODE")
+      payout = Payout(id: UUID.generate(), amount: amount, mode: mode, paid: false, available_funds: 7500)
+      Db.save(payout)
+    }
+  }
+
+  contract PayPayout(payout: UUID, attempt: UUID) {
+    guarantee: Atomic
+    onExecute {
+      row = Db.get(Payout, payout) else reject("NOT_FOUND")
+      ensure !row.paid else reject("ALREADY_PAID")
+      ensure row.amount <= row.available_funds else reject("INSUFFICIENT_FUNDS")
+      ensure payout != attempt else reject("BAD_ATTEMPT")
+      row.paid = true
+      Db.save(row)
+    }
+  }
+
+  stitch PayoutConsoleUI {
+    OpenNew()
+    SelectVendor(mode: Int)
+    EnterAmount(cents: Int)
+    Next()
+    Cancel()
+    Create()
+    Pay(payout: UUID)
+    SwitchTenant(tenant: String)
+  }
+
+  screen PayoutConsole via PayoutConsoleUI {
+    state step: Enum(List, Vendor, Amount, Confirm) = List
+    state vendor_set: Bool = false
+    state mode: Int = 0
+    state amount: Int = 0
+    state creating: Bool = false
+    state paying: Bool = false
+    state pay_attempt: UUID = UUID.generate()
+    state tenant: String = ""
+    state error: String = ""
+
+    derive can_confirm: Bool = vendor_set && amount >= 1 && amount <= 10000
+    invariant ValidConfirmation: step == Confirm ==> vendor_set && amount >= 1 && amount <= 10000
+    invariant ValidVendor: vendor_set ==> mode > 0
+    invariant CreateInConfirmation: creating ==> step == Confirm
+
+    route step {
+      List => "#/payouts"
+      Vendor => "#/payouts/new/vendor"
+      Amount => "#/payouts/new/amount"
+      Confirm => "#/payouts/new/confirm"
+    }
+
+    on OpenNew() {
+      ensure step == List && !paying else reject("BUSY")
+      vendor_set = false
+      amount = 0
+      step = Vendor
+    }
+    on SelectVendor(selected) {
+      ensure step == Vendor && selected > 0 else reject("BAD_MODE")
+      mode = selected
+      vendor_set = true
+    }
+    on EnterAmount(cents) {
+      ensure step == Amount else reject("WRONG_STEP")
+      amount = cents
+    }
+    on Next() {
+      if step == Vendor {
+        ensure vendor_set else reject("MISSING_VENDOR")
+        step = Amount
+      } else {
+        ensure step == Amount && can_confirm else reject("BAD_AMOUNT")
+        step = Confirm
+      }
+    }
+    on Cancel() {
+      ensure !creating else reject("BUSY")
+      step = List
+    }
+    on Create() {
+      ensure step == Confirm && can_confirm && !creating else reject("NOT_READY")
+      creating = true
+      send CreatePayout(amount: amount, mode: mode)
+    }
+    on Pay(payout) {
+      ensure step == List && !paying else reject("BUSY")
+      pay_attempt = UUID.generate()
+      ensure payout != pay_attempt else reject("BAD_ATTEMPT")
+      paying = true
+      send PayPayout(payout: payout, attempt: pay_attempt)
+    }
+    on SwitchTenant(next_tenant) {
+      ensure !creating && !paying else reject("BUSY")
+      tenant = next_tenant
+      step = List
+      vendor_set = false
+      amount = 0
+      error = ""
+    }
+    on navigate(t) {
+      ensure !creating && !paying else reject("BUSY")
+      ensure t != Amount || vendor_set else reject("MISSING_VENDOR")
+      ensure t != Confirm || can_confirm else reject("NOT_READY")
+      step = t
+    }
+    on accept CreatePayout() {
+      creating = false
+      step = List
+    }
+    on reject CreatePayout(code) {
+      creating = false
+      error = code
+    }
+    on accept PayPayout() {
+      paying = false
+    }
+    on reject PayPayout(code) {
+      paying = false
+      error = code
+    }
+  }
+}

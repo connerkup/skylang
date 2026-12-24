@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from decimal import Decimal
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 
 @dataclass(frozen=True)
@@ -44,12 +44,14 @@ class Invariant:
     name: str
     expression: "Expression"
     scope: Optional[str] = None
+    pairwise_vars: Optional[Tuple[str, str]] = None
     span: Optional[SourceSpan] = _span_field()
 
 
 @dataclass
 class UniqueConstraint:
     fields: List[str] = field(default_factory=list)
+    where: Optional["Expression"] = None
     span: Optional[SourceSpan] = _span_field()
 
 
@@ -222,14 +224,31 @@ class MatchExpr:
 
 
 @dataclass(frozen=True)
+class IfExpr:
+    condition: "Expression"
+    then_expr: "Expression"
+    else_expr: "Expression"
+    span: Optional[SourceSpan] = _span_field()
+
+
+@dataclass(frozen=True)
 class ArrayAccess:
     array: "Expression"
     index: "Expression"
     span: Optional[SourceSpan] = _span_field()
 
 
+@dataclass(frozen=True)
+class QuantifierExpr:
+    kind: str  # "forall" | "exists" | "sum" | "count"
+    collection: "Expression"
+    var_name: str
+    body: "Expression"
+    span: Optional[SourceSpan] = _span_field()
+
+
 Expression = Union[
-    NameExpr, LiteralExpr, UnaryExpr, FieldExpr, BinaryExpr, CallExpr, PatchExpr, MatchExpr, ArrayAccess
+    NameExpr, LiteralExpr, UnaryExpr, FieldExpr, BinaryExpr, CallExpr, PatchExpr, MatchExpr, ArrayAccess, IfExpr, QuantifierExpr
 ]
 
 
@@ -337,7 +356,23 @@ class WhereStatement:
     entity: str
     row_var: str
     predicate: Expression
-    limit: int
+    limit: Optional[int]
+    span: Optional[SourceSpan] = _span_field()
+    includes: tuple[str, ...] = ()
+    order_by: tuple[tuple[str, str], ...] = ()
+
+
+@dataclass(frozen=True)
+class AggregateStatement:
+    binding: str
+    store: str
+    method: str
+    entity: str
+    row_var: str
+    predicate: Expression
+    field: Optional[str] = None
+    group_by: Optional[str] = None
+    limit: Optional[int] = None
     span: Optional[SourceSpan] = _span_field()
 
 
@@ -356,6 +391,7 @@ class OutcomeStatement:
 Statement = Union[
     LookupStatement,
     WhereStatement,
+    AggregateStatement,
     EnsureStatement,
     OutcomeStatement,
     AssignmentStatement,
@@ -500,6 +536,78 @@ class SeamIfStatement:
     span: Optional[SourceSpan] = _span_field()
 
 
+@dataclass
+class ScreenValue:
+    name: str
+    type_name: str
+    type_args: List[str]
+    expression: Expression
+    span: Optional[SourceSpan] = _span_field()
+    mirrors: Optional[Tuple[str, str]] = None
+    scoped: bool = False
+
+
+@dataclass
+class ScreenScope:
+    field: str
+    span: Optional[SourceSpan] = _span_field()
+
+
+@dataclass
+class ScreenCollection:
+    name: str
+    item_type: str
+    span: Optional[SourceSpan] = _span_field()
+
+
+@dataclass
+class ScreenRoute:
+    field: str
+    arms: List[Tuple[str, str]]
+    span: Optional[SourceSpan] = _span_field()
+
+
+@dataclass
+class ScreenSend:
+    target: str
+    args: List[Tuple[str, Expression]]
+    span: Optional[SourceSpan] = _span_field()
+
+
+@dataclass
+class ScreenIf:
+    condition: Expression
+    then_body: List["ScreenStatement"]
+    else_body: List["ScreenStatement"]
+    span: Optional[SourceSpan] = _span_field()
+
+
+ScreenStatement = Union[SeamAssignStatement, SeamEnsureStatement, ScreenIf, ScreenSend]
+
+
+@dataclass
+class ScreenHandler:
+    kind: str
+    name: str
+    params: List[str]
+    body: List[ScreenStatement]
+    span: Optional[SourceSpan] = _span_field()
+
+
+@dataclass
+class ScreenDecl:
+    name: str
+    stitch: str
+    state: List[ScreenValue] = field(default_factory=list)
+    derives: List[ScreenValue] = field(default_factory=list)
+    invariants: List[Invariant] = field(default_factory=list)
+    routes: List[ScreenRoute] = field(default_factory=list)
+    handlers: List[ScreenHandler] = field(default_factory=list)
+    span: Optional[SourceSpan] = _span_field()
+    scopes: List[ScreenScope] = field(default_factory=list)
+    collections: List[ScreenCollection] = field(default_factory=list)
+
+
 @dataclass(frozen=True)
 class SeamMatchArm:
     pattern_kind: str  # "ctor" | "wildcard" | "bare"
@@ -582,6 +690,8 @@ class ForgeFnSig:
     ensures: List[Expression] = field(default_factory=list)
     is_unbounded: bool = False
     span: Optional[SourceSpan] = _span_field()
+    is_effect: bool = False
+    return_type_args: List[str] = field(default_factory=list, compare=False, repr=False)
 
 
 @dataclass
@@ -605,6 +715,10 @@ class FabricDecl:
     functions: List[ForgeFnSig] = field(default_factory=list)
     span: Optional[SourceSpan] = _span_field()
     resolved_meta: Any = field(default=None, compare=False, hash=False, repr=False)
+    # Bridge settings are excluded from the verification cache key.
+    max_payload_kb: int = field(default=1024, compare=False)
+    breaker_failures: int = field(default=5, compare=False)
+    breaker_cooldown_ms: int = field(default=10000, compare=False)
 
 
 @dataclass
@@ -669,10 +783,24 @@ class WorkflowStep:
 
 
 @dataclass
+class WorkflowCallStep:
+    name: str
+    function: str
+    args: List[Tuple[str, Expression]]
+    result: Optional[str] = None
+    retries: int = 0
+    timeout_ms: Optional[int] = None
+    compensate_contract: Optional[str] = None
+    compensate_args: Dict[str, Expression] = field(default_factory=dict)
+    span: Optional[SourceSpan] = _span_field()
+    resolved_sig: Optional[ForgeFnSig] = field(default=None, compare=False, repr=False)
+
+
+@dataclass
 class WorkflowDecl:
     name: str
     params: List[Param] = field(default_factory=list)
-    steps: List[WorkflowStep] = field(default_factory=list)
+    steps: List[Union[WorkflowStep, WorkflowCallStep]] = field(default_factory=list)
     span: Optional[SourceSpan] = _span_field()
 
 
@@ -681,6 +809,7 @@ class QueryDecl:
     name: str
     params: List[Param] = field(default_factory=list)
     return_type: str = "Int"
+    ensures: List["Expression"] = field(default_factory=list)
     body: List[Statement] = field(default_factory=list)
     span: Optional[SourceSpan] = _span_field()
 
@@ -713,6 +842,7 @@ class System:
     collapses: List[CollapseDecl] = field(default_factory=list)
     queries: List[QueryDecl] = field(default_factory=list)
     span: Optional[SourceSpan] = _span_field()
+    screens: List[ScreenDecl] = field(default_factory=list)
 
 
 @dataclass(frozen=True)

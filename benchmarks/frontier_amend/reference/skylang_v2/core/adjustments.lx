@@ -1,0 +1,34 @@
+system ClearLedger:
+  contract FeeAdjustment(request_id: UUID, actor: Operator, account_id: UUID, fee: Int):
+    guarantee: ExactlyOnce, Atomic
+    idempotency: request_id
+    require actor.role == Supervisor || actor.role == Admin else "FORBIDDEN"
+    require fee >= 1 && fee <= 100000000 else "BAD_FEE"
+    acc = Db.get(Account, account_id) else "NOT_FOUND"
+    require acc.tenant_id == actor.tenant_id else "FORBIDDEN"
+    require acc.status != Frozen else "FROZEN"
+    require acc.status != Restricted || actor.role == Admin else "RESTRICTED_HOLD"
+    require fee < 5000 || actor.role == Admin else "ADMIN_ONLY"
+    require acc.balance - fee >= acc.reserve_floor else "BELOW_RESERVE_FLOOR"
+    require acc.daily_outflow + fee + acc.escrow_locked <= acc.max_daily_outflow else "EXPOSURE_CAP_EXCEEDED"
+    acc.balance = acc.balance - fee
+    acc.daily_outflow = acc.daily_outflow + fee
+    Db.save(acc)
+
+  contract ManualCorrection(request_id: UUID, actor: Operator, account_id: UUID, is_credit: Bool, amount: Int):
+    guarantee: ExactlyOnce, Atomic
+    idempotency: request_id
+    require actor.role == Admin else "ADMIN_ONLY"
+    require amount >= 1 && amount <= 100000000 else "BAD_AMOUNT"
+    acc = Db.get(Account, account_id) else "NOT_FOUND"
+    require acc.tenant_id == actor.tenant_id else "FORBIDDEN"
+    require acc.status != Frozen else "FROZEN"
+    if is_credit:
+      require acc.balance + amount <= 100000000 else "EXCEEDS_CEILING"
+      acc.balance = acc.balance + amount
+    else:
+      require acc.balance - amount >= acc.reserve_floor else "BELOW_RESERVE_FLOOR"
+      require acc.daily_outflow + amount + acc.escrow_locked <= acc.max_daily_outflow else "EXPOSURE_CAP_EXCEEDED"
+      acc.balance = acc.balance - amount
+      acc.daily_outflow = acc.daily_outflow + amount
+    Db.save(acc)

@@ -70,17 +70,30 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
 
+      - name: Set up Rust for the native screen check
+        uses: dtolnay/rust-toolchain@stable
+
       - name: Fast Plane B, Z3, WorldDiff, Golden Medusa, Clay/Z, Honesty & Showcase suite
         run: |
           pytest -q \
             tests/test_grammar_parser.py \
+            tests/test_spec_operators.py \
+            tests/test_quantifiers_and_indexing.py \
+            tests/test_pairwise_and_partial_unique.py \
+            tests/test_verified_queries.py \
+            tests/test_query_joins.py \
+            tests/test_query_pagination.py \
+            tests/test_query_aggregates.py \
             tests/test_craftsman_ergonomics.py \
+            tests/test_diagnostic_hints.py \
             tests/test_transition_verification.py \
+            tests/test_multirow_aliasing_and_distinct.py \
             tests/test_numeric_tower.py \
             tests/test_semantic_integrity.py \
             tests/test_smt_verifier.py \
             tests/test_logical_worlds.py \
             tests/test_worlddiff_corpus.py \
+            tests/test_git_merge_driver.py \
             tests/test_proof_potent_emit_v1.py \
             tests/test_proof_potent_emit_v2.py \
             tests/test_boundary_resolution.py \
@@ -102,7 +115,13 @@ jobs:
             tests/test_dof_vacuity_and_refinements.py \
             tests/test_dof_collapse_and_refinement.py \
             tests/test_polyglot_fabrics.py \
+            tests/test_fabric_effects.py \
             tests/test_live_seams_and_stitches.py \
+            tests/test_screen_decl.py \
+            tests/test_screen_mirrors.py \
+            tests/test_screen_scope_and_collections.py \
+            tests/test_screen_verifier.py \
+            tests/test_check_ui.py \
             tests/test_pythonic_loom_and_adts.py \
             tests/test_v06_wasm_workflows_ui.py \
             tests/test_v07_polyglot_fabrics.py \
@@ -143,6 +162,7 @@ jobs:
             tests/test_v10_deep_e3_certificates.py \
             tests/test_v10_deterministic_collapse.py \
             tests/test_v10_lsp_server.py \
+            tests/test_agent_repair_and_mcp.py \
             tests/test_v13_e3_equality_goal.py
 
       - name: Build Python sdist and wheel
@@ -194,7 +214,8 @@ jobs:
 
       - name: TypeScript compiler checks, Studio API & transactional Node runtime tests
         run: |
-          pytest -v tests/test_typescript_typecheck.py tests/test_behavioral_execution.py tests/test_envelope.py tests/test_forge_wasm_joint.py tests/test_forge_turing_wasm.py tests/test_composite_wasm_abi.py tests/test_build_server_sdk.py tests/test_relational_auth_core.py tests/test_grid_control_tower.py tests/test_studio_server.py tests/test_polyglot_fabrics.py tests/test_live_seams_and_stitches.py tests/test_pythonic_loom_and_adts.py tests/test_v06_wasm_workflows_ui.py tests/test_v07_polyglot_fabrics.py tests/test_v07_multiworld_dof_outcomes.py tests/test_v08_durable_workflows.py tests/test_v08_pythonic_loops_and_reactive_ui.py tests/test_v10_production_fabrics.py tests/test_v10_scalable_runtime.py tests/test_v10_conformance_and_adversarial.py tests/test_emitter_security_and_idempotency.py
+          pytest -v tests/test_screen_emitter.py tests/test_screen_conformance.py
+          pytest -v tests/test_typescript_typecheck.py tests/test_behavioral_execution.py tests/test_envelope.py tests/test_forge_wasm_joint.py tests/test_forge_turing_wasm.py tests/test_composite_wasm_abi.py tests/test_build_server_sdk.py tests/test_relational_auth_core.py tests/test_grid_control_tower.py tests/test_studio_server.py tests/test_polyglot_fabrics.py tests/test_live_seams_and_stitches.py tests/test_pythonic_loom_and_adts.py tests/test_v06_wasm_workflows_ui.py tests/test_v07_polyglot_fabrics.py tests/test_v07_multiworld_dof_outcomes.py tests/test_v08_durable_workflows.py tests/test_v08_pythonic_loops_and_reactive_ui.py tests/test_v10_production_fabrics.py tests/test_fabric_async_bridge.py tests/test_fabric_hardening.py tests/test_fabric_scaffold.py tests/test_typescript_fabric.py tests/test_v10_scalable_runtime.py tests/test_v10_conformance_and_adversarial.py tests/test_emitter_security_and_idempotency.py
 
   postgres-integration:
     name: Live PostgreSQL 16 Integration & Verified Migrations
@@ -229,7 +250,9 @@ jobs:
         with:
           node-version: "20"
           cache: npm
-          cache-dependency-path: tooling/tscheck/package-lock.json
+          cache-dependency-path: |
+            tooling/tscheck/package-lock.json
+            benchmarks/uiverify/package-lock.json
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -239,16 +262,17 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[dev]" -r benchmarks/agent_invariants/starters/python/requirements.txt
           sudo apt-get update
-          sudo apt-get install -y postgresql-client-16
+          sudo apt-get install -y postgresql-16 postgresql-client-16
           npm --prefix tooling/tscheck ci
+          npm --prefix benchmarks/uiverify ci
 
       - name: Execute emitted artifacts & SQL migrations against PostgreSQL 16
         env:
           LX_DATABASE_URL: postgresql://lx:lx@127.0.0.1:5432/lx
         run: |
-          pytest -v tests/test_postgres_integration.py tests/test_postgres_laser_forge.py tests/test_postgres_grid_control_tower.py tests/test_postgres_build.py tests/test_v08_durable_workflows.py tests/test_v10_scalable_runtime.py tests/test_emitter_security_and_idempotency.py
+          pytest -v tests/test_postgres_integration.py tests/test_postgres_laser_forge.py tests/test_postgres_grid_control_tower.py tests/test_postgres_build.py tests/test_postgres_query_joins.py tests/test_postgres_query_pagination.py tests/test_postgres_query_aggregates.py tests/test_v08_durable_workflows.py tests/test_workflow_fabric_calls.py tests/test_v10_scalable_runtime.py tests/test_emitter_security_and_idempotency.py
 
-      - name: Verify Stage 0 baselines and scripted Stage 1 trials on PostgreSQL 16
+      - name: Verify Stage 0 and zero-spend Stage 1 trials on PostgreSQL 16
         env:
           LX_DATABASE_URL: postgresql://lx:lx@127.0.0.1:5432/lx
           SKYLANG_STAGE0_CARGO_TARGET_DIR: ${{ runner.temp }}/stage0-rust
@@ -256,4 +280,4 @@ jobs:
         run: |
           export PATH="/usr/lib/postgresql/16/bin:$PATH"
           cargo build --release --workspace --manifest-path rust/Cargo.toml
-          pytest -v -W error tests/test_benchmark_stage0.py tests/test_benchmark_stage1_harness.py
+          pytest -v -W error tests/test_benchmark_stage0.py tests/test_benchmark_stage1_harness.py tests/test_benchmark_stage1_host_cli.py tests/test_allocverify_stage0.py tests/test_payoutrail_stage0.py tests/test_uiverify_stage0.py tests/test_uiverify_stage1.py

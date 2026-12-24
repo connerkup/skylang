@@ -1,0 +1,3 @@
+// TODO: implement SubmitBatch, CompleteBatch, PreemptBatch in system AllocVerify
+system AllocVerify {
+}

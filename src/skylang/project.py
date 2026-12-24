@@ -237,6 +237,7 @@ def _merge_systems(target: System, addition: System, rel_file: str, origin_file:
     for stc in addition.stitches:
         _claim("stitch", stc.name)
         target.stitches.append(stc)
+    target.screens.extend(addition.screens)
     for sm in addition.seams:
         _claim("seam", sm.name)
         target.seams.append(sm)
@@ -259,9 +260,16 @@ def _merge_systems(target: System, addition: System, rel_file: str, origin_file:
         target.fabric_decls.append(fd)
 
 
-def load_project(project_or_file: Path | str) -> LoadedProject:
+def load_project(
+    project_or_file: Path | str,
+    *,
+    overrides: Optional[Dict[Path, str]] = None,
+) -> LoadedProject:
     entry = resolve_entry_path(project_or_file)
     project_dir = entry.parent
+    override_map: Dict[Path, str] = {
+        Path(k).resolve(): v for k, v in (overrides or {}).items()
+    }
     visited: set[Path] = set()
     visiting: List[Path] = []
     ordered_modules: List[Tuple[Path, str, Program]] = []
@@ -273,10 +281,13 @@ def load_project(project_or_file: Path | str) -> LoadedProject:
             raise ProjectError(f"cyclic .lx import detected: {cycle}", code="LXP001")
         if resolved in visited:
             return
-        if not resolved.is_file():
-            raise ProjectError(f"imported module not found: {path}", code="LXP001")
+        if resolved in override_map:
+            raw = override_map[resolved]
+        else:
+            if not resolved.is_file():
+                raise ProjectError(f"imported module not found: {path}", code="LXP001")
+            raw = resolved.read_text(encoding="utf-8")
         visiting.append(resolved)
-        raw = resolved.read_text(encoding="utf-8")
         prog = parse_source(raw)
         for imp in prog.imports:
             imp_path = (resolved.parent / imp).resolve()
@@ -359,9 +370,10 @@ def compile_project(
     use_cache: bool = True,
     no_z3: bool = False,
     require_e3: bool = False,
+    overrides: Optional[Dict[Path, str]] = None,
 ) -> Tuple[CompileResult, Optional[LoadedProject]]:
     try:
-        loaded = load_project(project_or_file)
+        loaded = load_project(project_or_file, overrides=overrides)
     except ParseError as exc:
         return (
             _halted_result(diagnostics=[exc.as_dict()], notes="project parse halted"),

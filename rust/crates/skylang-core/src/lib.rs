@@ -45,6 +45,52 @@ system WalletApp:
     }
 
     #[test]
+    fn fabric_hardening_options_are_recognized() {
+        let src = r#"
+system Shop {
+  fabric Worker (python) from "worker.py" max_payload_kb 64 breaker_failures 3 breaker_cooldown_ms 500 {
+    fn run(x: Int) -> Int
+  }
+}
+"#;
+        let program = parse_source(src).expect("should parse fabric runtime options");
+        assert_eq!(program.systems[0].fabrics[0].1, "worker.py");
+        let invalid = src.replace("max_payload_kb", "max_payload");
+        let error = parse_source(&invalid).unwrap_err();
+        assert_eq!(error.code, "LXF001");
+        assert!(error.message.starts_with("unknown fabric option 'max_payload'; hint: "));
+    }
+
+    #[test]
+    fn effect_fabric_call_never_passes_native_verification() {
+        let src = r#"
+system Shop {
+  entity Order {
+    id: UUID
+    total: Int
+  }
+  store Db: Relational<Order>
+  fabric Payments (python) from "payments.py" {
+    effect fn charge(amount: Int) -> Int
+  }
+  contract Place(id: UUID, amount: Int) {
+    guarantee: Atomic
+    onExecute {
+      o = Order(id: id, total: Payments.charge(amount))
+      Db.save(o)
+    }
+  }
+}
+"#;
+        let prog = parse_source(src).expect("effect signatures should parse");
+        assert_eq!(prog.systems[0].functions[0].name, "Payments.charge");
+        let rep = verify_program_constructive(&prog);
+        assert!(!rep.passed && rep.halted);
+        assert!(rep.proof_certificate.is_none());
+        assert!(rep.diagnostics.iter().any(|d| d.code == "LXE303" && d.message.contains("`effect`")));
+    }
+
+    #[test]
     fn native_e3_catches_underflow() {
         let src = r#"
 system WalletApp {
@@ -72,14 +118,42 @@ system WalletApp {
         assert!(rep.halted);
     }
 
+    #[test]
+    fn parses_workflow_fabric_call_steps() {
+        for src in [
+            r#"system Shop {
+  workflow Fulfil(orderId: UUID) {
+    charge: call Payments.charge(orderId: orderId) -> receipt retries 3 timeout 10000
+    confirm: invoke Confirm(orderId: receipt.id)
+  }
+  entity Order { id: UUID }
+}"#,
+            r#"system Shop:
+  workflow Fulfil(orderId: UUID):
+    charge: call Payments.charge(orderId: orderId) -> receipt retries 3 timeout 10000
+    confirm: invoke Confirm(orderId: receipt.id)
+  entity Order:
+    id: UUID
+"#,
+        ] {
+            let program = parse_source(src).expect("should parse workflow call syntax");
+            let system = &program.systems[0];
+            assert_eq!(system.workflows, vec!["Fulfil".to_string()]);
+            assert_eq!(system.entities.len(), 1);
+        }
+    }
+
     // v1.3-1b: unknown declarations must not close the enclosing block or pass silently.
     #[test]
     fn unsupported_indent_members_fail_closed_without_swallowing_the_system() {
         let src = r#"
 system Shop:
   dof: 1
-  seam Pricing(amount: Quantity):
+  mystery Widget:
     binds: Quote
+
+  seam Pricing(amount: Quantity):
+    binds: Feeds
     guarantee: Idempotent
 
   stitch Feeds:
@@ -100,22 +174,23 @@ system Shop:
         let sys = &prog.systems[0];
         assert_eq!(sys.entities.len(), 1, "entity after unknown members must still be parsed");
         assert_eq!(sys.stores.len(), 1);
+        assert_eq!(sys.stitches.len(), 1);
+        assert_eq!(sys.seams.len(), 1);
         assert_eq!(sys.workflows, vec!["Fulfil".to_string()]);
         let kinds: Vec<&str> = prog.unsupported.iter().map(|u| u.construct.as_str()).collect();
         assert_eq!(
             kinds,
             vec![
-                "system member `seam` is outside the native (Rust/Wasm) subset",
-                "system member `stitch` is outside the native (Rust/Wasm) subset",
+                "system member `mystery` is outside the native (Rust/Wasm) subset",
+                "seam `Pricing` is verified only by the Python compiler",
             ]
         );
-        assert_eq!(prog.unsupported[1].span.line, 8);
 
         let rep = verify_program_constructive(&prog);
         assert!(!rep.passed && rep.halted);
         assert!(rep.proof_certificate.is_none());
-        assert!(rep.diagnostics.iter().all(|d| d.code == "LXE303"));
-        assert_eq!(rep.diagnostics.len(), 2);
+        assert!(rep.diagnostics.iter().any(|d| d.code == "LXE303"));
+        assert!(rep.obligations.iter().any(|o| o.invariant == "e3.external_boundary"));
     }
 
     #[test]
@@ -136,16 +211,95 @@ fabrics {
 "#;
         let prog = parse_source(src).expect("should parse");
         assert_eq!(prog.systems[0].entities.len(), 1);
+        assert_eq!(prog.systems[0].streams.len(), 1);
         let kinds: Vec<&str> = prog.unsupported.iter().map(|u| u.construct.as_str()).collect();
         assert_eq!(
             kinds,
-            vec![
-                "system member `stream` is outside the native (Rust/Wasm) subset",
-                "top-level `fabrics` is outside the native (Rust/Wasm) subset",
-            ]
+            vec!["top-level `fabrics` is outside the native (Rust/Wasm) subset"]
         );
         let rep = verify_program_constructive(&prog);
         assert!(!rep.passed);
+        assert!(rep.diagnostics.iter().any(|d| d.code == "LXR002" && d.message.contains("Outbox")));
+    }
+
+    #[test]
+    fn stream_stitch_and_top_level_fabrics_verify_cleanly() {
+        let src = r#"
+fabrics TypeScript
+system Shop {
+  entity Order {
+    id: UUID
+    units: Int
+    invariant pos: units >= 0
+  }
+  store Db: Relational<Order>
+  stream Events: EventQueue<Order>
+  stitch OrderEvents {
+    Created(id: UUID)
+  }
+}
+"#;
+        let prog = parse_source(src).expect("parse");
+        assert_eq!(prog.fabrics, vec!["TypeScript".to_string()]);
+        assert_eq!(prog.systems[0].streams.len(), 1);
+        assert_eq!(prog.systems[0].stitches.len(), 1);
+        assert!(prog.unsupported.is_empty(), "{:?}", prog.unsupported);
+        let rep = verify_program_constructive(&prog);
+        assert!(rep.passed, "{:?}", rep.diagnostics);
+
+        let bad_payload = src.replace("EventQueue<Order>", "EventQueue<Missing>");
+        let bad_rep = verify_program_constructive(&parse_source(&bad_payload).expect("parse"));
+        assert!(!bad_rep.passed);
+        assert!(bad_rep.diagnostics.iter().any(|d| d.code == "LXR001" && d.message.contains("Missing")));
+
+        let bad_seam = src.replace("  }\n}", "  }\n  seam Ingress() binds Ghost { onRun { x = 1 } }\n}");
+        let bad_seam_rep = verify_program_constructive(&parse_source(&bad_seam).expect("parse"));
+        assert!(!bad_seam_rep.passed);
+        assert!(bad_seam_rep.diagnostics.iter().any(|d| d.code == "LXR001" && d.message.contains("Ghost")));
+    }
+
+    #[test]
+    fn loops_comprehensions_and_wave_expressions_parse_and_fail_closed() {
+        let src = r#"
+system Sched {
+  record Item { qty: Int }
+  entity Slot {
+    id: UUID
+    startSlot: Int
+    endSlot: Int
+    invariant no_overlap pairwise (a, b): a.endSlot <= b.startSlot || b.endSlot <= a.startSlot
+    invariant valid: (startSlot >= 0) ==> (endSlot >= startSlot)
+  }
+  store Db: Relational<Slot>
+  contract Batch(id: UUID, items: List<Item, 4>, a: Int, b: Int) {
+    guarantee: Atomic
+    onExecute {
+      ensure b > 0 && a % b == 0 else reject("DIV")
+      let bonus: Int = if a > 0 then 1 else 0
+      let first: Int = items[0].qty
+      ensure forall(items, it => it.qty >= 0) else reject("NEG")
+      ensure exists(items, it => it.qty > 0) else reject("ZERO")
+      let total: Int = sum(it.qty for it in items if it.qty > 0)
+      let cnt: Int = count(it for it in items if it.qty > 0)
+      rows = Db.where(Slot, r => r.startSlot >= 0, limit: 8)
+      let rem: Int = 3
+      while rem > 0 invariant rem >= 0 decreases rem {
+        set rem = rem - 1
+      }
+      for it in items {
+        set rem = rem + 0
+      }
+      s = Slot(id: id, startSlot: bonus, endSlot: first + total + cnt + rem)
+      Db.save(s)
+    }
+  }
+}
+"#;
+        let prog = parse_source(src).expect("parse");
+        let rep = verify_program_constructive(&prog);
+        assert!(!rep.passed && rep.halted);
+        assert!(rep.diagnostics.iter().any(|d| d.code == "LXE303" && d.message.contains("pairwise")));
+        assert!(rep.diagnostics.iter().any(|d| d.code == "LXE301"));
     }
 
     // v1.3-3: declarations. Type-only declarations are modelled and do not block a pass;
@@ -210,18 +364,33 @@ system Shop:
 
   entity Order:
     id: UUID
+    owner: ref<User>
     status: Enum(Open, Shipped, Closed)
     transitions status:
       Open -> Shipped | Closed
       Shipped -> Closed
     invariant ok: true
 
-  store Db: Relational<Order>
+  entity User:
+    id: UUID
+
+  store Db: Relational<Order, User>
   policy owner_only on Order.status: actor.id == row.id
   relation same_org on Order(id -> Order):
     row.id == id.id
-  query Open(limit: Int) -> List<Order, 16>:
-    return Db.where(Order, status == Open, limit: 16)
+  query Open() -> Page<Order, 16>:
+    rows = Db.where(Order, row => row.status == Open, order_by: [id desc], include: [owner])
+    return rows
+  query Count() -> Int {
+    total = Db.count(Order, row => row.status == Open)
+    return total
+  }
+  query Amounts() -> List<Totals, 3>:
+    total = Db.sum(Order, row => row.total, row => row.status == Open)
+    low = Db.min(Order, row => row.total, row => row.status == Open)
+    high = Db.max(Order, row => row.total, row => row.status == Open)
+    groups = Db.group(Order, row => row.status == Open, by: row.owner, limit: 3, count: true, sum: row.total)
+    return groups
 
 transition V1toV2(from: Shop, to: Shop):
   onMigrate:
@@ -233,7 +402,7 @@ transition V1toV2(from: Shop, to: Shop):
         assert_eq!(sys.refinements[0].name, "Pct");
         assert_eq!(sys.adts[0].variants.len(), 2);
         assert_eq!(sys.defs[0].name, "fee");
-        assert_eq!(sys.entities.len(), 1, "indented members must not swallow the system");
+        assert_eq!(sys.entities.len(), 2, "indented members must not swallow the system");
         let st = &sys.entities[0].transitions[0];
         assert_eq!(st.field, "status");
         assert_eq!(
@@ -245,7 +414,7 @@ transition V1toV2(from: Shop, to: Shop):
         );
         assert_eq!(sys.policies[0].field.as_deref(), Some("status"));
         assert_eq!(sys.relations[0].bindings, vec![("id".to_string(), "Order".to_string())]);
-        assert_eq!(sys.queries, vec!["Open".to_string()]);
+        assert_eq!(sys.queries, vec!["Open", "Count", "Amounts"]);
         assert_eq!(prog.transitions, vec!["V1toV2".to_string()]);
 
         let kinds: Vec<&str> = prog.unsupported.iter().map(|u| u.construct.as_str()).collect();
@@ -254,12 +423,14 @@ transition V1toV2(from: Shop, to: Shop):
             vec![
                 "relation `same_org` is verified only by the Python compiler",
                 "query `Open` is verified only by the Python compiler",
+                "query `Count` is verified only by the Python compiler",
+                "query `Amounts` is verified only by the Python compiler",
                 "migration `transition V1toV2` is verified only by the Python compiler",
             ]
         );
         let rep = verify_program_constructive(&prog);
         assert!(!rep.passed && rep.halted);
-        assert_eq!(rep.diagnostics.len(), 3);
+        assert_eq!(rep.diagnostics.len(), 5);
         assert!(rep.diagnostics.iter().all(|d| d.code == "LXE303"));
     }
 

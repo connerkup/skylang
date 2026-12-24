@@ -21,6 +21,8 @@ from lark.exceptions import (
 
 from skylang.loom.ast.nodes import (
     AbstractContractDecl,
+    AggregateStatement,
+    ArrayAccess,
     AssignmentStatement,
     BinaryExpr,
     CallExpr,
@@ -39,6 +41,7 @@ from skylang.loom.ast.nodes import (
     ForgeFnSig,
     ForgeJointDecl,
     ForStatement,
+    IfExpr,
     IfStatement,
     IndexConstraint,
     Invariant,
@@ -51,6 +54,7 @@ from skylang.loom.ast.nodes import (
     PolicyDecl,
     PrincipalDecl,
     Program,
+    QuantifierExpr,
     QueryDecl,
     RecordDecl,
     RefinementDecl,
@@ -58,6 +62,14 @@ from skylang.loom.ast.nodes import (
     RelationDecl,
     ReturnStatement,
     SaveStatement,
+    ScreenCollection,
+    ScreenDecl,
+    ScreenHandler,
+    ScreenIf,
+    ScreenRoute,
+    ScreenScope,
+    ScreenSend,
+    ScreenValue,
     SetStatement,
     SourceSpan,
     Store,
@@ -73,6 +85,7 @@ from skylang.loom.ast.nodes import (
     WhileStatement,
     WorkflowDecl,
     WorkflowStep,
+    WorkflowCallStep,
     ViewAction,
     ViewError,
     ViewInput,
@@ -297,6 +310,8 @@ class LanguageXTransformer(Transformer):
                 system.views.append(item)
             elif isinstance(item, StitchDecl):
                 system.stitches.append(item)
+            elif isinstance(item, ScreenDecl):
+                system.screens.append(item)
             elif isinstance(item, SeamDecl):
                 system.seams.append(item)
             elif isinstance(item, ImportPatchDecl):
@@ -459,47 +474,40 @@ class LanguageXTransformer(Transformer):
 
     def fabric_opt(self, meta, items):
         key = str(items[0])
-        raw_tok = items[1]
+        raw = str(items[1])
         if key == "manifest":
-            return ("manifest", _unquote(str(raw_tok)))
-        if key not in {"timeout", "pool_size", "memory_mb"}:
-            raise ParseError(f"unknown fabric option {key!r}; expected 'timeout', 'manifest', 'pool_size', or 'memory_mb'")
-        raw = str(raw_tok)
+            if not raw.startswith('"'):
+                raise ParseError("fabric manifest must be a string", span=_meta_span(meta))
+            return ("manifest_path", _unquote(raw))
+        numeric_options = ("timeout", "pool_size", "memory_mb", "max_payload_kb", "breaker_failures", "breaker_cooldown_ms")
+        if key not in numeric_options:
+            raise ParseError(
+                f"unknown fabric option {key!r}; hint: use manifest or one of {', '.join(numeric_options)}",
+                code="LXF001",
+                span=_meta_span(meta),
+            )
         if "." in raw or raw.startswith('"') or int(raw) <= 0:
-            raise ParseError(f"fabric {key} must be a positive integer, got {raw!r}")
-        return (key, int(raw))
+            raise ParseError(f"fabric {key} must be a positive integer, got {raw!r}", span=_meta_span(meta))
+        return ("timeout_ms" if key == "timeout" else key, int(raw))
 
     def fabric_decl(self, meta, items):
         name = str(items[0])
         lang = str(items[1])
         path = _unquote(str(items[2]))
-        timeout_ms = 5000
-        manifest_path: Optional[str] = None
-        pool_size = 1
-        memory_mb = 256
+        options = {}
         sigs: List[ForgeFnSig] = []
         for item in items[3:]:
             if isinstance(item, tuple):
-                if item[0] == "timeout":
-                    timeout_ms = int(item[1])
-                elif item[0] == "manifest":
-                    manifest_path = str(item[1])
-                elif item[0] == "pool_size":
-                    pool_size = int(item[1])
-                elif item[0] == "memory_mb":
-                    memory_mb = int(item[1])
+                options[item[0]] = item[1]
             elif isinstance(item, ForgeFnSig):
                 sigs.append(item)
         return FabricDecl(
             name=name,
             lang=lang,
             path=path,
-            timeout_ms=timeout_ms,
-            manifest_path=manifest_path,
-            pool_size=pool_size,
-            memory_mb=memory_mb,
             functions=sigs,
             span=_meta_span(meta),
+            **options,
         )
 
     def workflow_comp(self, meta, items):
@@ -518,7 +526,7 @@ class LanguageXTransformer(Transformer):
     def workflow_outcomes(self, meta, items):
         return ("outcome_routes", [item for item in items if isinstance(item, OutcomeRoute)])
 
-    def workflow_step(self, meta, items):
+    def workflow_invoke_step(self, meta, items):
         step_name = str(items[0])
         contract_name = str(items[1])
         args: Dict[str, Any] = {}
@@ -543,6 +551,37 @@ class LanguageXTransformer(Transformer):
             span=_meta_span(meta),
         )
 
+    def workflow_call_target(self, meta, items):
+        return ".".join(str(item) for item in items if item is not None)
+
+    def workflow_bind(self, meta, items):
+        return {"result": str(items[0])}
+
+    def workflow_retries(self, meta, items):
+        return {"retries": self._workflow_integer(items[0])}
+
+    def workflow_timeout(self, meta, items):
+        return {"timeout_ms": self._workflow_integer(items[0])}
+
+    @staticmethod
+    def _workflow_integer(token):
+        value = str(token)
+        if not value.isdecimal() or len(value) > 10 or int(value) > 2_147_483_647:
+            raise ParseError("workflow retries and timeout must be non-negative 32-bit integers")
+        return int(value)
+
+    def workflow_call_step(self, meta, items):
+        options = {}
+        args = []
+        for item in items[2:]:
+            if isinstance(item, dict):
+                options.update(item)
+            elif isinstance(item, tuple) and len(item) == 3:
+                _, options["compensate_contract"], options["compensate_args"] = item
+            elif item is not None:
+                args.append(item)
+        return WorkflowCallStep(str(items[0]), items[1], args, span=_meta_span(meta), **options)
+
     def workflow_decl(self, meta, items):
         name = str(items[0])
         idx = 1
@@ -550,7 +589,7 @@ class LanguageXTransformer(Transformer):
         while idx < len(items) and isinstance(items[idx], Param):
             params.append(items[idx])
             idx += 1
-        steps = [item for item in items[idx:] if isinstance(item, WorkflowStep)]
+        steps = [item for item in items[idx:] if isinstance(item, (WorkflowStep, WorkflowCallStep))]
         return WorkflowDecl(name=name, params=params, steps=steps, span=_meta_span(meta))
 
     def def_decl(self, meta, items):
@@ -583,6 +622,9 @@ class LanguageXTransformer(Transformer):
             span=_meta_span(meta),
         )
 
+    def query_ensures(self, meta, items):
+        return ("ensures", items[0])
+
     def query_decl(self, meta, items):
         name = str(items[0])
         params: List[Param] = []
@@ -592,16 +634,27 @@ class LanguageXTransformer(Transformer):
             idx += 1
         ret_type, _ = items[idx]
         idx += 1
+        ensures: List[Expression] = []
+        while idx < len(items) and isinstance(items[idx], tuple) and items[idx][0] == "ensures":
+            ensures.append(items[idx][1])
+            idx += 1
         body = list(items[idx:])
         return QueryDecl(
             name=name,
             params=params,
             return_type=ret_type,
+            ensures=ensures,
             body=body,
             span=_meta_span(meta),
         )
 
     def unique_decl(self, meta, items):
+        if items and not isinstance(items[-1], Token):
+            return UniqueConstraint(
+                fields=[str(i) for i in items[:-1]],
+                where=items[-1],
+                span=_meta_span(meta),
+            )
         return UniqueConstraint(fields=[str(i) for i in items], span=_meta_span(meta))
 
     def index_decl(self, meta, items):
@@ -621,15 +674,98 @@ class LanguageXTransformer(Transformer):
             span=_meta_span(meta),
         )
 
+    def where_include(self, meta, items):
+        name = items[0]
+        if "." in name or len(items) > 1:
+            raise ParseError(
+                "Db.where include depth cannot exceed 1; hint: list only direct FK fields in include: [field]",
+                span=_meta_span(meta),
+            )
+        return name
+
+    def where_includes(self, meta, items):
+        return tuple(items)
+
+    def where_limit(self, meta, items):
+        bound = str(items[0])
+        if not bound.isdecimal():
+            raise ParseError("Db.where limit must be an integer", span=_meta_span(meta))
+        return "limit", int(bound)
+
+    def where_include_option(self, meta, items):
+        return "include", items[0]
+
+    def where_order_key(self, meta, items):
+        return str(items[0]), str(items[1])
+
+    def where_order_by(self, meta, items):
+        return "order_by", tuple(items)
+
     def where_stmt(self, meta, items):
+        options = {}
+        for name, value in items[5:]:
+            if name in options:
+                raise ParseError(f"duplicate Db.where option {name}", span=_meta_span(meta))
+            options[name] = value
         return WhereStatement(
             binding=str(items[0]),
             store=str(items[1]),
             entity=str(items[2]),
             row_var=str(items[3]),
             predicate=items[4],
-            limit=int(items[5].value if isinstance(items[5], Token) else items[5]),
+            limit=options.get("limit"),
             span=_meta_span(meta),
+            includes=options.get("include", ()),
+            order_by=options.get("order_by", ()),
+        )
+
+    def aggregate_field(self, meta, items):
+        return str(items[0]), str(items[1])
+
+    def aggregate_count(self, meta, items):
+        binding, store, entity, row = map(str, items[:4])
+        return AggregateStatement(binding, store, "count", entity, row, items[4], span=_meta_span(meta))
+
+    def aggregate_numeric(self, meta, items):
+        binding, store, method, entity, selector = map(str, items[:5])
+        owner, field = items[5]
+        if owner != selector:
+            raise ParseError(f"{method[1:]} selector must use {selector}.{field}", span=_meta_span(meta))
+        return AggregateStatement(
+            binding, store, method[1:], entity, str(items[6]), items[7], field=field, span=_meta_span(meta),
+        )
+
+    def group_by(self, meta, items):
+        return "by", items[0]
+
+    def group_limit(self, meta, items):
+        bound = str(items[0])
+        if not bound.isdecimal() or not 1 <= int(bound) <= 32:
+            raise ParseError("Db.group limit must be an integer in 1..32", span=_meta_span(meta))
+        return "limit", int(bound)
+
+    def group_count(self, meta, items):
+        return "count", True
+
+    def group_sum(self, meta, items):
+        return "sum", items[0]
+
+    def aggregate_group(self, meta, items):
+        binding, store, entity, row = map(str, items[:4])
+        options = {}
+        for name, value in items[5:]:
+            if name in options:
+                raise ParseError(f"duplicate Db.group option {name}", span=_meta_span(meta))
+            options[name] = value
+        if options.keys() != {"by", "limit", "count", "sum"}:
+            raise ParseError("Db.group requires by, limit, count: true, and sum", span=_meta_span(meta))
+        by_owner, key = options["by"]
+        sum_owner, field = options["sum"]
+        if by_owner != row or sum_owner != row:
+            raise ParseError(f"Db.group selectors must use the row variable {row}", span=_meta_span(meta))
+        return AggregateStatement(
+            binding, store, "group", entity, row, items[4], field=field,
+            group_by=key, limit=options["limit"], span=_meta_span(meta),
         )
 
     def return_stmt(self, meta, items):
@@ -644,12 +780,17 @@ class LanguageXTransformer(Transformer):
     def unbounded_kw(self, _meta, _items):
         return ("unbounded", True)
 
+    def effect_kw(self, _meta, _items):
+        return ("effect", True)
+
     def forge_fn_sig(self, meta, items):
         items = [i for i in items if i is not None]
         idx = 0
-        is_unbounded = False
-        if idx < len(items) and items[idx] == ("unbounded", True):
-            is_unbounded = True
+        is_unbounded = items[idx] == ("unbounded", True)
+        if is_unbounded:
+            idx += 1
+        is_effect = items[idx] == ("effect", True)
+        if is_effect:
             idx += 1
         name = str(items[idx])
         idx += 1
@@ -657,7 +798,7 @@ class LanguageXTransformer(Transformer):
         while idx < len(items) and isinstance(items[idx], Param):
             params.append(items[idx])
             idx += 1
-        ret_type, _ = items[idx]
+        ret_type, ret_args = items[idx]
         idx += 1
         requires: List[Any] = []
         ensures: List[Any] = []
@@ -676,6 +817,8 @@ class LanguageXTransformer(Transformer):
             ensures=ensures,
             is_unbounded=is_unbounded,
             span=_meta_span(meta),
+            is_effect=is_effect,
+            return_type_args=ret_args,
         )
 
     def forge_joint_decl(self, meta, items):
@@ -768,6 +911,21 @@ class LanguageXTransformer(Transformer):
             )
         return Invariant(
             name=str(items[0]), expression=items[-1], scope=None, span=_meta_span(meta)
+        )
+
+    def pairwise_invariant_decl(self, meta, items):
+        name = str(items[0])
+        va = str(items[1])
+        vb = str(items[2])
+        expr = items[3]
+        if va == vb:
+            raise ParseError(f"pairwise invariant {name} variables must be distinct, got {va!r}")
+        return Invariant(
+            name=name,
+            expression=expr,
+            scope="pairwise",
+            pairwise_vars=(va, vb),
+            span=_meta_span(meta),
         )
 
     def store_decl(self, meta, items):
@@ -880,6 +1038,76 @@ class LanguageXTransformer(Transformer):
         name = str(items[0])
         params = list(items[1:])
         return StitchItem(name=name, params=params, span=_meta_span(meta))
+
+    def screen_decl(self, meta, items):
+        screen = ScreenDecl(str(items[0]), str(items[1]), span=_meta_span(meta))
+        for kind, item in items[2:]:
+            getattr(screen, kind).append(item)
+        return screen
+
+    def screen_state(self, meta, items):
+        name, (type_name, type_args), expression, *mirrors = items
+        entity_field = (str(mirrors[0]), str(mirrors[1])) if mirrors else None
+        return "state", ScreenValue(str(name), type_name, type_args, expression,
+                                    span=_meta_span(meta), mirrors=entity_field)
+
+    def screen_scope(self, meta, items):
+        return "scopes", ScreenScope(str(items[0]), span=_meta_span(meta))
+
+    def screen_scoped_state(self, meta, items):
+        kind, value = self.screen_state(meta, items)
+        value.scoped = True
+        return kind, value
+
+    def screen_collection(self, meta, items):
+        return "collections", ScreenCollection(str(items[0]), str(items[1]), span=_meta_span(meta))
+
+    def screen_derive(self, meta, items):
+        return "derives", self.screen_state(meta, items)[1]
+
+    def screen_invariant(self, meta, items):
+        return "invariants", Invariant(str(items[0]), items[1], span=_meta_span(meta))
+
+    def screen_route(self, meta, items):
+        return "routes", ScreenRoute(str(items[0]), list(items[1:]), span=_meta_span(meta))
+
+    def route_arm(self, meta, items):
+        return str(items[0]), _unquote(str(items[1]))
+
+    def screen_on_stitch(self, meta, items):
+        return self._screen_handler("stitch", meta, items)
+
+    def screen_on_navigate(self, meta, items):
+        return self._screen_handler("navigate", meta, ["navigate", *items])
+
+    def screen_on_accept(self, meta, items):
+        return self._screen_handler("accept", meta, items)
+
+    def screen_on_reject(self, meta, items):
+        return self._screen_handler("reject", meta, items)
+
+    def _screen_handler(self, kind, meta, items):
+        name, *params, body = items
+        return "handlers", ScreenHandler(kind, str(name), list(map(str, params)), body, span=_meta_span(meta))
+
+    def screen_block(self, meta, items):
+        return list(items)
+
+    def screen_send_target(self, meta, items):
+        return "send"
+
+    def screen_assign(self, meta, items):
+        return SeamAssignStatement(str(items[0]), "=", items[1], span=_meta_span(meta))
+
+    def screen_if(self, meta, items):
+        condition, then_body, *other = items
+        return ScreenIf(condition, then_body, other[0] if other else [], span=_meta_span(meta))
+
+    def screen_ensure(self, meta, items):
+        return SeamEnsureStatement(items[0], _unquote(str(items[1])), span=_meta_span(meta))
+
+    def screen_send(self, meta, items):
+        return ScreenSend(str(items[0]), list(items[1:]), span=_meta_span(meta))
 
     def seam_on_run(self, meta, items):
         return ("onRun", list(items))
@@ -1198,6 +1426,10 @@ class LanguageXTransformer(Transformer):
         bound_str = str(items[1])
         return (f"List<{elem_name},{bound_str}>", [elem_name, bound_str, *elem_args])
 
+    def type_page(self, meta, items):
+        entity, bound = map(str, items)
+        return (f"Page<{entity},{bound}>", [entity, bound])
+
     def type_map(self, meta, items):
         k_type, _ = items[0]
         v_type, _ = items[1]
@@ -1331,13 +1563,45 @@ class LanguageXTransformer(Transformer):
     def unaryop(self, meta, items):
         return UnaryExpr(str(items[0]), items[1], span=_meta_span(meta))
 
+    def if_expr(self, meta, items):
+        return IfExpr(
+            condition=items[0],
+            then_expr=items[1],
+            else_expr=items[2],
+            span=_meta_span(meta),
+        )
+
     def field_access(self, meta, items):
         return FieldExpr(items[0], str(items[1]), span=_meta_span(meta))
 
+    def array_access(self, meta, items):
+        return ArrayAccess(array=items[0], index=items[1], span=_meta_span(meta))
+
+    def lambda_arg(self, meta, items):
+        return ("__lambda__", str(items[0]), items[1])
+
     def call(self, meta, items):
-        return CallExpr(
-            _call_function(items[0]), list(items[1:]), span=_meta_span(meta)
-        )
+        fn_name = _call_function(items[0])
+        args = list(items[1:])
+        if any(isinstance(a, tuple) and a and a[0] == "__lambda__" for a in args):
+            if (
+                fn_name not in {"forall", "exists", "sum", "count"}
+                or len(args) != 2
+                or isinstance(args[0], tuple)
+                or not (isinstance(args[1], tuple) and args[1][0] == "__lambda__")
+            ):
+                raise ParseError(
+                    "lambda argument 'x => ...' is only valid as the second argument of "
+                    "forall/exists/sum/count(list, x => expr)"
+                )
+            return QuantifierExpr(
+                kind=fn_name,
+                collection=args[0],
+                var_name=args[1][1],
+                body=args[1][2],
+                span=_meta_span(meta),
+            )
+        return CallExpr(fn_name, args, span=_meta_span(meta))
 
     def number(self, meta, items):
         text = str(items[0])
@@ -1555,7 +1819,76 @@ def _excerpt(source: str, span: SourceSpan, radius: int = 40) -> str:
     return source[left:right].replace("\n", "\\n")
 
 
-def _raise_parse_error(exc: Exception, source: str) -> None:
+def _strip_strings_and_line_comment(raw_line: str) -> str:
+    import re
+
+    no_strings = re.sub(r'"(?:\\.|[^"\\])*"', '""', raw_line)
+    return no_strings.split("//", 1)[0].strip()
+
+
+def _in_seam_block(prefix: str) -> bool:
+    import re
+
+    cleaned = re.sub(r'"(?:\\.|[^"\\])*"', '""', prefix)
+    cleaned = re.sub(r"//[^\n]*", "", cleaned)
+    matches = list(re.finditer(r"\b(seam|contract|query)\b", cleaned))
+    if not matches:
+        return False
+    last = matches[-1]
+    if last.group(1) != "seam":
+        return False
+    tail = cleaned[last.end() :]
+    return tail.count("{") > tail.count("}")
+
+
+def _syntax_hint(source: str, span: SourceSpan, *, start: str = "program") -> str:
+    import re
+
+    lines = source.splitlines()
+    if not (1 <= span.line <= len(lines)):
+        return ""
+    line = _strip_strings_and_line_comment(lines[span.line - 1])
+    prev_line = ""
+    for idx in range(span.line - 2, -1, -1):
+        cand = _strip_strings_and_line_comment(lines[idx])
+        if cand:
+            prev_line = cand
+            break
+    if (
+        prev_line.endswith(")")
+        and prev_line.count("(") == prev_line.count(")")
+        and re.search(r"^[A-Za-z_][A-Za-z0-9_]*\s*=\s*[A-Za-z_][A-Za-z0-9_]*\.get\s*\(", prev_line)
+        and not re.search(r"\belse\b", prev_line)
+    ):
+        return '; hint: Db.get(...) must handle missing rows with \'else reject("NOT_FOUND")\''
+    if re.search(r"\.(is_none|is_some|unwrap|len)\s*\(", line):
+        return (
+            "; hint: use Loom property access (.isNone, .isSome, .unwrap, .length), "
+            "unwrapOr(opt, default), or str.len(s)"
+        )
+    if re.search(r"[\)\]]\.[A-Za-z_][A-Za-z0-9_]*\s*[+\-]?=", line):
+        return "; hint: field mutation requires a named entity binding ('row.field = ...')"
+    suppress_set_hint = (
+        start == "clay_program"
+        or start.startswith("clay_")
+        or start == "seam_decl"
+        or _in_seam_block(source[: span.start])
+    )
+    if not suppress_set_hint:
+        m = re.match(r"^([a-z_][A-Za-z0-9_]*)\s*([+\-]?=)\s*(.+)$", line)
+        if m:
+            rhs = m.group(3).strip()
+            is_ctor_lookup_or_patch = bool(
+                re.match(r"^[A-Z][A-Za-z0-9_]*\s*\(", rhs)
+                or re.match(r"^[A-Za-z_][A-Za-z0-9_]*\.(get|where)\s*\(", rhs)
+                or re.match(r"^patch\b", rhs)
+            )
+            if not is_ctor_lookup_or_patch:
+                return "; hint: declare new locals with 'let x = ...' and reassign locals with 'set x = ...'"
+    return ""
+
+
+def _raise_parse_error(exc: Exception, source: str, *, start: str = "program") -> None:
     if isinstance(exc, VisitError):
         exc = exc.orig_exc
     if isinstance(exc, ParseError):
@@ -1563,8 +1896,10 @@ def _raise_parse_error(exc: Exception, source: str) -> None:
     if isinstance(exc, (UnexpectedToken, UnexpectedCharacters, UnexpectedEOF)):
         span = _span_from_error(exc, source)
         expected = sorted(str(item) for item in getattr(exc, "expected", []) or [])
+        base_msg = str(exc).split("\n", 1)[0]
+        hint = _syntax_hint(source, span, start=start)
         raise ParseError(
-            str(exc).split("\n", 1)[0],
+            f"{base_msg}{hint}",
             span=span,
             expected=expected,
             excerpt=_excerpt(source, span),
@@ -1580,7 +1915,7 @@ def parse_block(source: str, start: str = "program"):
         tree = _lalr_parser().parse(source, start=start)
         return LanguageXTransformer().transform(tree)
     except Exception as exc:
-        _raise_parse_error(exc, source)
+        _raise_parse_error(exc, source, start=start)
         raise  # pragma: no cover
 
 

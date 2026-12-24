@@ -283,7 +283,7 @@ class JavaFabricAdapter(FabricAdapter):
             sig._fabric_name = decl.name
             args_list = ", ".join(p.name for p in sig.params)
             invoke_expr = (
-                f'_invokePooledFabric({json.dumps(f"java:{decl.name}:" + cp)}, process.env.SKYLANG_JAVA_BIN || "java", ["-cp", _fabric_{decl.name}_cp, "SkyLangJavaBridge"], {{ fn: {json.dumps(sig.name)}, args: [{args_list}] }}, {int(decl.timeout_ms)}, true)'
+                f'_invokePooledFabric({json.dumps(f"java:{decl.name}:" + cp)}, process.env.SKYLANG_JAVA_BIN || "java", ["-cp", _fabric_{decl.name}_cp, "SkyLangJavaBridge"], {{ idempotency_key: $fabricCall?.idempotencyKey, fn: {json.dumps(sig.name)}, args: [{args_list}] }}, $fabricCall?.timeoutMs ?? {int(decl.timeout_ms)}, true, undefined, undefined, _fabricOptions_{decl.name})'
             )
             lines.append(emit_ts_contract_wrapper(sig, invoke_expr, records, refinements))
         return "\n".join(lines)

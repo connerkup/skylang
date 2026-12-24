@@ -1,13 +1,18 @@
 from __future__ import annotations
 
 import base64
+from dataclasses import fields, is_dataclass
 from decimal import Decimal
+import hashlib
 import json
 
 from skylang.clay.backend.wasm_compiler import compile_forge_module
 
 from skylang.loom.ast.nodes import (
     ADTDecl,
+    AggregateStatement,
+    WorkflowCallStep,
+    ArrayAccess,
     AssignmentStatement,
     BinaryExpr,
     CallExpr,
@@ -17,6 +22,7 @@ from skylang.loom.ast.nodes import (
     EnsureStatement,
     FieldExpr,
     ForStatement,
+    IfExpr,
     IfStatement,
     LetStatement,
     LiteralExpr,
@@ -25,6 +31,7 @@ from skylang.loom.ast.nodes import (
     NameExpr,
     OutcomeStatement,
     PrincipalDecl,
+    QuantifierExpr,
     QueryDecl,
     RecordDecl,
     ReturnStatement,
@@ -50,13 +57,17 @@ from skylang.loom.ast.nodes import (
 from skylang.loom.ir.transition import (
     Transition,
     TransitionProgram,
+    _resolve_base_type,
     _unwrap_list,
     _unwrap_map,
     _unwrap_optional,
+    _unwrap_page,
+    _unwrap_ref,
+    expression_type_resolver,
     lower_system,
 )
 from skylang.loom.emitters.sql import _col
-from skylang.loom.semantics.numeric import TIMESTAMP_MAX, to_minor_units
+from skylang.loom.semantics.numeric import NUMERIC_TYPES, TIMESTAMP_MAX, bounds, to_minor_units
 
 
 def _table(entity: str) -> str:
@@ -67,6 +78,25 @@ def _router_name(contract_name: str) -> str:
     return contract_name[:1].lower() + contract_name[1:] + "Router"
 
 
+def _has_fabric_call(expr, fabric_names: set[str] | None) -> bool:
+    if not fabric_names:
+        return False
+    if isinstance(expr, CallExpr) and "." in expr.function and expr.function.split(".", 1)[0] in fabric_names:
+        return True
+    if isinstance(expr, (list, tuple)):
+        return any(_has_fabric_call(item, fabric_names) for item in expr)
+    if is_dataclass(expr):
+        return any(_has_fabric_call(getattr(expr, field.name), fabric_names) for field in fields(expr))
+    return False
+
+
+def _ts_foreign_call(function: str, args: str, fabric_names: set[str] | None) -> str:
+    name = function.replace(".", "_")
+    if fabric_names and function.split(".", 1)[0] in fabric_names:
+        return f"(await _fabric_{name}({args}))"
+    return f"_forge_{name}({args})"
+
+
 def _ts_expr(
     expr,
     entity_bindings: set[str] | None = None,
@@ -74,6 +104,7 @@ def _ts_expr(
     name_map: dict[str, str] | None = None,
     fabric_names: set[str] | None = None,
     adts: dict[str, ADTDecl] | None = None,
+    entity_list_vars: set[str] | None = None,
 ) -> str:
     bindings = entity_bindings or set()
     enums = enum_names or set()
@@ -96,24 +127,46 @@ def _ts_expr(
             return str(to_minor_units(expr.value))
         return str(expr.value)
     if isinstance(expr, UnaryExpr):
-        return f"(!{_ts_expr(expr.operand, bindings, enums, name_map, fabric_names, adts)})"
+        if expr.op == "-":
+            return f"(-{_ts_expr(expr.operand, bindings, enums, name_map, fabric_names, adts, entity_list_vars)})"
+        return f"(!{_ts_expr(expr.operand, bindings, enums, name_map, fabric_names, adts, entity_list_vars)})"
     if isinstance(expr, FieldExpr):
+        if name_map and isinstance(expr.target, NameExpr):
+            field_value = name_map.get(f"{expr.target.name}.{expr.field}")
+            if field_value is not None:
+                return field_value
         if expr.field == "isSome":
-            inner = _ts_expr(expr.target, bindings, enums, name_map, fabric_names, adts)
+            inner = _ts_expr(expr.target, bindings, enums, name_map, fabric_names, adts, entity_list_vars)
             return f"({inner} !== null && {inner} !== undefined)"
         if expr.field == "isNone":
-            inner = _ts_expr(expr.target, bindings, enums, name_map, fabric_names, adts)
+            inner = _ts_expr(expr.target, bindings, enums, name_map, fabric_names, adts, entity_list_vars)
             return f"({inner} === null || {inner} === undefined)"
         if expr.field == "unwrap":
-            return f"unwrapOptional({_ts_expr(expr.target, bindings, enums, name_map, fabric_names, adts)})"
+            return f"unwrapOptional({_ts_expr(expr.target, bindings, enums, name_map, fabric_names, adts, entity_list_vars)})"
         if isinstance(expr.target, NameExpr) and expr.target.name in bindings:
             return f"{expr.target.name}.{_col(expr.field)}"
-        return f"{_ts_expr(expr.target, bindings, enums, name_map, fabric_names, adts)}.{expr.field}"
+        if (
+            entity_list_vars
+            and isinstance(expr.target, ArrayAccess)
+            and isinstance(expr.target.array, NameExpr)
+            and expr.target.array.name in entity_list_vars
+        ):
+            return f"{_ts_expr(expr.target, bindings, enums, name_map, fabric_names, adts, entity_list_vars)}.{_col(expr.field)}"
+        return f"{_ts_expr(expr.target, bindings, enums, name_map, fabric_names, adts, entity_list_vars)}.{expr.field}"
     if isinstance(expr, BinaryExpr):
+        if expr.op == "==>":
+            lhs = _ts_expr(expr.left, bindings, enums, name_map, fabric_names, adts)
+            rhs = _ts_expr(expr.right, bindings, enums, name_map, fabric_names, adts)
+            return f"((!({lhs})) || ({rhs}))"
+        if expr.op in {"==", "!="} and name_map and "$readPolicy" in name_map:
+            lhs = _ts_expr(expr.left, bindings, enums, name_map, fabric_names, adts, entity_list_vars)
+            rhs = _ts_expr(expr.right, bindings, enums, name_map, fabric_names, adts, entity_list_vars)
+            negate = "!" if expr.op == "!=" else ""
+            return f"{negate}$policyEqual({lhs}, {rhs})"
         op = {"==": "===", "!=": "!=="}.get(expr.op, expr.op)
         rendered = (
-            f"({_ts_expr(expr.left, bindings, enums, name_map, fabric_names, adts)} {op} "
-            f"{_ts_expr(expr.right, bindings, enums, name_map, fabric_names, adts)})"
+            f"({_ts_expr(expr.left, bindings, enums, name_map, fabric_names, adts, entity_list_vars)} {op} "
+            f"{_ts_expr(expr.right, bindings, enums, name_map, fabric_names, adts, entity_list_vars)})"
         )
         if expr.op == "/":
             # Postgres integer division truncates toward zero; bare JS division
@@ -121,66 +174,153 @@ def _ts_expr(
             # truncation and flooring agree.
             return f"Math.trunc{rendered}"
         return rendered
+    if isinstance(expr, IfExpr):
+        c_js = _ts_expr(expr.condition, bindings, enums, name_map, fabric_names, adts, entity_list_vars)
+        t_js = _ts_expr(expr.then_expr, bindings, enums, name_map, fabric_names, adts, entity_list_vars)
+        e_js = _ts_expr(expr.else_expr, bindings, enums, name_map, fabric_names, adts, entity_list_vars)
+        return f"(({c_js}) ? ({t_js}) : ({e_js}))"
+    if isinstance(expr, ArrayAccess):
+        arr_js = _ts_expr(expr.array, bindings, enums, name_map, fabric_names, adts, entity_list_vars)
+        idx_js = _ts_expr(expr.index, bindings, enums, name_map, fabric_names, adts, entity_list_vars)
+        return f"({arr_js}[{idx_js}])"
+    if isinstance(expr, QuantifierExpr):
+        arr_js = _ts_expr(expr.collection, bindings, enums, name_map, fabric_names, adts, entity_list_vars)
+        inner_bindings = set(bindings)
+        if entity_list_vars and isinstance(expr.collection, NameExpr) and expr.collection.name in entity_list_vars:
+            inner_bindings.add(expr.var_name)
+        v = expr.var_name
+        inner_names = {
+            name: value for name, value in (name_map or {}).items()
+            if name != v and not name.startswith(f"{v}.")
+        }
+        body_js = _ts_expr(expr.body, inner_bindings, enums, inner_names, fabric_names, adts, entity_list_vars)
+        if _has_fabric_call(expr.body, fabric_names):
+            if expr.kind == "forall":
+                update, result = f"if (!({body_js})) return false;", "true"
+            elif expr.kind == "exists":
+                update, result = f"if ({body_js}) return true;", "false"
+            else:
+                term = f"(({body_js}) ? 1 : 0)" if expr.kind == "count" else f"({body_js})"
+                update, result = f"$total += {term};", "$total"
+            init = "let $total = 0; " if result == "$total" else ""
+            return (
+                f"(await (async ($items) => {{ {init}for (const {v} of $items) "
+                f"{{ {update} }} return {result}; }})({arr_js}))"
+            )
+        if expr.kind == "forall":
+            return f"({arr_js}.every(({v}: any) => ({body_js})))"
+        if expr.kind == "exists":
+            return f"({arr_js}.some(({v}: any) => ({body_js})))"
+        if expr.kind == "count":
+            return f"({arr_js}.reduce((_acc: number, {v}: any) => _acc + (({body_js}) ? 1 : 0), 0))"
+        if expr.kind == "sum":
+            return f"({arr_js}.reduce((_acc: number, {v}: any) => _acc + ({body_js}), 0))"
     if isinstance(expr, MatchExpr):
-        subj_js = _ts_expr(expr.expr, bindings, enums, name_map, fabric_names, adts)
+        subj_js = _ts_expr(expr.expr, bindings, enums, name_map, fabric_names, adts, entity_list_vars)
+        policy_match = bool(name_map and "$readPolicy" in name_map)
         cases: list[str] = []
         for arm in expr.arms:
+            arm_map = dict(name_map or {})
             if isinstance(arm.pattern, WildcardPattern):
-                body_js = _ts_expr(arm.body, bindings, enums, name_map, fabric_names, adts)
-                cases.append(f"default: return {body_js};")
+                case = "default"
+                applies = "true"
             elif isinstance(arm.pattern, ConstructorPattern):
                 vname = arm.pattern.name
-                arm_map = dict(name_map or {})
+                case = f'case "{vname}"'
+                applies = f'_m.tag === "{vname}"'
                 if adts:
                     for adt in adts.values():
                         vdef = next((v for v in adt.variants if v.name == vname), None)
                         if vdef is not None:
                             for p_arg, fld in zip(arm.pattern.args, vdef.fields):
                                 if isinstance(p_arg, VarPattern):
+                                    if policy_match:
+                                        arm_map = {
+                                            name: value for name, value in arm_map.items()
+                                            if not name.startswith(f"{p_arg.name}.")
+                                        }
                                     arm_map[p_arg.name] = f"_m.{fld.name}"
                             break
-                body_js = _ts_expr(arm.body, bindings, enums, arm_map, fabric_names, adts)
-                cases.append(f'case "{vname}": return {body_js};')
-        return f'((_m: any) => {{ switch (_m.tag) {{ {" ".join(cases)} }} }})({subj_js})'
+            else:
+                continue
+            body_js = _ts_expr(arm.body, bindings, enums, arm_map, fabric_names, adts, entity_list_vars)
+            if policy_match:
+                if arm.guard is not None:
+                    guard_js = _ts_expr(arm.guard, bindings, enums, arm_map, fabric_names, adts, entity_list_vars)
+                    applies = f"({applies}) && ({guard_js})"
+                cases.append(f"if ({applies}) return {body_js};")
+            else:
+                cases.append(f"{case}: return {body_js};")
+        if policy_match:
+            switch = f'(_m: any) => {{ {" ".join(cases)} throw new HttpError(500, "INVALID_POLICY_MATCH"); }}'
+        else:
+            switch = f'(_m: any) => {{ switch (_m.tag) {{ {" ".join(cases)} }} }}'
+        if any(_has_fabric_call(arm.body, fabric_names) or (policy_match and _has_fabric_call(arm.guard, fabric_names)) for arm in expr.arms):
+            return f"(await (async {switch})({subj_js}))"
+        return f"({switch})({subj_js})"
     if isinstance(expr, CallExpr):
         if expr.function == "UUID.generate":
             return "randomUUID()"
         if expr.function == "Clock.now":
-            return "txNow"
+            return (name_map or {}).get("Clock.now", "txNow")
         if expr.function == "str.len" and len(expr.args) == 1:
-            return f"({_ts_expr(expr.args[0], bindings, enums, name_map, fabric_names, adts)}).length"
+            text = _ts_expr(expr.args[0], bindings, enums, name_map, fabric_names, adts, entity_list_vars)
+            if name_map and "$readPolicy" in name_map:
+                return f"Array.from({text}).length"
+            return f"({text}).length"
         if expr.function == "str.contains" and len(expr.args) == 2:
             return (
-                f"({_ts_expr(expr.args[0], bindings, enums, name_map, fabric_names, adts)})"
-                f".includes({_ts_expr(expr.args[1], bindings, enums, name_map, fabric_names, adts)})"
+                f"({_ts_expr(expr.args[0], bindings, enums, name_map, fabric_names, adts, entity_list_vars)})"
+                f".includes({_ts_expr(expr.args[1], bindings, enums, name_map, fabric_names, adts, entity_list_vars)})"
             )
         if expr.function in {"Duration.seconds", "Duration.minutes", "Duration.hours", "Duration.days"} and len(expr.args) == 1:
             mult = {"Duration.seconds": 1000, "Duration.minutes": 60000, "Duration.hours": 3600000, "Duration.days": 86400000}[expr.function]
-            return f"(({_ts_expr(expr.args[0], bindings, enums, name_map, fabric_names, adts)}) * {mult})"
+            return f"(({_ts_expr(expr.args[0], bindings, enums, name_map, fabric_names, adts, entity_list_vars)}) * {mult})"
+        if expr.function == "abs" and len(expr.args) == 1:
+            return f"Math.abs({_ts_expr(expr.args[0], bindings, enums, name_map, fabric_names, adts, entity_list_vars)})"
+        if expr.function == "min" and len(expr.args) == 2:
+            a_js = _ts_expr(expr.args[0], bindings, enums, name_map, fabric_names, adts, entity_list_vars)
+            b_js = _ts_expr(expr.args[1], bindings, enums, name_map, fabric_names, adts, entity_list_vars)
+            return f"Math.min({a_js}, {b_js})"
+        if expr.function == "max" and len(expr.args) == 2:
+            a_js = _ts_expr(expr.args[0], bindings, enums, name_map, fabric_names, adts, entity_list_vars)
+            b_js = _ts_expr(expr.args[1], bindings, enums, name_map, fabric_names, adts, entity_list_vars)
+            return f"Math.max({a_js}, {b_js})"
+        if expr.function == "distinct" and len(expr.args) >= 2:
+            rendered = [_ts_expr(a, bindings, enums, name_map, fabric_names, adts, entity_list_vars) for a in expr.args]
+            policy_compare = bool(name_map and "$readPolicy" in name_map)
+            if len(rendered) == 2:
+                if policy_compare:
+                    return f"(!$policyEqual({rendered[0]}, {rendered[1]}))"
+                return f"({rendered[0]} !== {rendered[1]})"
+            params_d = ", ".join(f"_d{i}: any" for i in range(len(rendered)))
+            checks_d = " && ".join(
+                (f"!$policyEqual(_d{i}, _d{j})" if policy_compare else f"(_d{i} !== _d{j})")
+                for i in range(len(rendered))
+                for j in range(i + 1, len(rendered))
+            )
+            return f"(({params_d}) => ({checks_d}))({', '.join(rendered)})"
         if expr.function == "some" and len(expr.args) == 1:
-            return _ts_expr(expr.args[0], bindings, enums, name_map, fabric_names, adts)
+            return _ts_expr(expr.args[0], bindings, enums, name_map, fabric_names, adts, entity_list_vars)
         if expr.function == "unwrapOr" and len(expr.args) == 2:
             return (
-                f"({_ts_expr(expr.args[0], bindings, enums, name_map, fabric_names, adts)} ?? "
-                f"{_ts_expr(expr.args[1], bindings, enums, name_map, fabric_names, adts)})"
+                f"({_ts_expr(expr.args[0], bindings, enums, name_map, fabric_names, adts, entity_list_vars)} ?? "
+                f"{_ts_expr(expr.args[1], bindings, enums, name_map, fabric_names, adts, entity_list_vars)})"
             )
         if adts:
             for adt in adts.values():
                 vdef = next((v for v in adt.variants if v.name == expr.function), None)
                 if vdef is not None:
                     f_parts = [f'tag: "{vdef.name}"'] + [
-                        f"{fld.name}: {_ts_expr(arg, bindings, enums, name_map, fabric_names, adts)}"
+                        f"{fld.name}: {_ts_expr(arg, bindings, enums, name_map, fabric_names, adts, entity_list_vars)}"
                         for fld, arg in zip(vdef.fields, expr.args)
                     ]
                     return f"({{ {', '.join(f_parts)} }})"
         if "." in expr.function:
-            mod_name, _fn_part = expr.function.split(".", 1)
-            prefix = "_fabric_" if (fabric_names and mod_name in fabric_names) else "_forge_"
-            fn_ident = prefix + expr.function.replace(".", "_")
             rendered_args = ", ".join(
-                _ts_expr(a, bindings, enums, name_map, fabric_names, adts) for a in expr.args
+                _ts_expr(a, bindings, enums, name_map, fabric_names, adts, entity_list_vars) for a in expr.args
             )
-            return f"{fn_ident}({rendered_args})"
+            return _ts_foreign_call(expr.function, rendered_args, fabric_names)
     raise ValueError(f"unsupported TypeScript expression {type(expr).__name__}")
 
 
@@ -209,6 +349,8 @@ def _emit_save(
     quantity_columns: dict[str, list[str]] | None = None,
     timestamp_columns: dict[str, list[str]] | None = None,
     json_columns: dict[str, list[str]] | None = None,
+    *,
+    fabric_lock_keys: dict[str, str],
 ) -> list[str]:
     quantity_columns = quantity_columns or {}
     timestamp_columns = timestamp_columns or {}
@@ -270,8 +412,11 @@ def _emit_save(
             updated_json = [column for column in seen if column in jsons]
             if updated_json:
                 changes = f"writeJson({changes}, {_ts_columns(updated_json)})"
+            key = fabric_lock_keys.get(binding)
+            if key is None:
+                key = _ts_expr(lookup.key, entity_bindings)
             lines.append(
-                f'    await trx("{_table(entity)}").where({{ id: {_ts_expr(lookup.key, entity_bindings)} }})'
+                f'    await trx("{_table(entity)}").where({{ id: {key} }})'
                 f".update({changes});"
             )
             pending_mutations[binding] = []
@@ -450,16 +595,12 @@ def _ts_columns(columns: list[str]) -> str:
 
 def _uses_clock_now(ops: list[Statement]) -> bool:
     def check_expr(e) -> bool:
-        if isinstance(e, CallExpr):
-            if e.function == "Clock.now":
-                return True
-            return any(check_expr(a) for a in e.args)
-        if isinstance(e, BinaryExpr):
-            return check_expr(e.left) or check_expr(e.right)
-        if isinstance(e, UnaryExpr):
-            return check_expr(e.operand)
-        if isinstance(e, FieldExpr):
-            return check_expr(e.target)
+        if isinstance(e, CallExpr) and e.function == "Clock.now":
+            return True
+        if isinstance(e, (list, tuple)):
+            return any(check_expr(item) for item in e)
+        if is_dataclass(e):
+            return any(check_expr(getattr(e, fld.name)) for fld in fields(e) if fld.name != "span")
         return False
 
     for op in ops:
@@ -484,16 +625,28 @@ def _scalar_validation(
     type_name: str,
     reject_code: str,
     refinements: dict | None = None,
+    *,
+    exact_numeric: bool = False,
 ) -> list[str]:
     if refinements and type_name in refinements:
         ref = refinements[type_name]
-        checks = _scalar_validation(expr_js, ref.base_type, reject_code, refinements)
+        checks = _scalar_validation(expr_js, ref.base_type, reject_code, refinements, exact_numeric=exact_numeric)
         if ref.predicate is not None:
             cond_js = _ts_expr(ref.predicate, set(), set(), name_map={"self": expr_js})
             checks.append(
                 f'  if (!({cond_js})) throw new HttpError(400, "{reject_code}");'
             )
         return checks
+    if exact_numeric:
+        if inner := _unwrap_optional(type_name):
+            checks = _scalar_validation(expr_js, inner, reject_code, refinements, exact_numeric=True)
+            return [f"  if ({expr_js} != null) {{\n  {line}\n  }}" for line in checks]
+        if type_name in NUMERIC_TYPES:
+            low, high = bounds(type_name)
+            return [
+                f'  if (typeof {expr_js} !== "number" || !Number.isSafeInteger({expr_js}) '
+                f'|| {expr_js} < {low} || {expr_js} > {high}) throw new HttpError(400, "{reject_code}");'
+            ]
     if type_name == "UUID" or (type_name.startswith("Ref<") and type_name.endswith(">")):
         return [f'  if (typeof {expr_js} !== "string" || !UUID_RE.test({expr_js})) throw new HttpError(400, "{reject_code}");']
     if type_name == "Email":
@@ -527,7 +680,15 @@ def _emit_principal_decl(principal: PrincipalDecl, refinements: dict | None = No
     return f"export interface {principal.name} {{ {props}; }}\n"
 
 
-def _emit_where_filters(pred: Expression, row_var: str, entity_bindings: set[str], value_names: set[str]) -> list[str]:
+def _emit_where_filters(
+    pred: Expression,
+    row_var: str,
+    entity_bindings: set[str],
+    value_names: set[str],
+    fabric_names: set[str] | None = None,
+    *,
+    table_alias: str = "",
+) -> list[str]:
     clauses: list[Expression] = []
 
     def flatten_and(e: Expression) -> None:
@@ -540,9 +701,13 @@ def _emit_where_filters(pred: Expression, row_var: str, entity_bindings: set[str
     flatten_and(pred)
     lines: list[str] = []
     for clause in clauses:
+        if isinstance(clause, LiteralExpr) and isinstance(clause.value, bool):
+            if not clause.value:
+                lines.append('.whereRaw("FALSE")')
+            continue
         if isinstance(clause, FieldExpr) and isinstance(clause.target, FieldExpr):
             if isinstance(clause.target.target, NameExpr) and clause.target.target.name == row_var:
-                col = _col(clause.target.field)
+                col = table_alias + _col(clause.target.field)
                 if clause.field == "isNone":
                     lines.append(f'.whereNull("{col}")')
                     continue
@@ -560,9 +725,9 @@ def _emit_where_filters(pred: Expression, row_var: str, entity_bindings: set[str
                 and isinstance(clause.right.target, NameExpr)
                 and clause.right.target.name == row_var
             )
-            if left_is_row:
-                col = _col(clause.left.field)
-                rhs_js = _constructor_value(clause.right, {}, value_names, entity_bindings)
+            if left_is_row and not right_is_row:
+                col = table_alias + _col(clause.left.field)
+                rhs_js = _constructor_value(clause.right, {}, value_names, entity_bindings, fabric_names)
                 if clause.op == "==" and rhs_js == "null":
                     lines.append(f'.whereNull("{col}")')
                     continue
@@ -572,14 +737,275 @@ def _emit_where_filters(pred: Expression, row_var: str, entity_bindings: set[str
                 sql_op = {"==": "=", "!=": "<>"}.get(clause.op, clause.op)
                 lines.append(f'.where("{col}", "{sql_op}", {rhs_js})')
                 continue
-            if right_is_row and clause.op in {"==", "!="}:
-                col = _col(clause.right.field)
-                lhs_js = _constructor_value(clause.left, {}, value_names, entity_bindings)
-                sql_op = "=" if clause.op == "==" else "<>"
+            if right_is_row and not left_is_row:
+                col = table_alias + _col(clause.right.field)
+                lhs_js = _constructor_value(clause.left, {}, value_names, entity_bindings, fabric_names)
+                if clause.op == "==" and lhs_js == "null":
+                    lines.append(f'.whereNull("{col}")')
+                    continue
+                if clause.op == "!=" and lhs_js == "null":
+                    lines.append(f'.whereNotNull("{col}")')
+                    continue
+                sql_op = {"==": "=", "!=": "<>", "<": ">", "<=": ">=", ">": "<", ">=": "<="}[clause.op]
                 lines.append(f'.where("{col}", "{sql_op}", {lhs_js})')
                 continue
         raise ValueError(f"unsupported Db.where predicate clause {type(clause).__name__}")
     return lines
+
+
+def _aggregate_predicate_sql(
+    expr: Expression, row: str, type_of, refinements: dict, entity_bindings: set[str], enum_names: set[str],
+) -> tuple[str, list[str]]:
+    if isinstance(expr, BinaryExpr):
+        op = {
+            "&&": "AND", "||": "OR", "==": "IS NOT DISTINCT FROM", "!=": "IS DISTINCT FROM",
+            "<": "<", "<=": "<=", ">": ">", ">=": ">=",
+        }.get(expr.op)
+        if op:
+            left, left_args = _aggregate_predicate_sql(expr.left, row, type_of, refinements, entity_bindings, enum_names)
+            right, right_args = _aggregate_predicate_sql(expr.right, row, type_of, refinements, entity_bindings, enum_names)
+            return f"({left} {op} {right})", left_args + right_args
+    if isinstance(expr, UnaryExpr) and expr.op in {"!", "-"}:
+        operand, args = _aggregate_predicate_sql(expr.operand, row, type_of, refinements, entity_bindings, enum_names)
+        return f"({'NOT ' if expr.op == '!' else '-'}{operand})", args
+    if isinstance(expr, FieldExpr) and expr.field in {"isSome", "isNone"} and _unwrap_optional(type_of(expr.target)):
+        operand, args = _aggregate_predicate_sql(expr.target, row, type_of, refinements, entity_bindings, enum_names)
+        return f"({operand} IS {'NOT ' if expr.field == 'isSome' else ''}NULL)", args
+    if isinstance(expr, LiteralExpr) and expr.value is None:
+        return "NULL", []
+    if isinstance(expr, (NameExpr, LiteralExpr)) or (isinstance(expr, FieldExpr) and isinstance(expr.target, NameExpr)):
+        declared = type_of(expr)
+        kind = _resolve_base_type(_unwrap_optional(declared) or declared, refinements)
+        is_row_field = isinstance(expr, FieldExpr) and expr.target.name == row
+        placeholder = "??" if is_row_field else "?"
+        if kind == "Bool":
+            sql = f"{placeholder}::boolean"
+        elif kind in NUMERIC_TYPES or kind == "Timestamp":
+            sql = f"{placeholder}::numeric"
+            if is_row_field and kind == "Currency":
+                sql = "(?? * 100)"
+            elif is_row_field and kind == "Timestamp":
+                sql = "floor(extract(epoch FROM ??) * 1000)"
+        elif kind in {"String", "Email", "Enum", "UUID"} or _unwrap_ref(kind):
+            sql = f'{placeholder}::text COLLATE "C"'
+        else:
+            raise ValueError(f"unsupported aggregate predicate value of type {declared}")
+        if is_row_field:
+            arg = json.dumps(_col(expr.field))
+        elif isinstance(expr, LiteralExpr) and kind in NUMERIC_TYPES:
+            arg = json.dumps(_ts_expr(expr))
+        else:
+            arg = _ts_expr(expr, entity_bindings, enum_names)
+        if not is_row_field and _unwrap_optional(declared):
+            arg = f"({arg} ?? null)"
+        return sql, [arg]
+    raise ValueError(f"unsupported aggregate predicate {type(expr).__name__}")
+
+
+def _aggregate_number(value: str, type_name: str) -> str:
+    low, high = bounds(type_name)
+    return f"$aggregateNumber({value}, {low}, {high})"
+
+
+def _emit_aggregate(operation: AggregateStatement, selected: Transition, system: System, enum_names: set[str], pad: str) -> list[str]:
+    entity = next(entity for entity in system.entities if entity.name == operation.entity)
+    declared = {field.name: field.type_name for field in entity.fields}
+    refinements = {r.name: r for r in system.refinements}
+    type_of = expression_type_resolver(selected, system, extra_scope={operation.row_var: entity.name})
+    sql, args = _aggregate_predicate_sql(
+        operation.predicate, operation.row_var, type_of, refinements,
+        set(selected.bindings), enum_names - selected.params.keys() - selected.local_types.keys(),
+    )
+    source = f'trx("{_table(entity.name)}").whereRaw({json.dumps(sql)}, [{", ".join(args)}])'
+    result_type = selected.local_types[operation.binding]
+    raw = f"$aggregate_{operation.binding}"
+
+    def numeric_sql(method: str) -> str:
+        if method == "count":
+            return '.select(trx.raw("count(*)::text as count"))'
+        field_type = declared[operation.field]
+        kind = _resolve_base_type(_unwrap_optional(field_type) or field_type, refinements)
+        value = "(?? * 100)::bigint" if kind == "Currency" else "??::bigint"
+        expression = f"{method}({value})"
+        if method == "sum":
+            expression = f"coalesce({expression}, 0)"
+        return f'.select(trx.raw("{expression}::text as {method}", [{json.dumps(_col(operation.field))}]))'
+
+    if operation.group_by is None:
+        method = operation.method
+        value = f"{raw}.{method}"
+        converted = _aggregate_number(value, _unwrap_optional(result_type) or result_type)
+        if method in {"min", "max"}:
+            converted = f"{value} === null ? null : {converted}"
+        return [
+            f"{pad}const {raw} = await {source}{numeric_sql(method)}.first();",
+            f"{pad}const {operation.binding} = {converted};",
+        ]
+
+    record_name, _ = _unwrap_list(result_type)
+    record = next(record for record in system.records if record.name == record_name)
+    result_fields = {field.name: field.type_name for field in record.fields}
+    key_col = json.dumps(f"{_table(entity.name)}.{_col(operation.group_by)}")
+    key_type = result_fields["key"]
+    key_kind = _resolve_base_type(_unwrap_optional(key_type) or key_type, refinements)
+    key_sql = {"Currency": "(?? * 100)::text", "Timestamp": "floor(extract(epoch FROM ??) * 1000)::text"}.get(
+        key_kind, "??::text" if key_kind in NUMERIC_TYPES else "??",
+    )
+    key = "$row.key"
+    if bounds(key_kind):
+        key = _aggregate_number(key, key_kind)
+        if _unwrap_optional(key_type):
+            key = f"$row.key === null ? null : {key}"
+    count = _aggregate_number("$row.count", result_fields["count"])
+    total = _aggregate_number("$row.sum", result_fields["sum"])
+    return [
+        f'{pad}const {raw} = await {source}.select(trx.raw("{key_sql} as key", [{key_col}]))'
+        f'{numeric_sql("count")}{numeric_sql("sum")}.groupBy({key_col}).orderBy({key_col}).limit({operation.limit});',
+        f"{pad}const {operation.binding} = {raw}.map(($row: any) => ({{ key: {key}, count: {count}, sum: {total} }}));",
+    ]
+
+
+_PAGE_HELPERS = r'''
+type PageOrderKey = {
+  column: string;
+  direction: "asc" | "desc";
+  nullable: boolean;
+  kind: string;
+  variants?: readonly string[];
+};
+
+function $validPageKey(value: unknown, key: PageOrderKey): boolean {
+  if (value === null) return key.nullable;
+  if (key.kind === "Bool") return typeof value === "boolean";
+  if (key.kind === "Int") {
+    return typeof value === "number" && Number.isInteger(value) && value >= -2147483648 && value <= 2147483647;
+  }
+  if (typeof value !== "string") return false;
+  if (key.kind === "String" || key.kind === "Email") {
+    return !value.includes("\0") && Array.from(value).length <= 255 && Buffer.from(value).toString("utf8") === value;
+  }
+  if (value !== value.trim()) return false;
+  if (key.kind === "Enum") return key.variants?.includes(value) === true;
+  if (key.kind === "UUID") {
+    return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
+  }
+  if (key.kind === "Quantity") return /^-?\d{1,16}$/.test(value) && Number.isSafeInteger(Number(value));
+  if (key.kind === "Currency") return /^-?\d{1,10}\.\d{2}$/.test(value);
+  if (key.kind === "Timestamp") {
+    if (!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z$/.test(value)) return false;
+    const millis = value.slice(0, -4) + "Z";
+    const date = new Date(millis);
+    return date.getTime() >= 0 && date.toISOString() === millis;
+  }
+  return false;
+}
+
+function $decodePageCursor(input: unknown, order: readonly PageOrderKey[]): unknown[] | null {
+  if (input === undefined || input === null) return null;
+  if (typeof input === "string" && /^[A-Za-z0-9_-]+$/.test(input)) {
+    const bytes = Buffer.from(input, "base64url");
+    try {
+      const text = bytes.toString("utf8");
+      const keys: unknown = JSON.parse(text);
+      if (bytes.toString("base64url") === input && bytes.equals(Buffer.from(text, "utf8"))
+          && Array.isArray(keys) && keys.length === order.length
+          && order.every((key, index) => $validPageKey(keys[index], key))) {
+        return keys;
+      }
+    } catch {
+      // Invalid JSON is handled by the same error as every other invalid cursor.
+    }
+  }
+  throw new HttpError(400, "INVALID_CURSOR");
+}
+
+function $pageLimit(input: unknown, fallback: number, max: number): number {
+  const value = typeof input === "number" || (typeof input === "string" && input.trim() !== "")
+    ? Number(input) : fallback;
+  return Math.max(1, Math.min(max, Number.isNaN(value) ? fallback : Math.trunc(value)));
+}
+
+function $afterPageCursor(query: any, order: readonly PageOrderKey[], cursor: unknown[]): void {
+  query.andWhere((after: any) => {
+    // At each position, keep the preceding keys equal and advance this key.
+    for (const [index, key] of order.entries()) {
+      const value = cursor[index];
+      const ascending = key.direction === "asc";
+      // PostgreSQL sorts nulls last for ASC and first for DESC.
+      if (value === null && ascending) continue;
+      after.orWhere((term: any) => {
+        for (let prior = 0; prior < index; prior++) {
+          const column = order[prior].column;
+          if (cursor[prior] === null) term.whereNull(column);
+          else term.where(column, "=", cursor[prior]);
+        }
+        if (value === null) term.whereNotNull(key.column);
+        else if (ascending && key.nullable) {
+          term.andWhere((advance: any) => advance.where(key.column, ">", value).orWhereNull(key.column));
+        } else {
+          term.where(key.column, ascending ? ">" : "<", value);
+        }
+      });
+    }
+  });
+}
+'''
+
+
+def _contract_result_construct(operations: list[Statement]) -> ConstructStatement | None:
+    return next((op for op in operations if isinstance(op, ConstructStatement)), None)
+
+
+def _join_policy_sql(
+    expr: Expression,
+    row_fields: dict[str, str],
+    actor_fields: dict[str, str],
+    alias: str,
+    actor: str,
+    enums: set[str],
+) -> tuple[str, list[str]] | None:
+    """Push scalar policies into ON, leaving other Loom expressions to projection."""
+    if isinstance(expr, LiteralExpr):
+        if expr.value is None:
+            return "NULL", []
+        if isinstance(expr.value, bool):
+            return ("TRUE" if expr.value else "FALSE"), []
+        if isinstance(expr.value, str):
+            return '?::text COLLATE "C"', [json.dumps(expr.value)]
+        if isinstance(expr.value, int) and -(2**31) <= expr.value < 2**31:
+            return "?::integer", [str(expr.value)]
+    if isinstance(expr, NameExpr) and expr.name in enums and expr.name not in {"actor", "row"}:
+        return '?::text COLLATE "C"', [json.dumps(expr.name)]
+    if isinstance(expr, FieldExpr) and isinstance(expr.target, NameExpr):
+        owner = expr.target.name
+        declared = (row_fields if owner == "row" else actor_fields if owner == "actor" else {}).get(expr.field, "")
+        type_name = _unwrap_optional(declared) or declared
+        if type_name.startswith("Ref<"):
+            type_name = "UUID"
+        pg_type = {
+            "String": "text", "Email": "text", "Enum": "text", "UUID": "text",
+            "Bool": "boolean", "Int": "integer",
+        }.get(type_name)
+        if pg_type:
+            cast = '::text COLLATE "C"' if pg_type == "text" else f"::{pg_type}"
+            if owner == "row":
+                return f"??{cast}", [json.dumps(f"{alias}.{_col(expr.field)}")]
+            return f"?{cast}", [f"({actor}.{expr.field} ?? null)"]
+    if isinstance(expr, BinaryExpr):
+        sql_op = {
+            "&&": "AND", "||": "OR", "==": "IS NOT DISTINCT FROM", "!=": "IS DISTINCT FROM",
+            ">": ">", "<": "<", ">=": ">=", "<=": "<=",
+        }.get(expr.op)
+        if sql_op:
+            left = _join_policy_sql(expr.left, row_fields, actor_fields, alias, actor, enums)
+            right = _join_policy_sql(expr.right, row_fields, actor_fields, alias, actor, enums)
+            if left is not None and right is not None:
+                return f"({left[0]} {sql_op} {right[0]})", [*left[1], *right[1]]
+    if isinstance(expr, UnaryExpr) and expr.op == "!":
+        operand = _join_policy_sql(expr.operand, row_fields, actor_fields, alias, actor, enums)
+        if operand is not None:
+            return f"(NOT {operand[0]})", operand[1]
+    return None
 
 
 def _emit_router_body(
@@ -657,14 +1083,25 @@ def _emit_router_body(
     iface_fields = []
     extract_lines = []
     validations = []
+    has_aggregates = any(isinstance(op, AggregateStatement) for op in selected.operations)
+
+    def validate_input(expr: str, type_name: str, reject: str) -> list[str]:
+        return _scalar_validation(expr, type_name, reject, refinements, exact_numeric=has_aggregates)
+
     for param in contract.params:
         reject = f"INVALID_{param.name.upper()}"
         opt_inner = _unwrap_optional(param.type_name)
         list_info = _unwrap_list(param.type_name)
         if opt_inner is not None:
+            is_uuid_opt = opt_inner == "UUID" or (opt_inner.startswith("Ref<") and opt_inner.endswith(">"))
             iface_fields.append(f"  {param.name}?: {_ts_type(opt_inner, refinements)} | null;")
-            extract_lines.append(f"  const {param.name} = input.{param.name} ?? null;")
-            for check_line in _scalar_validation(param.name, opt_inner, reject, refinements):
+            if is_uuid_opt:
+                extract_lines.append(
+                    f'  const {param.name} = typeof input.{param.name} === "string" ? input.{param.name}.toLowerCase() : (input.{param.name} ?? null);'
+                )
+            else:
+                extract_lines.append(f"  const {param.name} = input.{param.name} ?? null;")
+            for check_line in validate_input(param.name, opt_inner, reject):
                 validations.append(f"  if ({param.name} !== null) {{\n  {check_line}\n  }}")
         elif list_info is not None:
             elem_t, bound = list_info
@@ -679,35 +1116,51 @@ def _emit_router_body(
                 validations.append(f"  for (const _item of {param.name}) {{")
                 validations.append(f'    if (!_item || typeof _item !== "object") throw new HttpError(400, "{reject}");')
                 for fld in rec.fields:
-                    for check_line in _scalar_validation(f"_item.{fld.name}", fld.type_name, reject, refinements):
+                    for check_line in validate_input(f"_item.{fld.name}", fld.type_name, reject):
                         validations.append("  " + check_line)
                 validations.append("  }")
             else:
                 validations.append(f"  for (const _item of {param.name}) {{")
-                for check_line in _scalar_validation("_item", elem_t, reject, refinements):
+                for check_line in validate_input("_item", elem_t, reject):
                     validations.append("  " + check_line)
                 validations.append("  }")
         elif param.type_name in principals:
             pr = principals[param.type_name]
             iface_fields.append(f"  {param.name}: {param.type_name};")
-            extract_lines.append(f"  const {param.name} = input.{param.name};")
+            extract_lines.append(
+                f'  const {param.name} = input.{param.name} && typeof input.{param.name} === "object" '
+                f"? {{ ...input.{param.name} }} : input.{param.name};"
+            )
             validations.append(
                 f'  if (!{param.name} || typeof {param.name} !== "object") throw new HttpError(400, "{reject}");'
             )
             for fld in pr.fields:
                 validations.extend(
-                    _scalar_validation(f"{param.name}.{fld.name}", fld.type_name, reject, refinements)
+                    validate_input(f"{param.name}.{fld.name}", fld.type_name, reject)
                 )
+                if fld.type_name == "UUID" or (fld.type_name.startswith("Ref<") and fld.type_name.endswith(">")):
+                    validations.append(
+                        f"  {param.name}.{fld.name} = {param.name}.{fld.name}.toLowerCase();"
+                    )
                 if fld.type_name == "Enum" and fld.type_args:
                     allowed = ", ".join(repr(v) for v in fld.type_args)
                     validations.append(
                         f'  if (![{allowed}].includes({param.name}.{fld.name})) throw new HttpError(400, "{reject}");'
                     )
         else:
+            is_uuid_param = param.type_name == "UUID" or (param.type_name.startswith("Ref<") and param.type_name.endswith(">"))
             iface_fields.append(f"  {param.name}: {_ts_type(param.type_name, refinements)};")
-            extract_lines.append(f"  const {param.name} = input.{param.name};")
-            validations.extend(_scalar_validation(param.name, param.type_name, reject, refinements))
+            if is_uuid_param:
+                extract_lines.append(
+                    f'  const {param.name} = typeof input.{param.name} === "string" ? input.{param.name}.toLowerCase() : input.{param.name};'
+                )
+            else:
+                extract_lines.append(f"  const {param.name} = input.{param.name};")
+            validations.extend(validate_input(param.name, param.type_name, reject))
 
+    page = _unwrap_page(selected.return_type)
+    if page:
+        iface_fields.extend(["  cursor?: string | null;", "  limit?: number;"])
     params = ", ".join(param.name for param in contract.params)
 
     def _columns_of(kind_set: set[str], include_list: bool = False, include_rec: bool = False) -> dict[str, list[str]]:
@@ -732,60 +1185,239 @@ def _emit_router_body(
 
     pending_mutations: dict[str, list[AssignmentStatement]] = {}
     operation_lines: list[str] = []
-    if _uses_clock_now(selected.operations):
+    include_policies = [
+        policy for joins in selected.query_includes.values() for join in joins for policy in join.policies
+    ]
+    if _uses_clock_now([*selected.operations, *(ReturnStatement(p.expression) for p in include_policies)]):
         operation_lines.append("    const txNow = Date.now();")
-    result_binding = next(iter(constructs), None)
+    if selected.query_includes:
+        operation_lines.extend([
+            "    const $includes = new WeakMap<object, Record<string, unknown>>();",
+            "    const $projectRow = (row: any) => {",
+            "      const included = $includes.get(row);",
+            "      return included === undefined ? row : { ...row, included };",
+            "    };",
+            "    const $project = (value: any) => Array.isArray(value) ? value.map($projectRow) : $projectRow(value);",
+        ])
+    result_construct = _contract_result_construct(selected.operations)
+    result_binding = result_construct.binding if result_construct is not None else None
     def _render(e) -> str:
         return _ts_expr(e, entity_bindings, enum_names)
     value_names = set(selected.params) | set(selected.bindings)
     entity_list_types: dict[str, str] = {}
 
+    # Build independent top-level lookup locking lines in canonical deadlock-free order.
+    # For same-table lookups, acquire locks in deduplicated sorted runtime key order using
+    # type-aware key comparison (never lowercasing case-sensitive String primary keys), and
+    # fail closed with 409 ALIASED_ROW_MUTATION if two mutated bindings resolve to one row.
+    # Emit the block at the first early lookup site so preceding `ensure`/`let` run first.
+    mutated_bindings = {w.binding for w in selected.writes}
+    emitted_early_lookups: set[str] = set()
+    fabric_lock_keys: dict[str, str] = {}
+    early_lock_lines: list[str] = []
+    # Track mutated lookup bindings per table across ALL lookups (early + dependent) so
+    # dependent lookups like `b = Db.get(Account, a.peerId)` also fail closed with
+    # HTTP 409 ALIASED_ROW_MUTATION when both bindings resolve to the same primary key.
+    all_mutated_by_table: dict[str, list[str]] = {}
+    if not is_query:
+        for r_acc in selected.reads:
+            if r_acc.field == "__where__" or r_acc.binding not in mutated_bindings:
+                continue
+            t_name = _table(r_acc.entity)
+            if r_acc.binding not in all_mutated_by_table.setdefault(t_name, []):
+                all_mutated_by_table[t_name].append(r_acc.binding)
+    early_checked_tables: set[str] = set()
     if not is_query and len(selected.lock_order) > 1:
         lock_summary = ", ".join(f"{t}({b})" for t, b, _k in selected.lock_order)
-        operation_lines.append(f"    // Canonical lock order: [{lock_summary}]")
-
-    # Emit independent top-level lookups in canonical deadlock-free order when multiple exist
-    emitted_early_lookups: set[str] = set()
-    if not is_query and len(selected.lock_order) > 1:
+        early_lock_lines.append(f"    // Canonical lock order: [{lock_summary}]")
         top_lookup_by_binding = {
             op.binding: op
             for op in selected.operations
             if isinstance(op, LookupStatement)
         }
+        grouped_lookups: list[tuple[str, list[LookupStatement]]] = []
+        group_index: dict[str, int] = {}
         for _tbl, bname, _ksrc in selected.lock_order:
             op = top_lookup_by_binding.get(bname)
             if op is None:
                 continue
-            emitted_early_lookups.add(bname)
-            operation_lines.extend(
-                [
-                    f'    const {op.binding} = await trx("{_table(op.entity)}").where({{ id: {_ts_expr(op.key, entity_bindings, enum_names)} }}).forUpdate().first();',
-                    f'    if (!{op.binding}) throw new HttpError(404, "{op.reject_code}");',
-                ]
-            )
-            for fn_name, cmap in (
-                ("readMoney", money_columns),
-                ("readQuantity", quantity_columns),
-                ("readTimestamp", timestamp_columns),
-                ("readJson", json_columns),
-            ):
-                cols = cmap.get(op.entity, [])
-                if cols:
-                    operation_lines.append(
-                        f"    {fn_name}({op.binding}, {_ts_columns(cols)});"
+            tbl_name = _table(op.entity)
+            if tbl_name not in group_index:
+                group_index[tbl_name] = len(grouped_lookups)
+                grouped_lookups.append((tbl_name, []))
+            grouped_lookups[group_index[tbl_name]][1].append(op)
+
+        for tbl_name, ops_group in grouped_lookups:
+            ent_obj = entities_map.get(ops_group[0].entity)
+            id_field = next((f for f in ent_obj.fields if f.name == "id"), None) if ent_obj else None
+            id_type = id_field.type_name if id_field else "String"
+            is_uuid_pk = id_type == "UUID" or (id_type.startswith("Ref<") and id_type.endswith(">"))
+            is_num_pk = id_type in {"Int", "Quantity", "Currency", "Timestamp"}
+
+            def _norm_key(js_expr: str) -> str:
+                if is_uuid_pk:
+                    return f"String({js_expr}).toLowerCase()"
+                if is_num_pk:
+                    return f"Number({js_expr})"
+                return f"String({js_expr})"
+
+            sort_call = ".sort((a, b) => a - b)" if is_num_pk else ".sort()"
+            group_mutated = [op.binding for op in ops_group if op.binding in mutated_bindings]
+
+            if len(ops_group) == 1:
+                op = ops_group[0]
+                emitted_early_lookups.add(op.binding)
+                early_lock_lines.extend(
+                    [
+                        f'    const {op.binding} = await trx("{tbl_name}").where({{ id: {_ts_expr(op.key, entity_bindings, enum_names, fabric_names=fabric_names)} }}).forUpdate().first();',
+                        f'    if (!{op.binding}) throw new HttpError(404, "{op.reject_code}");',
+                    ]
+                )
+            elif len(ops_group) == 2:
+                op0, op1 = ops_group
+                emitted_early_lookups.add(op0.binding)
+                emitted_early_lookups.add(op1.binding)
+                keys = []
+                for op in (op0, op1):
+                    key = _ts_expr(op.key, entity_bindings, enum_names, fabric_names=fabric_names)
+                    if _has_fabric_call(op.key, fabric_names):
+                        kvar = f"_lkKey_{op.binding}"
+                        fabric_lock_keys[op.binding] = kvar
+                        early_lock_lines.append(f"    const {kvar} = {key};")
+                        key = kvar
+                    keys.append(key)
+                k0, k1 = keys
+                nk0 = _norm_key(k0)
+                nk1 = _norm_key(k1)
+                if len(group_mutated) >= 2:
+                    early_lock_lines.append(
+                        f'    if ({nk0} === {nk1}) throw new HttpError(409, "ALIASED_ROW_MUTATION");'
                     )
+                    if len(all_mutated_by_table.get(tbl_name, [])) == len(group_mutated):
+                        early_checked_tables.add(tbl_name)
+                early_lock_lines.extend(
+                    [
+                        f"    let {op0.binding}: any;",
+                        f"    let {op1.binding}: any;",
+                        f"    if ({nk0} <= {nk1}) {{",
+                        f'      {op0.binding} = await trx("{tbl_name}").where({{ id: {k0} }}).forUpdate().first();',
+                        f"      {op1.binding} = {nk1} === {nk0}",
+                        f"        ? ({op0.binding} ? structuredClone({op0.binding}) : {op0.binding})",
+                        f'        : await trx("{tbl_name}").where({{ id: {k1} }}).forUpdate().first();',
+                        "    } else {",
+                        f'      {op1.binding} = await trx("{tbl_name}").where({{ id: {k1} }}).forUpdate().first();',
+                        f'      {op0.binding} = await trx("{tbl_name}").where({{ id: {k0} }}).forUpdate().first();',
+                        "    }",
+                        f'    if (!{op0.binding}) throw new HttpError(404, "{op0.reject_code}");',
+                        f'    if (!{op1.binding}) throw new HttpError(404, "{op1.reject_code}");',
+                    ]
+                )
+            else:
+                key_vars: list[str] = []
+                mut_norm_vars: list[str] = []
+                for op in ops_group:
+                    emitted_early_lookups.add(op.binding)
+                    kvar = f"_lkKey_{op.binding}"
+                    key_vars.append(kvar)
+                    early_lock_lines.append(
+                        f"    const {kvar} = {_ts_expr(op.key, entity_bindings, enum_names, fabric_names=fabric_names)};"
+                    )
+                    if op.binding in mutated_bindings:
+                        mut_norm_vars.append(_norm_key(kvar))
+                if len(mut_norm_vars) >= 2:
+                    seen_var = f"_seenMut_{tbl_name}"
+                    early_lock_lines.extend(
+                        [
+                            f"    const {seen_var} = new Set<any>();",
+                            f"    for (const _mk of [{', '.join(mut_norm_vars)}]) {{",
+                            f'      if ({seen_var}.has(_mk)) throw new HttpError(409, "ALIASED_ROW_MUTATION");',
+                            f"      {seen_var}.add(_mk);",
+                            "    }",
+                        ]
+                    )
+                    if len(all_mutated_by_table.get(tbl_name, [])) == len(mut_norm_vars):
+                        early_checked_tables.add(tbl_name)
+                orig_var = f"_origKeys_{tbl_name}"
+                map_var = f"_lockedRows_{tbl_name}"
+                early_lock_lines.append(f"    const {orig_var} = new Map<any, any>();")
+                for kvar in key_vars:
+                    nk = _norm_key(kvar)
+                    early_lock_lines.append(f"    if (!{orig_var}.has({nk})) {orig_var}.set({nk}, {kvar});")
+                early_lock_lines.extend(
+                    [
+                        f"    const {map_var} = new Map<any, any>();",
+                        f"    for (const _nk of [...{orig_var}.keys()]{sort_call}) {{",
+                        f'      const _row = await trx("{tbl_name}").where({{ id: {orig_var}.get(_nk) }}).forUpdate().first();',
+                        f"      if (_row) {map_var}.set({_norm_key('_row.id')}, _row);",
+                        "    }",
+                    ]
+                )
+                for op, kvar in zip(ops_group, key_vars):
+                    raw_var = f"_raw_{op.binding}"
+                    early_lock_lines.extend(
+                        [
+                            f"    const {raw_var} = {map_var}.get({_norm_key(kvar)});",
+                            f'    if (!{raw_var}) throw new HttpError(404, "{op.reject_code}");',
+                            f"    const {op.binding} = structuredClone({raw_var});",
+                        ]
+                    )
+            for op in ops_group:
+                for fn_name, cmap in (
+                    ("readMoney", money_columns),
+                    ("readQuantity", quantity_columns),
+                    ("readTimestamp", timestamp_columns),
+                    ("readJson", json_columns),
+                ):
+                    cols = cmap.get(op.entity, [])
+                    if cols:
+                        early_lock_lines.append(
+                            f"    {fn_name}({op.binding}, {_ts_columns(cols)});"
+                        )
+
+    universal_alias_tables: set[str] = {
+        tbl
+        for tbl, bnames in all_mutated_by_table.items()
+        if len(bnames) >= 2 and tbl not in early_checked_tables
+    }
+    def _pk_norm_for_entity(entity_name: str, id_js: str) -> str:
+        ent_obj = entities_map.get(entity_name)
+        id_field = next((f for f in ent_obj.fields if f.name == "id"), None) if ent_obj else None
+        id_type = id_field.type_name if id_field else "String"
+        if id_type == "UUID" or (id_type.startswith("Ref<") and id_type.endswith(">")):
+            return f"String({id_js}).toLowerCase()"
+        if id_type in {"Int", "Quantity", "Currency", "Timestamp"}:
+            return f"Number({id_js})"
+        return f"String({id_js})"
+
+    for _utbl in sorted(universal_alias_tables):
+        operation_lines.append(f"    const _seenMutPk_{_utbl} = new Set<any>();")
+
+    early_locks_flushed = False
 
     def emit_ops(ops: list[Statement], indent: int = 4) -> None:
-        nonlocal result_binding
+        nonlocal result_binding, early_locks_flushed
         pad = " " * indent
         for operation in ops:
             if isinstance(operation, LookupStatement):
                 if operation.binding in emitted_early_lookups:
+                    if not early_locks_flushed:
+                        operation_lines.extend(early_lock_lines)
+                        for _eb in sorted(emitted_early_lookups):
+                            if _eb in mutated_bindings:
+                                _e_ent = selected.bindings.get(_eb, "")
+                                _e_tbl = _table(_e_ent)
+                                if _e_tbl in universal_alias_tables:
+                                    _epk = _pk_norm_for_entity(_e_ent, f"{_eb}.id")
+                                    operation_lines.append(
+                                        f'    if (_seenMutPk_{_e_tbl}.has({_epk})) throw new HttpError(409, "ALIASED_ROW_MUTATION");'
+                                    )
+                                    operation_lines.append(f"    _seenMutPk_{_e_tbl}.add({_epk});")
+                        early_locks_flushed = True
                     continue
                 lock_suffix = "" if is_query else ".forUpdate()"
                 operation_lines.extend(
                     [
-                        f'{pad}const {operation.binding} = await trx("{_table(operation.entity)}").where({{ id: {_ts_expr(operation.key, entity_bindings, enum_names)} }}){lock_suffix}.first();',
+                        f'{pad}const {operation.binding} = await trx("{_table(operation.entity)}").where({{ id: {_ts_expr(operation.key, entity_bindings, enum_names, fabric_names=fabric_names)} }}){lock_suffix}.first();',
                         f'{pad}if (!{operation.binding}) throw new HttpError(404, "{operation.reject_code}");',
                     ]
                 )
@@ -800,18 +1432,165 @@ def _emit_router_body(
                         operation_lines.append(
                             f"{pad}{fn_name}({operation.binding}, {_ts_columns(cols)});"
                         )
+                _ltbl = _table(operation.entity)
+                if not is_query and operation.binding in mutated_bindings and _ltbl in universal_alias_tables:
+                    _lpk = _pk_norm_for_entity(operation.entity, f"{operation.binding}.id")
+                    operation_lines.append(
+                        f'{pad}if (_seenMutPk_{_ltbl}.has({_lpk})) throw new HttpError(409, "ALIASED_ROW_MUTATION");'
+                    )
+                    operation_lines.append(f"{pad}_seenMutPk_{_ltbl}.add({_lpk});")
+            elif isinstance(operation, AggregateStatement):
+                operation_lines.extend(_emit_aggregate(operation, selected, system, enum_names, pad))
+                value_names.add(operation.binding)
             elif isinstance(operation, WhereStatement):
+                joins = selected.query_includes.get(operation.binding, [])
+                table = _table(operation.entity)
+                base_prefix = "$base." if joins else ""
                 filters = "".join(
                     _emit_where_filters(
                         operation.predicate,
                         operation.row_var,
                         entity_bindings,
                         value_names,
+                        fabric_names,
+                        table_alias=base_prefix,
                     )
                 )
-                operation_lines.append(
-                    f'{pad}const {operation.binding} = await trx("{_table(operation.entity)}"){filters}.limit({operation.limit});'
-                )
+                source = f'trx("{table}")'
+                join_projections = []
+                if joins:
+                    source = f'trx({{ $base: "{table}" }}).select("$base.*")'
+                    for index, join in enumerate(joins):
+                        table_alias = f"$join{index}"
+                        target = next(entity for entity in system.entities if entity.name == join.target)
+                        on = []
+                        projection_policies = []
+                        field_values: dict[str, str] = {}
+                        actor_value = ""
+                        if join.policies:
+                            assert selected.principal_param is not None
+                            actor_name, principal_type = selected.principal_param
+                            actor_fields = {fld.name: fld.type_name for fld in principals[principal_type].fields}
+                            row_fields = {fld.name: fld.type_name for fld in target.fields}
+                            field_values = {
+                                **{f"actor.{name}": f"actor.{name}" for name in actor_fields},
+                                **{f"row.{name}": f"row.{_col(name)}" for name in row_fields},
+                                "actor": "actor",
+                                "$readPolicy": "",
+                            }
+                            for pol in join.policies:
+                                sql = _join_policy_sql(pol.expression, row_fields, actor_fields, table_alias, actor_name, enum_names)
+                                if sql is None:
+                                    projection_policies.append(pol)
+                                else:
+                                    on.append(f".andOn(trx.raw({json.dumps(sql[0])}, [{', '.join(sql[1])}]))")
+                            if projection_policies:
+                                props = []
+                                for name, type_name in actor_fields.items():
+                                    value = f"{actor_name}.{name}"
+                                    if _unwrap_optional(type_name) is not None:
+                                        value += " ?? null"
+                                    props.append(f'["{name}"]: {value}')
+                                actor_value = "{ " + ", ".join(props) + " }"
+                        fk = f'"$base.{_col(join.field)}", "{table_alias}.id"'
+                        join_table = f'{{ {table_alias}: "{_table(join.target)}" }}'
+                        if on:
+                            source += f".leftJoin({join_table}, function (this: any) {{ this.on({fk}){''.join(on)}; }})"
+                        else:
+                            source += f".leftJoin({join_table}, {fk})"
+                        cols = [(_col(fld.name), f"$joined{index}_{pos}") for pos, fld in enumerate(target.fields)]
+                        join_projections.append((cols, projection_policies, field_values, actor_value))
+                        aliases = ", ".join(f'{alias}: "{table_alias}.{col}"' for col, alias in cols)
+                        source += f".select({{ {aliases} }})"
+                columns = [(base_prefix + _col(name), direction) for name, direction in operation.order_by]
+                ordering = "".join(f'.orderBy("{column}", "{direction}")' for column, direction in columns)
+                if operation.binding == selected.query_page_binding:
+                    assert page
+                    fields = {fld.name: fld for fld in entities_map[operation.entity].fields}
+                    order_keys = []
+                    cursor_cols = []
+                    timestamp_aliases = []
+                    for index, ((name, _), (column, direction)) in enumerate(zip(operation.order_by, columns)):
+                        fld = fields[name]
+                        inner = _unwrap_optional(fld.type_name)
+                        base = _resolve_base_type(inner or fld.type_name, refinements)
+                        key = dict(column=column, direction=direction, nullable=inner is not None and name != "id",
+                                   kind="UUID" if _unwrap_ref(base) else base)
+                        if base == "Enum":
+                            refinement = refinements.get(inner or fld.type_name)
+                            key["variants"] = refinement.base_args if refinement else fld.type_args
+                        order_keys.append(key)
+                        if base == "Timestamp":
+                            # pg's Date parser truncates to milliseconds. Keep the exact sort value.
+                            alias = f"$cursor{index}"
+                            fmt = """to_char(?? AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as ??"""
+                            if not joins and not timestamp_aliases:
+                                source += '.select("*")'
+                            source += f".select(trx.raw({json.dumps(fmt)}, {json.dumps([column, alias])}))"
+                            cursor_cols.append(f"$lastRow.{alias}")
+                            timestamp_aliases.append(alias)
+                        else:
+                            cursor_cols.append(f"$lastRow.{_col(name)}")
+                    validations.extend([
+                        f"  const $pageOrder = {json.dumps(order_keys)} as const;",
+                        "  const $pageCursor = $decodePageCursor(input.cursor, $pageOrder);",
+                        f"  const $limit = $pageLimit(input.limit, {operation.limit or page[1]}, {page[1]});",
+                    ])
+                    operation_lines.extend([
+                        f"{pad}const $pageQuery = {source}{filters}{ordering};",
+                        f"{pad}if ($pageCursor) $afterPageCursor($pageQuery, $pageOrder, $pageCursor);",
+                        f"{pad}const {operation.binding} = await $pageQuery.limit($limit + 1);",
+                        f"{pad}let $nextCursor: string | null = null;",
+                        f"{pad}if ({operation.binding}.length > $limit) {{",
+                        f"{pad}  {operation.binding}.pop();",
+                        f"{pad}  const $lastRow = {operation.binding}[$limit - 1];",
+                        f'{pad}  $nextCursor = Buffer.from(JSON.stringify([{", ".join(cursor_cols)}])).toString("base64url");',
+                        f"{pad}}}",
+                    ])
+                    if timestamp_aliases:
+                        deletes = " ".join(f"delete $row.{alias};" for alias in timestamp_aliases)
+                        operation_lines.append(f"{pad}for (const $row of {operation.binding}) {{ {deletes} }}")
+                else:
+                    operation_lines.append(
+                        f"{pad}const {operation.binding} = await {source}{filters}{ordering}.limit({operation.limit});"
+                    )
+                if joins:
+                    operation_lines.append(f"{pad}for (const $row of {operation.binding}) {{")
+                    operation_lines.append(f"{pad}  const $joined: Record<string, unknown> = Object.create(null);")
+                    for index, (join, projection) in enumerate(zip(joins, join_projections)):
+                        cols, projection_policies, field_values, actor_value = projection
+                        target_var = f"$target{index}"
+                        mapped = ", ".join(f'["{col}"]: $row.{alias}' for col, alias in cols)
+                        operation_lines.append(f"{pad}  const {target_var} = {{ {mapped} }};")
+                        for _, alias in cols:
+                            operation_lines.append(f"{pad}  delete $row.{alias};")
+                        prop = f'$joined["{join.field}"]'
+                        operation_lines.append(f"{pad}  {prop} = null;")
+                        operation_lines.append(f"{pad}  if ({target_var}.id != null) {{")
+                        for fn_name, cmap in (
+                            ("readMoney", money_columns),
+                            ("readQuantity", quantity_columns),
+                            ("readTimestamp", timestamp_columns),
+                            ("readJson", json_columns),
+                        ):
+                            if cols_to_read := cmap.get(join.target):
+                                operation_lines.append(
+                                    f"{pad}    {fn_name}({target_var}, {_ts_columns(cols_to_read)});"
+                                )
+                        if projection_policies:
+                            conditions = " && ".join(
+                                f"({_ts_expr(pol.expression, {'row'}, enum_names, field_values, fabric_names, adts)} === true)"
+                                for pol in projection_policies
+                            )
+                            operation_lines.append(
+                                f"{pad}    if (await (async (row: any, actor: any) => {conditions})"
+                                f"({target_var}, {actor_value})) {prop} = {target_var};"
+                            )
+                        else:
+                            operation_lines.append(f"{pad}    {prop} = {target_var};")
+                        operation_lines.append(f"{pad}  }}")
+                    operation_lines.append(f"{pad}  $includes.set($row, $joined);")
+                    operation_lines.append(f"{pad}}}")
                 ent_cols_ops: list[str] = []
                 for fn_name, cmap in (
                     ("readMoney", money_columns),
@@ -830,13 +1609,23 @@ def _emit_router_body(
                 value_names.add(operation.binding)
                 entity_list_types[operation.binding] = operation.entity
             elif isinstance(operation, ReturnStatement):
-                result_binding = f"_ret_{contract.name}"
-                operation_lines.append(
-                    f"{pad}const {result_binding} = {_ts_expr(operation.value, entity_bindings, enum_names, fabric_names=fabric_names, adts=adts)};"
-                )
+                if is_query:
+                    body = _ts_expr(operation.value, entity_bindings, enum_names, fabric_names=fabric_names, adts=adts, entity_list_vars=set(entity_list_types))
+                    if selected.query_includes:
+                        body = f"$project({body})"
+                    if page:
+                        body = f"{{ items: {body}, next_cursor: $nextCursor }}"
+                    operation_lines.append(
+                        f"{pad}return {{ status: 200, body: {body} }};"
+                    )
+                else:
+                    result_binding = f"_ret_{contract.name}"
+                    operation_lines.append(
+                        f"{pad}const {result_binding} = {_ts_expr(operation.value, entity_bindings, enum_names, fabric_names=fabric_names, adts=adts, entity_list_vars=set(entity_list_types))};"
+                    )
             elif isinstance(operation, EnsureStatement):
                 operation_lines.append(
-                    f'{pad}if (!({_ts_expr(operation.condition, entity_bindings, enum_names, fabric_names=fabric_names, adts=adts)})) throw new HttpError(400, "{operation.reject_code}");'
+                    f'{pad}if (!({_ts_expr(operation.condition, entity_bindings, enum_names, fabric_names=fabric_names, adts=adts, entity_list_vars=set(entity_list_types))})) throw new HttpError(400, "{operation.reject_code}");'
                 )
             elif isinstance(operation, LetStatement):
                 type_ann = (
@@ -845,12 +1634,12 @@ def _emit_router_body(
                     else ""
                 )
                 operation_lines.append(
-                    f"{pad}let {operation.binding}{type_ann} = {_ts_expr(operation.value, entity_bindings, enum_names, fabric_names=fabric_names, adts=adts)};"
+                    f"{pad}let {operation.binding}{type_ann} = {_ts_expr(operation.value, entity_bindings, enum_names, fabric_names=fabric_names, adts=adts, entity_list_vars=set(entity_list_types))};"
                 )
                 value_names.add(operation.binding)
             elif isinstance(operation, SetStatement):
                 operation_lines.append(
-                    f"{pad}{operation.target} {operation.op} {_ts_expr(operation.value, entity_bindings, enum_names, fabric_names=fabric_names, adts=adts)};"
+                    f"{pad}{operation.target} {operation.op} {_ts_expr(operation.value, entity_bindings, enum_names, fabric_names=fabric_names, adts=adts, entity_list_vars=set(entity_list_types))};"
                 )
             elif isinstance(operation, AssignmentStatement):
                 binding = operation.target.target
@@ -864,19 +1653,19 @@ def _emit_router_body(
                     )
                 if operation.op == "-=":
                     operation_lines.append(
-                        f"{pad}{binding.name}.{_col(operation.target.field)} -= {_ts_expr(operation.value, entity_bindings, enum_names, fabric_names=fabric_names, adts=adts)};"
+                        f"{pad}{binding.name}.{_col(operation.target.field)} -= {_ts_expr(operation.value, entity_bindings, enum_names, fabric_names=fabric_names, adts=adts, entity_list_vars=set(entity_list_types))};"
                     )
                 elif operation.op == "+=":
                     operation_lines.append(
-                        f"{pad}{binding.name}.{_col(operation.target.field)} += {_ts_expr(operation.value, entity_bindings, enum_names, fabric_names=fabric_names, adts=adts)};"
+                        f"{pad}{binding.name}.{_col(operation.target.field)} += {_ts_expr(operation.value, entity_bindings, enum_names, fabric_names=fabric_names, adts=adts, entity_list_vars=set(entity_list_types))};"
                     )
                 else:
                     operation_lines.append(
-                        f"{pad}{binding.name}.{_col(operation.target.field)} = {_ts_expr(operation.value, entity_bindings, enum_names, fabric_names=fabric_names, adts=adts)};"
+                        f"{pad}{binding.name}.{_col(operation.target.field)} = {_ts_expr(operation.value, entity_bindings, enum_names, fabric_names=fabric_names, adts=adts, entity_list_vars=set(entity_list_types))};"
                     )
             elif isinstance(operation, IfStatement):
                 operation_lines.append(
-                    f"{pad}if ({_ts_expr(operation.condition, entity_bindings, enum_names, fabric_names=fabric_names, adts=adts)}) {{"
+                    f"{pad}if ({_ts_expr(operation.condition, entity_bindings, enum_names, fabric_names=fabric_names, adts=adts, entity_list_vars=set(entity_list_types))}) {{"
                 )
                 emit_ops(operation.then_body, indent + 2)
                 if operation.else_body:
@@ -894,7 +1683,7 @@ def _emit_router_body(
                     entity_bindings.add(operation.binding)
                     added_entity_binding = True
                 operation_lines.append(
-                    f"{pad}for (const {operation.binding} of {_ts_expr(operation.iterable, entity_bindings, enum_names, fabric_names=fabric_names, adts=adts)}) {{"
+                    f"{pad}for (const {operation.binding} of {_ts_expr(operation.iterable, entity_bindings, enum_names, fabric_names=fabric_names, adts=adts, entity_list_vars=set(entity_list_types))}) {{"
                 )
                 emit_ops(operation.body, indent + 2)
                 operation_lines.append(f"{pad}}}")
@@ -907,6 +1696,7 @@ def _emit_router_body(
                     enum_names,
                     fabric_names=fabric_names,
                     adts=adts,
+                    entity_list_vars=set(entity_list_types),
                 )
                 operation_lines.append(f"{pad}while ({cond_ts}) {{")
                 emit_ops(operation.body, indent + 2)
@@ -931,6 +1721,7 @@ def _emit_router_body(
                         quantity_columns,
                         timestamp_columns,
                         json_columns,
+                        fabric_lock_keys=fabric_lock_keys,
                     )
                 )
             elif isinstance(operation, OutcomeStatement):
@@ -947,7 +1738,7 @@ def _emit_router_body(
 {pad}  contract_name: "{contract.name}",
 {pad}  idempotency_key: {idempotency},
 {pad}  effect_name: "{effect}",
-{pad}  payload: JSON.stringify({{ eventId: stableEventId({idempotency}, "{effect}"), data: {_ts_expr(operation.value, entity_bindings, enum_names)} }})
+{pad}  payload: JSON.stringify({{ eventId: stableEventId({idempotency}, "{effect}"), data: {_ts_expr(operation.value, entity_bindings, enum_names, fabric_names=fabric_names)} }})
 {pad}}});'''
                 )
 
@@ -991,9 +1782,19 @@ def _emit_router_body(
 '''
         hash_line = f'  const requestHash = createHash("sha256").update(canonical({{ {params} }})).digest("hex");\n'
     else:
-        operation_lines.append(
-            f"    return {{ status: 200, body: {body_expr} }};"
-        )
+        def _ts_def_returns(ops) -> bool:
+            for op in ops:
+                if isinstance(op, ReturnStatement):
+                    return True
+                if isinstance(op, IfStatement) and op.else_body:
+                    if _ts_def_returns(op.then_body) and _ts_def_returns(op.else_body):
+                        return True
+            return False
+
+        if not (is_query and _ts_def_returns(selected.operations)):
+            operation_lines.append(
+                f"    return {{ status: 200, body: {body_expr} }};"
+            )
         claim_block = ""
         hash_line = ""
 
@@ -1009,7 +1810,7 @@ def _emit_router_body(
     if (pgCode === "23505") return res.status(409).json({ error: "DUPLICATE_RESOURCE" });
     return res.status(500).json({ error: "TRANSACTION_FAILURE" });
   }'''
-    if params:
+    if params or page:
         if p_param is not None:
             non_p_params = ", ".join(param.name for param in contract.params if param.name != p_param)
             if is_query:
@@ -1043,6 +1844,36 @@ def _emit_router_body(
 }});
 '''
 
+    advisory_lock_lines = ""
+    if not is_query:
+        entities_by_name = {ent.name: ent for ent in system.entities}
+        touched_ent_names = sorted(
+            {
+                selected.bindings[b]
+                for b in (
+                    {w.binding for w in selected.writes}
+                    | {c.binding for c in selected.creates}
+                )
+                if b in selected.bindings
+            }
+        )
+        lock_stmts = []
+        for ent_name in touched_ent_names:
+            ent_obj = entities_by_name.get(ent_name)
+            if ent_obj is None:
+                continue
+            needs_lock = any(
+                getattr(inv, "scope", None) == "pairwise" for inv in ent_obj.invariants
+            ) or any(
+                getattr(uq, "where", None) is not None for uq in getattr(ent_obj, "uniques", [])
+            )
+            if needs_lock:
+                lock_key = _advisory_lock_key(system.name, ent_name)
+                lock_stmts.append(
+                    f'    if (typeof (trx as any).raw === "function") await (trx as any).raw("SELECT pg_advisory_xact_lock(?)", [{lock_key}]);\n'
+                )
+        advisory_lock_lines = "".join(lock_stmts)
+
     return f'''export interface {input_iface} {{
 {iface_body}
 }}
@@ -1051,11 +1882,16 @@ export async function {execute_fn}(input: {input_iface}): Promise<{{ status: num
 {extracts}
 {checks}
 {hash_line}  return await db.transaction(async (trx: any) => {{
-{claim_block}{operations}
+{advisory_lock_lines}{claim_block}{operations}
   }});
 }}
 
 {route_handler}'''
+
+
+def _advisory_lock_key(system_name: str, entity_name: str) -> int:
+    digest = hashlib.sha256(f"{system_name}.{entity_name}".encode("utf-8")).digest()
+    return int.from_bytes(digest[:4], byteorder="big", signed=True)
 
 
 def _ts_type(type_name: str, refinements: dict | None = None) -> str:
@@ -1083,13 +1919,15 @@ def _ts_type(type_name: str, refinements: dict | None = None) -> str:
     return type_name
 
 
-def _emit_stitch_decl(stitch: StitchDecl) -> str:
+def _emit_stitch_decl(stitch: StitchDecl, refinements: dict | None = None) -> str:
+    if not stitch.items:
+        return f"export type {stitch.name} = never;"
     lines = []
     lines.append(f"export type {stitch.name} =")
     for item in stitch.items:
         props = []
         for param in item.params:
-            props.append(f"{param.name}: {_ts_type(param.type_name)}")
+            props.append(f"{param.name}: {_ts_type(param.type_name, refinements)}")
         props_str = "; ".join(props)
         if props_str:
             lines.append(f'  | {{ type: "{item.name}"; {props_str} }}')
@@ -1124,6 +1962,8 @@ def _ts_seam_expr(
             return str(to_minor_units(expr.value))
         return str(expr.value)
     if isinstance(expr, UnaryExpr):
+        if expr.op == "-":
+            return f"(-{_ts_seam_expr(expr.operand, member_vars, locals_set, fabric_names, adts)})"
         return f"(!{_ts_seam_expr(expr.operand, member_vars, locals_set, fabric_names, adts)})"
     if isinstance(expr, FieldExpr):
         if isinstance(expr.target, NameExpr) and expr.target.name in locals_set:
@@ -1132,6 +1972,8 @@ def _ts_seam_expr(
     if isinstance(expr, BinaryExpr):
         left_str = _ts_seam_expr(expr.left, member_vars, locals_set, fabric_names, adts)
         right_str = _ts_seam_expr(expr.right, member_vars, locals_set, fabric_names, adts)
+        if expr.op == "==>":
+            return f"((!({left_str})) || ({right_str}))"
         op = {"==": "===", "!=": "!=="}.get(expr.op, expr.op)
         rendered = f"({left_str} {op} {right_str})"
         if expr.op == "/":
@@ -1140,6 +1982,17 @@ def _ts_seam_expr(
     if isinstance(expr, CallExpr):
         if expr.function == "UUID.generate":
             return "randomUUID()"
+        if expr.function == "distinct" and len(expr.args) >= 2:
+            rendered = [_ts_seam_expr(a, member_vars, locals_set, fabric_names, adts) for a in expr.args]
+            if len(rendered) == 2:
+                return f"({rendered[0]} !== {rendered[1]})"
+            params_d = ", ".join(f"_d{i}: any" for i in range(len(rendered)))
+            checks_d = " && ".join(
+                f"(_d{i} !== _d{j})"
+                for i in range(len(rendered))
+                for j in range(i + 1, len(rendered))
+            )
+            return f"(({params_d}) => ({checks_d}))({', '.join(rendered)})"
         if adts:
             for adt in adts.values():
                 vdef = next((v for v in adt.variants if v.name == expr.function), None)
@@ -1150,13 +2003,10 @@ def _ts_seam_expr(
                     ]
                     return f"({{ {', '.join(f_parts)} }})"
         if "." in expr.function:
-            mod_name, _fn_part = expr.function.split(".", 1)
-            prefix = "_fabric_" if (fabric_names and mod_name in fabric_names) else "_forge_"
-            fn_ident = prefix + expr.function.replace(".", "_")
             args_str = ", ".join(
                 _ts_seam_expr(a, member_vars, locals_set, fabric_names, adts) for a in expr.args
             )
-            return f"{fn_ident}({args_str})"
+            return _ts_foreign_call(expr.function, args_str, fabric_names)
     raise ValueError(f"unsupported seam expression {type(expr).__name__}")
 
 
@@ -1237,8 +2087,14 @@ def _ts_seam_stmt(
                 arm_body = "\n".join(arm_body_lines)
                 lines.append(f'{spacing}  case "{vname}": {{\n{arm_body}\n{spacing}    break;\n{spacing}  }}')
         if not has_wildcard:
+            # TypeScript only narrows the whole event to never for a union.
+            exhaustiveness = (
+                f"{spacing}    const _exhaustive: never = {subj_str};\n"
+                if len(stitch_items) != 1
+                else ""
+            )
             lines.append(
-                f'{spacing}  default: {{\n{spacing}    const _exhaustive: never = {subj_str};\n'
+                f'{spacing}  default: {{\n{exhaustiveness}'
                 f'{spacing}    throw new HttpError(400, "UNKNOWN_STITCH_EVENT");\n{spacing}  }}'
             )
         lines.append(f"{spacing}}}")
@@ -1535,6 +2391,7 @@ def _emit_fabrics_for_system(
         FABRIC_POOL_HELPER,
         NATIVE_BRIDGE_HELPER,
         PYTHON_BRIDGE_HELPER,
+        TYPESCRIPT_BRIDGE_HELPER,
         get_adapter,
     )
 
@@ -1546,17 +2403,25 @@ def _emit_fabrics_for_system(
         out.append(FABRIC_POOL_HELPER.strip())
         helpers.add("pool")
     for fd in decls:
+        adapter = get_adapter(fd.lang)
         if fd.lang == "python" and "python" not in helpers:
             out.append(PYTHON_BRIDGE_HELPER.strip())
             helpers.add("python")
         elif fd.lang in {"native", "cpp", "rust", "go"} and "native" not in helpers:
             out.append(NATIVE_BRIDGE_HELPER.strip())
             helpers.add("native")
-        adapter = get_adapter(fd.lang)
+        elif adapter is not None and adapter.lang == "typescript" and "typescript" not in helpers:
+            out.append(TYPESCRIPT_BRIDGE_HELPER.strip())
+            helpers.add("typescript")
         meta = getattr(fd, "resolved_meta", None)
         if adapter is not None and meta is not None:
             bridge = adapter.emit_ts_bridge(fd, meta, records, refinements)
             if bridge:
+                out.append(
+                    f"const _fabricOptions_{fd.name}: _FabricOptions = {{ "
+                    f"name: {json.dumps(fd.name)}, maxPayloadBytes: {fd.max_payload_kb * 1024}, "
+                    f"breakerFailures: {fd.breaker_failures}, breakerCooldownMs: {fd.breaker_cooldown_ms} }};"
+                )
                 out.append(bridge)
     return out
 
@@ -1614,68 +2479,180 @@ def emit_typescript_system(
     return emit_typescript_program([system], transitions)
 
 
+_WORKFLOW_FABRIC_HELPER = """
+async function _withWorkflowLease<T>(runId: string, claimedBy: string | undefined, run: () => Promise<T>): Promise<T> {
+  if (db.client?.config?.client !== 'pg') return run();
+  const owner = randomUUID();
+  const lease = () => db.raw("now() + interval '30 seconds'");
+  const claimed = await db('lx_workflow_runs').where({ run_id: runId })
+    .whereRaw('(locked_until IS NULL OR locked_until < now() OR locked_by = ?)', [claimedBy ?? owner])
+    .update({ locked_by: owner, locked_until: lease() });
+  if (!claimed) throw new HttpError(409, 'WORKFLOW_ALREADY_RUNNING');
+  const ownedRun = () => db('lx_workflow_runs').where({ run_id: runId, locked_by: owner });
+  const heartbeat = setInterval(() => {
+    ownedRun().update({ locked_until: lease() }).catch(() => {});
+  }, 10000);
+  try {
+    return await run();
+  } finally {
+    clearInterval(heartbeat);
+    await ownedRun().update({ locked_by: null, locked_until: null });
+  }
+}
+
+function _workflowStepResults(run: any): Record<string, unknown> {
+  return typeof run.step_results === 'string' ? JSON.parse(run.step_results) : (run.step_results ?? {});
+}
+
+async function _retryWorkflowFabric<T>(retries: number, call: () => Promise<T>): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await call();
+    } catch (err) {
+      if (attempt >= retries || !(err instanceof HttpError) ||
+          (err.code !== 'FABRIC_RUNTIME_ERROR' && err.code !== 'FABRIC_TIMEOUT')) throw err;
+      await new Promise((resolve) => setTimeout(resolve, Math.min(5000, 200 * 2 ** attempt)));
+    }
+  }
+}
+
+async function _checkpointWorkflowCall<T>(
+  runId: string, stepIndex: number, stepName: string, value: T, completedSteps: string[], outcomes: Record<string, string>
+): Promise<T> {
+  return db.transaction(async (trx: any) => {
+    const run = await trx('lx_workflow_runs').where({ run_id: runId }).forUpdate().first();
+    const results = _workflowStepResults(run);
+    if (Object.hasOwn(results, stepName)) return results[stepName] as T;
+    await trx('lx_workflow_steps').insert({
+      run_id: runId, step_index: stepIndex, step_name: stepName, status: 'completed',
+    });
+    await trx('lx_workflow_runs').where({ run_id: runId }).update({
+      step_results: JSON.stringify({ ...results, [stepName]: value === undefined ? null : value }),
+      completed_steps: JSON.stringify([...completedSteps, stepName]),
+      outcomes: JSON.stringify(outcomes),
+      updated_at: trx.fn.now(),
+    });
+    return value === undefined ? (null as T) : value;
+  });
+}
+"""
+
+
 def _emit_workflow_decl(wf: Any, refinements: dict | None = None, adts: dict | None = None) -> str:
     fn_name = f"run{wf.name}Workflow"
     input_iface = f"{wf.name}WorkflowInput"
     fields_str = "; ".join(f"{p.name}: {_ts_type(p.type_name, refinements)}" for p in wf.params)
-    extract = "\n".join(f"  const {p.name} = input.{p.name};" for p in wf.params)
-    step_lines: list[str] = [
-        "  const runId = opts?.runId || randomUUID();",
-        "  const existingRun = await db('lx_workflow_runs').where({ run_id: runId }).first();",
+    has_calls = any(isinstance(st, WorkflowCallStep) for st in wf.steps)
+    name_map = {p.name: f"input.{p.name}" for p in wf.params} if has_calls else {}
+    extract = "" if has_calls else "\n".join(f"  const {p.name} = input.{p.name};" for p in wf.params)
+    step_lines = ["  const runId = opts?.runId || randomUUID();"]
+    if has_calls:
+        name_map["Clock.now"] = "Date.now()"
+        step_lines.extend([
+            "  await db('lx_workflow_runs').insert({",
+            f"    run_id: runId, workflow_name: {json.dumps(wf.name)}, input_json: JSON.stringify(input), status: 'running',",
+            "  }).onConflict('run_id').ignore();",
+            "  return _withWorkflowLease(runId, opts?.claimedBy, async () => {",
+        ])
+    lease_body = len(step_lines)
+    step_lines.append("  const existingRun = await db('lx_workflow_runs').where({ run_id: runId }).first();")
+    if has_calls:
+        step_lines.append(
+            f"  if (existingRun.workflow_name !== {json.dumps(wf.name)}) throw new HttpError(409, 'WORKFLOW_RUN_MISMATCH');"
+        )
+    step_lines.extend([
         "  if (existingRun && existingRun.status === 'completed') {",
         "    const cSteps = typeof existingRun.completed_steps === 'string' ? JSON.parse(existingRun.completed_steps) : (existingRun.completed_steps || []);",
         "    const cOuts = typeof existingRun.outcomes === 'string' ? JSON.parse(existingRun.outcomes) : (existingRun.outcomes || {});",
         "    return { ok: true, runId, status: 'completed', completedSteps: cSteps, outcomes: cOuts };",
         "  }",
-        "  if (!existingRun) {",
-        "    await db('lx_workflow_runs').insert({",
-        "      run_id: runId,",
-        f"      workflow_name: {json.dumps(wf.name)},",
-        "      input_json: JSON.stringify(input),",
-        "      status: 'running',",
-        "      completed_steps: JSON.stringify([]),",
-        "      outcomes: JSON.stringify({}),",
-        "    });",
-        "  } else {",
-        "    await db('lx_workflow_runs').where({ run_id: runId }).update({ status: 'running', error_code: null, updated_at: db.fn.now() });",
-        "  }",
+    ])
+    if has_calls:
+        step_lines.extend([
+            "  if (existingRun.status === 'failed' || existingRun.status === 'compensated') {",
+            "    throw new HttpError(409, existingRun.error_code || 'WORKFLOW_FAILED');",
+            "  }",
+            "  input = typeof existingRun.input_json === 'string' ? JSON.parse(existingRun.input_json) : existingRun.input_json;",
+            "  const stepResults = _workflowStepResults(existingRun);",
+        ])
+    else:
+        step_lines.extend([
+            "  if (!existingRun) {",
+            "    await db('lx_workflow_runs').insert({",
+            "      run_id: runId,",
+            f"      workflow_name: {json.dumps(wf.name)},",
+            "      input_json: JSON.stringify(input),",
+            "      status: 'running',",
+            "      completed_steps: JSON.stringify([]),",
+            "      outcomes: JSON.stringify({}),",
+            "    });",
+            "  } else {",
+            "    await db('lx_workflow_runs').where({ run_id: runId }).update({ status: 'running', error_code: null, updated_at: db.fn.now() });",
+            "  }",
+        ])
+    step_lines.extend([
         "  const compensations: Array<{ stepIndex: number; fn: () => Promise<void> }> = [];",
         "  const completedSteps: string[] = [];",
         "  const outcomes: Record<string, string> = {};",
         "  try {",
-    ]
+    ])
+
+    def render(expr: Any) -> str:
+        return _ts_expr(expr, set(), set(), name_map, None, adts)
+
     for idx, st in enumerate(wf.steps):
-        args_js = ", ".join(
-            f"{k}: {_ts_expr(v, set(), set(), None, None, adts)}" for k, v in st.args.items()
-        )
         res_var = f"_stepRes_{idx}"
         ex_var = f"_existingStep_{idx}"
         out_var = f"_stepOutcome_{idx}"
-        step_lines.extend(
-            [
-                f"    const {ex_var} = await db('lx_workflow_steps').where({{ run_id: runId, step_index: {idx} }}).first();",
-                f"    let {out_var}: string | null = null;",
-                f"    if ({ex_var} && {ex_var}.status === 'completed') {{",
-                f"      {out_var} = {ex_var}.outcome ? String({ex_var}.outcome) : null;",
-                f"      completedSteps.push({repr(st.name)});",
-                f"      if ({out_var}) outcomes[{repr(st.name)}] = {out_var};",
-                "    } else {",
-                f"      const {res_var} = await {_router_name(st.contract)}Execute({{ {args_js} }});",
-                f"      {out_var} = {res_var}?.body?.outcome ? String({res_var}.body.outcome) : null;",
-                f"      if ({ex_var}) {{",
-                f"        await db('lx_workflow_steps').where({{ run_id: runId, step_index: {idx} }}).update({{ status: 'completed', outcome: {out_var}, error_code: null, updated_at: db.fn.now() }});",
-                "      } else {",
-                f"        await db('lx_workflow_steps').insert({{ run_id: runId, step_index: {idx}, step_name: {repr(st.name)}, status: 'completed', outcome: {out_var} }});",
-                "      }",
-                f"      completedSteps.push({repr(st.name)});",
-                f"      if ({out_var}) outcomes[{repr(st.name)}] = {out_var};",
-                "      await db('lx_workflow_runs').where({ run_id: runId }).update({ completed_steps: JSON.stringify(completedSteps), outcomes: JSON.stringify(outcomes), updated_at: db.fn.now() });",
+        if isinstance(st, WorkflowCallStep):
+            step_name = json.dumps(st.name)
+            by_name = dict(st.args)
+            sig = st.resolved_sig
+            assert sig is not None
+            args_js = ", ".join(render(by_name[p.name]) for p in sig.params)
+            options = f"idempotencyKey: existingRun.run_id + ':' + {step_name}"
+            if st.timeout_ms is not None:
+                options += f", timeoutMs: {st.timeout_ms}"
+            fabric_fn = st.function.replace(".", "_")
+            step_lines.extend([
+                f"    const {ex_var} = Object.hasOwn(stepResults, {step_name});",
+                f"    let {res_var} = stepResults[{step_name}] as {_ts_type(sig.return_type, refinements)};",
+                f"    if (!{ex_var}) {{",
+                f"      const _callArgs = [{args_js}] as const;",
+                f"      const result = await _retryWorkflowFabric({st.retries}, () => _fabric_{fabric_fn}(..._callArgs, {{ {options} }}));",
+                f"      {res_var} = await _checkpointWorkflowCall(runId, {idx}, {step_name}, result, completedSteps, outcomes);",
                 "    }",
-            ]
-        )
+                f"    completedSteps.push({step_name});",
+            ])
+            if st.result is not None:
+                name_map[st.result] = res_var
+        else:
+            args_js = ", ".join(f"{k}: {render(v)}" for k, v in st.args.items())
+            step_lines.extend(
+                [
+                    f"    const {ex_var} = await db('lx_workflow_steps').where({{ run_id: runId, step_index: {idx} }}).first();",
+                    f"    let {out_var}: string | null = null;",
+                    f"    if ({ex_var} && {ex_var}.status === 'completed') {{",
+                    f"      {out_var} = {ex_var}.outcome ? String({ex_var}.outcome) : null;",
+                    f"      completedSteps.push({repr(st.name)});",
+                    f"      if ({out_var}) outcomes[{repr(st.name)}] = {out_var};",
+                    "    } else {",
+                    f"      const {res_var} = await {_router_name(st.contract)}Execute({{ {args_js} }});",
+                    f"      {out_var} = {res_var}?.body?.outcome ? String({res_var}.body.outcome) : null;",
+                    f"      if ({ex_var}) {{",
+                    f"        await db('lx_workflow_steps').where({{ run_id: runId, step_index: {idx} }}).update({{ status: 'completed', outcome: {out_var}, error_code: null, updated_at: db.fn.now() }});",
+                    "      } else {",
+                    f"        await db('lx_workflow_steps').insert({{ run_id: runId, step_index: {idx}, step_name: {repr(st.name)}, status: 'completed', outcome: {out_var} }});",
+                    "      }",
+                    f"      completedSteps.push({repr(st.name)});",
+                    f"      if ({out_var}) outcomes[{repr(st.name)}] = {out_var};",
+                    "      await db('lx_workflow_runs').where({ run_id: runId }).update({ completed_steps: JSON.stringify(completedSteps), outcomes: JSON.stringify(outcomes), updated_at: db.fn.now() });",
+                    "    }",
+                ]
+            )
         if st.compensate_contract is not None:
             comp_js = ", ".join(
-                f"{k}: {_ts_expr(v, set(), set(), None, None, adts)}"
+                f"{k}: {render(v)}"
                 for k, v in st.compensate_args.items()
             )
             step_lines.append(
@@ -1699,7 +2676,7 @@ def _emit_workflow_decl(wf: Any, refinements: dict | None = None, adts: dict | N
             )
             for rt in routes:
                 r_args_js = ", ".join(
-                    f"{k}: {_ts_expr(v, set(), set(), None, None, adts)}" for k, v in rt.args.items()
+                    f"{k}: {render(v)}" for k, v in rt.args.items()
                 )
                 step_lines.extend(
                     [
@@ -1723,6 +2700,7 @@ def _emit_workflow_decl(wf: Any, refinements: dict | None = None, adts: dict | N
                     "    }",
                 ]
             )
+    failed_status = "failed" if has_calls else "compensated"
     step_lines.extend(
         [
             "    await db('lx_workflow_runs').where({ run_id: runId }).update({ status: 'completed', completed_steps: JSON.stringify(completedSteps), outcomes: JSON.stringify(outcomes), updated_at: db.fn.now() });",
@@ -1737,15 +2715,19 @@ def _emit_workflow_decl(wf: Any, refinements: dict | None = None, adts: dict | N
             "      await db('lx_workflow_steps').where({ run_id: runId, step_index: compensations[i].stepIndex }).update({ status: 'compensated', updated_at: db.fn.now() });",
             "    }",
             "    const errCode = String(err?.code || err?.message || 'WORKFLOW_FAILED');",
-            "    await db('lx_workflow_runs').where({ run_id: runId }).update({ status: 'compensated', error_code: errCode, updated_at: db.fn.now() });",
+            f"    await db('lx_workflow_runs').where({{ run_id: runId }}).update({{ status: '{failed_status}', error_code: errCode, updated_at: db.fn.now() }});",
             "    throw err;",
             "  }",
         ]
     )
+    if has_calls:
+        step_lines[lease_body:] = ["  " + line for line in step_lines[lease_body:]]
+        step_lines.append("  });")
     body = "\n".join(step_lines)
+    claim_option = "; claimedBy?: string" if has_calls else ""
     return (
         f"export interface {input_iface} {{ {fields_str}; }}\n"
-        f"export async function {fn_name}(input: {input_iface}, opts?: {{ runId?: string; crashAfterStep?: string }}): Promise<{{ ok: boolean; runId: string; status: string; completedSteps: string[]; outcomes: Record<string, string> }}> {{\n"
+        f"export async function {fn_name}(input: {input_iface}, opts?: {{ runId?: string; crashAfterStep?: string{claim_option} }}): Promise<{{ ok: boolean; runId: string; status: string; completedSteps: string[]; outcomes: Record<string, string> }}> {{\n"
         f"{extract}\n{body}\n}}\n"
     )
 
@@ -1754,7 +2736,9 @@ def _emit_workflow_resume_helper(workflows: list[Any]) -> str:
     if not workflows:
         return ""
     cases = "\n".join(
-        f"      case {json.dumps(wf.name)}: await run{wf.name}Workflow(parsedInput, {{ runId: row.run_id }}); completed++; break;"
+        f"      case {json.dumps(wf.name)}: await run{wf.name}Workflow(parsedInput, {{ runId: row.run_id"
+        + (", claimedBy: workerId" if any(isinstance(st, WorkflowCallStep) for st in wf.steps) else "")
+        + " }); completed++; break;"
         for wf in workflows
     )
     return f"""
@@ -1807,11 +2791,11 @@ export async function resumePendingWorkflows(
       switch (row.workflow_name) {{
 {cases}
       }}
-    }} catch {{
-      compensated++;
+    }} catch (err) {{
+      if (!(err instanceof HttpError && err.code === "WORKFLOW_ALREADY_RUNNING")) compensated++;
     }} finally {{
       try {{
-        await db("lx_workflow_runs").where({{ run_id: row.run_id }}).update({{ locked_by: null, locked_until: null }});
+        await db("lx_workflow_runs").where({{ run_id: row.run_id, locked_by: workerId }}).update({{ locked_by: null, locked_until: null }});
       }} catch {{}}
     }}
   }}
@@ -1825,6 +2809,8 @@ def emit_typescript_program(
 ) -> str:
     """Emit one module for many systems so shared helpers are declared once."""
     bodies = []
+    if any(isinstance(st, WorkflowCallStep) for system in systems for wf in system.workflows for st in wf.steps):
+        bodies.append(_WORKFLOW_FABRIC_HELPER)
     seen_routers: dict[str, str] = {}
     emitted_fabric_helpers: set[str] = set()
     for system in systems:
@@ -1864,6 +2850,22 @@ def emit_typescript_program(
             bodies.append(_emit_workflow_resume_helper(sys_wfs))
     if not bodies:
         return ""
+    if any("$decodePageCursor(input.cursor" in body for body in bodies):
+        bodies.insert(0, _PAGE_HELPERS)
+    if any("$aggregateNumber(" in body for body in bodies):
+        bodies.insert(0, '''
+function $aggregateNumber(value: string | number, low: number, high: number): number {
+  const number = Number(value);
+  if (!Number.isSafeInteger(number) || number < low || number > high) {
+    throw new HttpError(400, "AGGREGATE_OVERFLOW");
+  }
+  return number;
+}
+''')
+    if any("$policyEqual(" in body for body in bodies):
+        bodies.insert(0, '''import { isDeepStrictEqual } from "node:util";
+const $policyEqual = (left: unknown, right: unknown): boolean => left === right || isDeepStrictEqual(left, right);
+''')
     return TS_MODULE_PREAMBLE + "\n" + "\n".join(bodies)
 
 

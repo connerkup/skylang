@@ -1,0 +1,85 @@
+system ClearLedger {
+  contract DirectTransfer(
+    request_id: UUID,
+    actor: Operator,
+    from_id: UUID,
+    to_id: UUID,
+    amount: Int
+  ) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: request_id
+    onExecute {
+      ensure amount >= 1 && amount <= 500000000 else reject("BAD_AMOUNT")
+      ensure from_id != to_id else reject("ALIAS_ERROR")
+
+      src = Db.get(Account, from_id) else reject("NOT_FOUND")
+      dst = Db.get(Account, to_id) else reject("NOT_FOUND")
+      ensure src.tenant_id == actor.tenant_id && dst.tenant_id == actor.tenant_id else reject("FORBIDDEN")
+      ensure src.status != Frozen && dst.status != Frozen else reject("FROZEN")
+      ensure src.status != Restricted || actor.role == Admin else reject("RESTRICTED_HOLD")
+      ensure actor.role == Admin || (actor.role == Operator && amount < 100000) || (actor.role == Supervisor && src.tier != Enterprise && amount < 500000) || (actor.role == Supervisor && src.tier == Enterprise && amount < 1500000) else reject("DUAL_CONTROL")
+      ensure amount <= src.balance - src.reserve_floor - src.collateral_pledged else reject("INSUFFICIENT_UNENCUMBERED")
+      ensure src.daily_outflow <= 500000000 - amount else reject("OUTFLOW_CEILING")
+      let next_exp = src.daily_outflow + amount + src.escrow_locked + src.payout_hold + src.credit_drawn
+      ensure next_exp <= unwrapOr(src.override_cap, src.max_daily_outflow) else reject("EXPOSURE_CAP_EXCEEDED")
+      ensure src.status == Active || next_exp <= src.max_daily_outflow else reject("EXPOSURE_CAP_EXCEEDED")
+      ensure dst.balance <= 2000000000 - amount else reject("BALANCE_CEILING")
+
+      src.balance = src.balance - amount
+      src.daily_outflow = src.daily_outflow + amount
+      dst.balance = dst.balance + amount
+      Db.save(src, dst)
+    }
+  }
+
+  contract ChargeFee(
+    request_id: UUID,
+    actor: Operator,
+    account_id: UUID,
+    fee_account_id: UUID,
+    base_amount: Int,
+    fee_bps: Int
+  ) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: request_id
+    onExecute {
+      ensure base_amount >= 1 && base_amount <= 500000000 else reject("BAD_AMOUNT")
+      ensure fee_bps == 50 || fee_bps == 150 || fee_bps == 275 else reject("BAD_FEE_BPS")
+      ensure account_id != fee_account_id else reject("ALIAS_ERROR")
+
+      acc = Db.get(Account, account_id) else reject("NOT_FOUND")
+      fee_acc = Db.get(Account, fee_account_id) else reject("NOT_FOUND")
+      ensure acc.tenant_id == actor.tenant_id && fee_acc.tenant_id == actor.tenant_id else reject("FORBIDDEN")
+      ensure acc.status != Frozen && fee_acc.status != Frozen else reject("FROZEN")
+
+      let q = base_amount / 10000
+      let r = base_amount - q * 10000
+      let fee = 0
+      if fee_bps == 50 {
+        set fee = q * 50 + (r * 50) / 10000
+      } else {
+        if fee_bps == 150 {
+          set fee = q * 150 + (r * 150) / 10000
+        } else {
+          set fee = q * 275 + (r * 275) / 10000
+        }
+      }
+
+      if fee > 0 {
+        ensure acc.status != Restricted || actor.role == Admin else reject("RESTRICTED_HOLD")
+        ensure actor.role == Admin || (actor.role == Operator && fee < 100000) || (actor.role == Supervisor && acc.tier != Enterprise && fee < 500000) || (actor.role == Supervisor && acc.tier == Enterprise && fee < 1500000) else reject("DUAL_CONTROL")
+        ensure fee <= acc.balance - acc.reserve_floor - acc.collateral_pledged else reject("INSUFFICIENT_UNENCUMBERED")
+        ensure acc.daily_outflow <= 500000000 - fee else reject("OUTFLOW_CEILING")
+        let next_exp = acc.daily_outflow + fee + acc.escrow_locked + acc.payout_hold + acc.credit_drawn
+        ensure next_exp <= unwrapOr(acc.override_cap, acc.max_daily_outflow) else reject("EXPOSURE_CAP_EXCEEDED")
+        ensure acc.status == Active || next_exp <= acc.max_daily_outflow else reject("EXPOSURE_CAP_EXCEEDED")
+        ensure fee_acc.balance <= 2000000000 - fee else reject("BALANCE_CEILING")
+
+        acc.balance = acc.balance - fee
+        acc.daily_outflow = acc.daily_outflow + fee
+        fee_acc.balance = fee_acc.balance + fee
+      }
+      Db.save(acc, fee_acc)
+    }
+  }
+}

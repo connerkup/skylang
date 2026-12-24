@@ -205,6 +205,8 @@ def desugar_pythonic_loom(source: str) -> str:
                 _emit_contract_auto_save(meta, pad + "    ")
                 out.append(f"{pad}  }}")
                 out.append(f"{pad}}}")
+            elif kind == "query_meta":
+                out.append(f"{pad}{{}}")
             elif kind == "while_meta":
                 out.append(f"{pad}  {{")
                 out.append(f"{pad}}}")
@@ -254,6 +256,15 @@ def desugar_pythonic_loom(source: str) -> str:
             expr_text = text[7:].strip() if text.startswith("return ") else text
             stack[-1][2]["expr"] = expr_text
             continue
+
+        # If currently inside `query_meta`, capture `ensures` clauses before opening `{`
+        if stack and stack[-1][1] == "query_meta":
+            if text.startswith("ensures "):
+                out.append((" " * indent) + text)
+                continue
+            _q_ind, _k, _meta = stack.pop()
+            out.append((" " * _q_ind) + "{")
+            stack.append((_q_ind, "block", {}))
 
         # If currently inside `contract_meta`, check if this line is metadata or first body stmt
         if stack and stack[-1][1] == "contract_meta":
@@ -310,6 +321,9 @@ def desugar_pythonic_loom(source: str) -> str:
             elif hdr.startswith("contract "):
                 out.append(f"{pad}{hdr} {{")
                 stack.append((indent, "contract_meta", {"dirty": [], "explicit_save": False, "store": None}))
+            elif hdr.startswith("query "):
+                out.append(f"{pad}{hdr}")
+                stack.append((indent, "query_meta", {}))
             elif hdr.startswith("on stitch"):
                 out.append(f"{pad}{hdr} {{")
                 stack.append((indent, "block", {}))

@@ -1,0 +1,23 @@
+system ClearLedger:
+  contract RegisterWebhook(request_id: UUID, actor: Operator, webhook_id: UUID, retries: Int):
+    guarantee: ExactlyOnce, Atomic
+    idempotency: request_id
+    require actor.role == Supervisor || actor.role == Admin else "FORBIDDEN"
+    require retries >= 0 && retries <= 10 else "BAD_RETRIES"
+    w = Webhook(
+      id: webhook_id,
+      tenant_id: actor.tenant_id,
+      retries: retries,
+      status: Enabled
+    )
+    Db.save(w)
+
+  contract DisableWebhook(request_id: UUID, actor: Operator, webhook_id: UUID):
+    guarantee: ExactlyOnce, Atomic
+    idempotency: request_id
+    require actor.role == Supervisor || actor.role == Admin else "FORBIDDEN"
+    w = Db.get(Webhook, webhook_id) else "NOT_FOUND"
+    require w.tenant_id == actor.tenant_id else "FORBIDDEN"
+    require w.status == Enabled else "ALREADY_DISABLED"
+    w.status = Disabled
+    Db.save(w)

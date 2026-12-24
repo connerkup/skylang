@@ -4,13 +4,18 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "skylang"
-version = "1.3.0"
+version = "1.4.0"
 description = "SkyLang — Loom (X) / Forge (Z) / Clay (Y) verification & workbench stack"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
 authors = [{ name = "SkyLang contributors" }]
-dependencies = ["z3-solver", "lark[interegular]>=1.2"]
+dependencies = [
+    "z3-solver",
+    "lark[interegular]>=1.2",
+    "tree-sitter>=0.25,<0.26",
+    "tree-sitter-typescript>=0.23,<0.24",
+]
 
 [project.optional-dependencies]
 dev = ["pytest>=7.0", "build>=1.0"]
@@ -29,7 +34,7 @@ Issues = "https://github.com/connerkup/skylang/issues"
 where = ["src"]
 
 [tool.setuptools.package-data]
-skylang = ["loom/grammar/*.lark", "forge/grammar/*.lark"]
+skylang = ["loom/grammar/*.lark", "forge/grammar/*.lark", "ui_conformance.mjs"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

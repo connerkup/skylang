@@ -18,7 +18,10 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 from skylang.clay.backend.wasm_compiler import compile_forge_module
+from skylang.loom.emitters.openapi import _query_included_fields, _query_reject_codes, _reject_codes
+from skylang.loom.emitters.sql import _col
 from skylang.loom.emitters.typescript import (
+    _contract_result_construct,
     _emit_adt_decl,
     _emit_principal_decl,
     _emit_record_decl,
@@ -27,7 +30,7 @@ from skylang.loom.emitters.typescript import (
     _ts_expr,
     _ts_type,
 )
-from skylang.loom.ir.transition import _unwrap_list, _unwrap_optional, lower_system
+from skylang.loom.ir.transition import _unwrap_list, _unwrap_optional, _unwrap_page, lower_system
 from skylang.project import compile_project
 
 
@@ -39,9 +42,10 @@ class BuildResult:
     files: List[str] = field(default_factory=list)
     diagnostics: List[Dict[str, Any]] = field(default_factory=list)
     manifest: Dict[str, Any] = field(default_factory=dict)
+    repair: Dict[str, Any] = field(default_factory=dict)
 
     def as_dict(self) -> Dict[str, Any]:
-        return {
+        payload: Dict[str, Any] = {
             "halted": self.halted,
             "out_dir": self.out_dir,
             "system": self.system,
@@ -49,6 +53,9 @@ class BuildResult:
             "diagnostics": list(self.diagnostics),
             "manifest": dict(self.manifest),
         }
+        if self.repair:
+            payload["repair"] = dict(self.repair)
+        return payload
 
 
 def _camel_case(name: str) -> str:
@@ -225,6 +232,7 @@ export function requirePrincipalMiddleware(
   const specs: PrincipalFieldSpec[] = requiredFields.map((item) =>
     typeof item === "string" ? { name: item, type: "String" } : item
   );
+  const hasExplicitSub = specs.some((s) => s.name === "sub");
   return (req, res, next) => {
     const authHdr = req.headers.authorization;
     if (typeof authHdr !== "string" || !authHdr.startsWith("Bearer ")) {
@@ -240,13 +248,22 @@ export function requirePrincipalMiddleware(
     } catch {
       return res.status(401).json({ error: "UNAUTHORIZED" });
     }
+    const hasOwn = (obj: Record<string, unknown>, key: string): boolean =>
+      Object.prototype.hasOwnProperty.call(obj, key);
     const sanitized: Record<string, unknown> = {};
     for (const spec of specs) {
-      const val = claims[spec.name];
+      const hasClaim = hasOwn(claims, spec.name);
+      const rawVal = hasClaim ? claims[spec.name] : undefined;
+      const val =
+        !hasClaim && spec.name === "id" && !hasExplicitSub && hasOwn(claims, "sub")
+          ? claims.sub
+          : rawVal;
       if (!validatePrincipalField(val, spec)) {
         return res.status(401).json({ error: "UNAUTHORIZED" });
       }
-      sanitized[spec.name] = val;
+      const isUuidType =
+        spec.type === "UUID" || (spec.type.startsWith("Ref<") && spec.type.endsWith(">"));
+      sanitized[spec.name] = isUuidType && typeof val === "string" ? val.toLowerCase() : val;
     }
     (res.locals as Record<string, unknown>)[SKYLANG_PRINCIPAL_LOCAL] = sanitized;
     return next();
@@ -563,6 +580,10 @@ def _emit_server_ts(
   });'''
         )
         seam_block += "\n" + "\n".join(workflow_routes)
+    fabric_metrics = ""
+    if any(fd.lang != "forge" for fd in getattr(system, "fabric_decls", [])):
+        router_imports.append("getFabricMetrics")
+        fabric_metrics = " + getFabricMetrics()"
     imports_csv = ", ".join(router_imports)
 
     return f'''/**
@@ -642,7 +663,7 @@ export function createApp(opts?: {{ jwtSecret?: string }}): express.Express {{
       `# TYPE skylang_invariant_rejects_total counter\n` +
       `skylang_invariant_rejects_total ${{metrics.invariantRejects}}\n` +
       `# TYPE skylang_workflow_runs_total counter\n` +
-      `skylang_workflow_runs_total ${{metrics.workflowRuns}}\n`
+      `skylang_workflow_runs_total ${{metrics.workflowRuns}}\n`{fabric_metrics}
     );
   }});
 
@@ -854,23 +875,35 @@ export function create{joint.name}Wasm(wasmBytes?: Uint8Array) {{
 
 def _emit_client_ts(system: Any, transitions_prog: Any) -> str:
     records = {r.name: r for r in getattr(system, "records", [])}
-    principals = {p.name: p for p in getattr(system, "principals", [])}
-    sys_transitions = [
-        t for t in getattr(transitions_prog, "transitions", []) if t.system == system.name
-    ]
-    sys_queries = [
-        q for q in getattr(transitions_prog, "queries", []) if q.system == system.name
-    ]
+    sys_queries = {q.contract: q for q in transitions_prog.queries if q.system == system.name}
 
     refinements = {r.name: r for r in getattr(system, "refinements", [])}
     type_defs: List[str] = (
         [_emit_record_decl(rec, refinements) for rec in getattr(system, "records", [])]
         + [_emit_principal_decl(p, refinements) for p in getattr(system, "principals", [])]
         + [_emit_adt_decl(a, refinements) for a in getattr(system, "adts", [])]
-        + [_emit_stitch_decl(st) for st in getattr(system, "stitches", [])]
+        + [_emit_stitch_decl(st, refinements) for st in getattr(system, "stitches", [])]
     )
+    for entity in system.entities:
+        fields = "\n".join(
+            f"  {_col(fld.name)}: {_ts_type(fld.type_name, refinements)};"
+            for fld in entity.fields
+        )
+        type_defs.append(f"export interface {entity.name} {{\n{fields}\n}}")
 
     client_methods: List[str] = []
+
+    def _emit_reject_types(name: str, codes: list[str]) -> None:
+        reject_type = f"{name}RejectCode"
+        if codes:
+            code_list = f"_{name}RejectCodes"
+            type_defs.append(f"""const {code_list} = {json.dumps(codes)} as const;
+export type {reject_type} = (typeof {code_list})[number];
+export function is{name}Reject(error: unknown): error is SkyLangApiError<{reject_type}> {{
+  return error instanceof SkyLangApiError && {code_list}.some((code) => code === error.code);
+}}""")
+        else:
+            type_defs.append(f"export type {reject_type} = never;")
 
     def _emit_iface_and_method(op: Any, tr: Any, is_query: bool) -> None:
         iface_name = f"{op.name}Input"
@@ -883,6 +916,8 @@ def _emit_client_ts(system: Any, transitions_prog: Any) -> str:
                 fields_lines.append(f"  {param.name}?: {_ts_type(opt_inner, refinements)} | null;")
             else:
                 fields_lines.append(f"  {param.name}: {_ts_type(param.type_name, refinements)};")
+        if is_query and tr.query_page_binding:
+            fields_lines.extend(["  cursor?: string;", "  limit?: number;"])
         iface_body = "\n".join(fields_lines)
         type_defs.append(f"export interface {iface_name} {{\n{iface_body}\n}}")
         if p_param:
@@ -895,54 +930,119 @@ def _emit_client_ts(system: Any, transitions_prog: Any) -> str:
 
         method_name = _camel_case(op.name)
         if is_query:
+            included_types = _query_included_fields(tr)
+
+            def response_type(type_name: str) -> str:
+                if page := _unwrap_page(type_name):
+                    return f"{{ items: Array<{response_type(page[0])}>; next_cursor: string | null }}"
+                if inner := _unwrap_optional(type_name):
+                    return f"{response_type(inner)} | null"
+                if list_info := _unwrap_list(type_name):
+                    return f"Array<{response_type(list_info[0])}>"
+                if fields := included_types.get(type_name):
+                    props = "; ".join(f"{name}?: {target} | null" for name, target in fields.items())
+                    return f"{type_name} & {{ included?: {{ {props} }} }}"
+                return _ts_type(type_name, refinements)
+
+            return_type = response_type(op.return_type)
+            _emit_reject_types(op.name, _query_reject_codes(tr))
             client_methods.append(
-                f"""    async {method_name}(input: {arg_type}): Promise<any> {{
+                f"""    async {method_name}(input: {arg_type}, options?: SkyLangRequestOptions): Promise<{return_type}> {{
       const params = new URLSearchParams();
       for (const [k, v] of Object.entries(input ?? {{}})) {{
         if (v !== undefined && v !== null) params.set(k, String(v));
       }}
       const qs = params.toString();
-      return request("GET", "/{op.name.lower()}" + (qs ? "?" + qs : ""));
+      return request("GET", "/{op.name.lower()}" + (qs ? "?" + qs : ""), undefined, options);
     }}"""
             )
         else:
+            return_type = f"{op.name}Result"
+            construct = _contract_result_construct(tr.operations)
+            payload_type = construct.entity if construct is not None else "null"
+            if op.outcomes:
+                outcomes = " | ".join(json.dumps(outcome) for outcome in op.outcomes)
+                type_defs.append(f"""export interface {return_type} {{
+  ok: true;
+  outcome: {outcomes};
+  result: {payload_type};
+}}""")
+            elif construct is not None:
+                type_defs.append(f"export interface {return_type} extends {payload_type} {{}}")
+            else:
+                type_defs.append(f"export type {return_type} = null;")
+
+            _emit_reject_types(op.name, _reject_codes(system, op.name, transitions_prog))
+
             client_methods.append(
-                f"""    async {method_name}(input: {arg_type}): Promise<any> {{
-      return request("POST", "/{op.name.lower()}", input);
+                f"""    async {method_name}(input: {arg_type}, options?: SkyLangRequestOptions): Promise<{return_type}> {{
+      return request("POST", "/{op.name.lower()}", input, options);
     }}"""
             )
 
     for c in system.contracts:
-        tr = next((t for t in sys_transitions if t.contract == c.name), None)
+        tr = transitions_prog.for_contract(c.name, system=system.name)
         _emit_iface_and_method(c, tr, is_query=False)
     for q in getattr(system, "queries", []):
-        qt = next((t for t in sys_queries if t.contract == q.name), None)
-        _emit_iface_and_method(q, qt, is_query=True)
+        _emit_iface_and_method(q, sys_queries[q.name], is_query=True)
     for s in getattr(system, "seams", []):
         if getattr(s, "binds", None):
             slug = _camel_case(s.name)
             client_methods.append(
-                f"""    async send{s.name}(event: {s.binds}, params?: Record<string, unknown>): Promise<any> {{
+                f"""    async send{s.name}(event: {s.binds}, params?: Record<string, unknown>): Promise<{{ ok: true; seam: {json.dumps(s.name)}; eventType: {s.binds}["type"] }}> {{
       return request("POST", "/api/seams/{slug}", {{ event, params: params ?? {{}} }});
     }}"""
             )
-    for wf in getattr(system, "workflows", []):
+    workflows = getattr(system, "workflows", [])
+    for wf in workflows:
         slug = _camel_case(wf.name)
         wf_fields = "; ".join(f"{p.name}: {_ts_type(p.type_name, refinements)}" for p in wf.params)
         type_defs.append(f"export interface {wf.name}WorkflowInput {{ {wf_fields}; }}")
         client_methods.append(
-            f"""    async run{wf.name}(input: {wf.name}WorkflowInput & {{ runId?: string; crashAfterStep?: string }}): Promise<any> {{
+            f"""    async run{wf.name}(input: {wf.name}WorkflowInput & {{ runId?: string; crashAfterStep?: string }}): Promise<WorkflowRunResult> {{
       return request("POST", "/api/workflows/{slug}", input);
     }}"""
         )
-    if getattr(system, "workflows", []):
+    if workflows:
+        type_defs.append("""export interface WorkflowRunResult {
+  ok: true;
+  runId: string;
+  status: "completed";
+  completedSteps: string[];
+  outcomes: Record<string, string>;
+}
+
+export interface WorkflowRunStatus {
+  run_id: string;
+  workflow_name: string;
+  input_json: Record<string, unknown>;
+  status: "running" | "completed" | "compensating" | "compensated" | "failed";
+  completed_steps: string[];
+  outcomes: Record<string, string>;
+  step_results: Record<string, unknown>;
+  error_code: string | null;
+  locked_by: string | null;
+  locked_until: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface WorkflowStepStatus {
+  run_id: string;
+  step_index: number;
+  step_name: string;
+  status: "completed" | "compensated";
+  outcome: string | null;
+  error_code: string | null;
+  updated_at: string;
+}""")
         client_methods.append(
-            """    async getWorkflowRun(runId: string): Promise<any> {
+            """    async getWorkflowRun(runId: string): Promise<{ ok: true; run: WorkflowRunStatus; steps: WorkflowStepStatus[] }> {
       return request("GET", `/api/workflows/${encodeURIComponent(runId)}`);
     }"""
         )
         client_methods.append(
-            """    async resumeWorkflows(): Promise<any> {
+            """    async resumeWorkflows(): Promise<{ ok: true; resumed: number; completed: number; compensated: number }> {
       return request("POST", "/api/workflows/resume", {});
     }"""
         )
@@ -965,10 +1065,10 @@ def _emit_client_ts(system: Any, transitions_prog: Any) -> str:
 
 {types_block}
 
-export class SkyLangApiError extends Error {{
+export class SkyLangApiError<Code extends string = string> extends Error {{
   readonly status: number;
-  readonly code: string;
-  constructor(status: number, code: string) {{
+  readonly code: Code;
+  constructor(status: number, code: Code) {{
     super(`HTTP ${{status}}: ${{code}}`);
     this.status = status;
     this.code = code;
@@ -976,7 +1076,8 @@ export class SkyLangApiError extends Error {{
 }}
 
 function _decodeBase64(b64: string): Uint8Array {{
-  if (typeof Buffer !== "undefined") {{
+  const {{ Buffer }} = globalThis as {{ Buffer?: {{ from(value: string, encoding: "base64"): Uint8Array }} }};
+  if (Buffer !== undefined) {{
     return new Uint8Array(Buffer.from(b64, "base64"));
   }}
   const bin = atob(b64);
@@ -1003,11 +1104,32 @@ export interface SkyLangClientOptions {{
   fetchImpl?: typeof fetch;
 }}
 
+export interface SkyLangRequestOptions {{
+  idempotencyKey?: string;
+}}
+
+export interface SkyLangHealth {{
+  ok: true;
+  system: string;
+  contracts: string[];
+  queries: string[];
+  seams: string[];
+  workflows: string[];
+  wasmModules: string[];
+}}
+
+export interface SkyLangOpenApiDocument {{
+  openapi: string;
+  info: {{ title: string; version: string; description: string }};
+  paths: Record<string, unknown>;
+  components?: {{ schemas: Record<string, unknown> }};
+}}
+
 export function createClient(opts: SkyLangClientOptions) {{
   const baseUrl = opts.baseUrl.replace(/\\/+$/g, "");
   const fetchFn = opts.fetchImpl ?? fetch;
 
-  async function request(method: string, path: string, body?: unknown): Promise<any> {{
+  async function request<T>(method: string, path: string, body?: unknown, options?: SkyLangRequestOptions): Promise<T> {{
     const headers: Record<string, string> = {{}};
     if (opts.getToken) {{
       const tok = await opts.getToken();
@@ -1016,23 +1138,28 @@ export function createClient(opts: SkyLangClientOptions) {{
     if (body !== undefined) {{
       headers["content-type"] = "application/json";
     }}
+    if (options?.idempotencyKey !== undefined) {{
+      headers["Idempotency-Key"] = options.idempotencyKey;
+    }}
     const res = await fetchFn(`${{baseUrl}}${{path}}`, {{
       method,
       headers,
       body: body !== undefined ? JSON.stringify(body) : undefined,
     }});
-    const payload = await res.json().catch(() => ({{}}));
     if (!res.ok) {{
-      throw new SkyLangApiError(res.status, payload?.error || "REQUEST_FAILED");
+      const payload: unknown = await res.json().catch(() => null);
+      const code = typeof payload === "object" && payload !== null && "error" in payload
+        && typeof payload.error === "string" && payload.error;
+      throw new SkyLangApiError(res.status, code || "REQUEST_FAILED");
     }}
-    return payload;
+    return (await res.json()) as T;
   }}
 
   return {{
-    async health(): Promise<any> {{
+    async health(): Promise<SkyLangHealth> {{
       return request("GET", "/api/health");
     }},
-    async openapi(): Promise<any> {{
+    async openapi(): Promise<SkyLangOpenApiDocument> {{
       return request("GET", "/api/openapi.json");
     }},
 {methods_block}
@@ -1041,18 +1168,28 @@ export function createClient(opts: SkyLangClientOptions) {{
 '''
 
 
-def _emit_package_json(system_name: str) -> str:
+def _emit_package_json(
+    system_name: str,
+    *,
+    has_ts_fabric: bool,
+    ts_manifest_dirs: List[str],
+) -> str:
     pkg_name = f"skylang-{system_name.lower()}-service"
+    scripts = {
+        "build": "tsc && tsc -p tsconfig.fabrics.json" if has_ts_fabric else "tsc",
+        "migrate": "node dist/migrate.js",
+        "start": "node dist/server.js",
+    }
+    if ts_manifest_dirs:
+        scripts["postinstall"] = " && ".join(
+            f"npm --prefix {directory} install" for directory in ts_manifest_dirs
+        )
     return json.dumps(
         {
             "name": pkg_name,
             "version": "0.1.0",
             "private": True,
-            "scripts": {
-                "build": "tsc",
-                "migrate": "node dist/migrate.js",
-                "start": "node dist/server.js",
-            },
+            "scripts": scripts,
             "dependencies": {
                 "express": "^5.2.1",
                 "knex": "^3.3.0",
@@ -1069,34 +1206,50 @@ def _emit_package_json(system_name: str) -> str:
     ) + "\n"
 
 
-def _emit_tsconfig_json() -> str:
+def _emit_tsconfig_json(
+    *,
+    has_ts_fabric: bool,
+    fabric_sources: List[str] | None = None,
+) -> str:
+    options = {
+        "target": "ES2022",
+        "module": "NodeNext" if has_ts_fabric else "commonjs",
+        "moduleResolution": "NodeNext" if has_ts_fabric else "node",
+        "strict": False,
+        "esModuleInterop": True,
+        "skipLibCheck": True,
+        "types": ["node"],
+    }
+    if fabric_sources is not None:
+        # Emit modules beside their copied sources so Node can resolve their package.json and dependencies.
+        return json.dumps({"compilerOptions": options, "files": fabric_sources}, indent=2) + "\n"
+    options["outDir"] = "dist"
     return json.dumps(
         {
-            "compilerOptions": {
-                "target": "ES2022",
-                "module": "commonjs",
-                "moduleResolution": "node",
-                "outDir": "dist",
-                "strict": False,
-                "esModuleInterop": True,
-                "skipLibCheck": True,
-                "types": ["node"],
-            },
+            "compilerOptions": options,
             "include": ["*.ts"],
         },
         indent=2,
     ) + "\n"
 
 
-def _emit_dockerfile(*, has_ui: bool = False, has_py_manifest: bool = False) -> str:
+def _emit_dockerfile(
+    *,
+    has_ui: bool = False,
+    has_py_manifest: bool = False,
+    ts_manifest_dirs: List[str],
+) -> str:
     py_stage = "RUN pip install --no-cache-dir -r fabrics/*/requirements.txt 2>/dev/null || true\n" if has_py_manifest else ""
     ui_copy = "COPY --from=build /app/ui ./ui\n" if has_ui else ""
+    ts_manifests = "".join(
+        f"COPY {directory}/package.json ./{directory}/\n" for directory in ts_manifest_dirs
+    )
     return f"""FROM node:20-alpine AS build
 WORKDIR /app
 COPY package.json tsconfig.json ./
-RUN npm install
+{ts_manifests}RUN npm install
 COPY . .
-RUN npx tsc
+RUN npm run build
 
 FROM node:20-alpine
 WORKDIR /app
@@ -1162,13 +1315,19 @@ def build_project(
 ) -> BuildResult:
     """Compile a verified SkyLang project and emit a deployable Node/PG16 service + SDK."""
     out = Path(out_dir).resolve()
+    from skylang.repair import build_build_repair, build_check_repair
+
     res, loaded = compile_project(target, run_surfaces=False, use_cache=use_cache)
     if res.halted or loaded is None:
-        return BuildResult(
+        br = BuildResult(
             halted=True,
             out_dir=str(out),
             diagnostics=list(res.diagnostics),
         )
+        br.repair = build_build_repair(
+            br, compile_result=res, loaded=loaded, target=Path(target)
+        )
+        return br
 
     system = loaded.program.systems[0]
     lxd_diags: List[Dict[str, Any]] = []
@@ -1209,12 +1368,14 @@ def build_project(
                 }
             )
     if lxd_diags:
-        return BuildResult(
+        br = BuildResult(
             halted=True,
             out_dir=str(out),
             system=system.name,
             diagnostics=lxd_diags,
         )
+        br.repair = build_check_repair(br, loaded=loaded, target=Path(target))
+        return br
 
     transitions_prog = lower_system(system)
     # Build TransitionProgram wrapper for query + transition lookup
@@ -1230,10 +1391,10 @@ def build_project(
 
     written: List[str] = []
 
-    def _write(rel: str, text: str) -> None:
+    def _write(rel: str, text: str, *, newline: str | None = None) -> None:
         p = out / rel
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(text, encoding="utf-8")
+        p.write_text(text, encoding="utf-8", newline=newline)
         written.append(rel)
 
     sql_text = res.emissions.get("sql", "")
@@ -1246,6 +1407,12 @@ def build_project(
             _write(f"migrations/{mf.name}", mf.read_text(encoding="utf-8"))
     else:
         _write("migrations/0001_initial.sql", sql_text)
+    if getattr(system, "workflows", []):
+        _write(
+            "migrations/skylang_workflow_step_results.sql",
+            "ALTER TABLE IF EXISTS lx_workflow_runs ADD COLUMN IF NOT EXISTS "
+            "step_results JSONB NOT NULL DEFAULT '{}'::jsonb;\n",
+        )
 
     openapi_raw = res.emissions.get("openapi", "{}")
     openapi_obj = json.loads(openapi_raw) if isinstance(openapi_raw, str) else openapi_raw
@@ -1260,23 +1427,32 @@ def build_project(
         wasm_digests[jname] = "sha256:" + hashlib.sha256(wbytes).hexdigest()
 
     fabric_manifest: List[Dict[str, Any]] = []
+    ts_fabric_sources: List[str] = []
+    ts_manifest_dirs: List[str] = []
     for fd in getattr(system, "fabric_decls", []):
         if fd.lang == "forge":
             continue
         meta = getattr(fd, "resolved_meta", None)
+        is_typescript = getattr(meta, "lang", None) == "typescript"
+        fabric_dir = f"fabrics/{fd.name}"
         if meta is not None and Path(meta.source_path).is_file():
-            frel = f"fabrics/{fd.name}/{Path(meta.source_path).name}"
+            frel = f"{fabric_dir}/{Path(meta.source_path).name}"
             ftarget = out / frel
             ftarget.parent.mkdir(parents=True, exist_ok=True)
             ftarget.write_bytes(Path(meta.source_path).read_bytes())
             written.append(frel)
+            if is_typescript:
+                ts_fabric_sources.append(frel)
         m_path_str = str(getattr(meta, "extra", {}).get("manifest_path", "")) if meta else ""
         if m_path_str and Path(m_path_str).is_file():
-            mrel = f"fabrics/{fd.name}/{Path(m_path_str).name}"
+            mname = "package.json" if is_typescript else Path(m_path_str).name
+            mrel = f"{fabric_dir}/{mname}"
             mtarget = out / mrel
             mtarget.parent.mkdir(parents=True, exist_ok=True)
             mtarget.write_bytes(Path(m_path_str).read_bytes())
             written.append(mrel)
+            if is_typescript:
+                ts_manifest_dirs.append(fabric_dir)
         fabric_manifest.append(
             {
                 "name": fd.name,
@@ -1308,9 +1484,10 @@ async function main() {
     console.log(JSON.stringify(res));
     return;
   }
-  setInterval(() => {
-    resumePendingWorkflows().catch((err) => console.error("workflow_worker:", err));
-  }, 2000);
+  while (true) {
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+    await resumePendingWorkflows().catch((err) => console.error("workflow_worker:", err));
+  }
 }
 
 main().catch((err) => {
@@ -1324,11 +1501,26 @@ main().catch((err) => {
         _emit_server_ts(system, prog_ir, openapi_obj, sorted(wasm_digests.keys())),
     )
     _write("client.ts", _emit_client_ts(system, prog_ir))
-    _write("package.json", _emit_package_json(system.name))
-    _write("tsconfig.json", _emit_tsconfig_json())
+    if system.screens:
+        from skylang.screen_emitter import emit_screen_files
+
+        assert res.resolved is not None
+        for screen_rel, screen_content in emit_screen_files(res.resolved.system(system.name), prog_ir).items():
+            _write(screen_rel, screen_content)
+    has_ts_fabric = bool(ts_fabric_sources)
+    _write("package.json", _emit_package_json(
+        system.name, has_ts_fabric=has_ts_fabric, ts_manifest_dirs=ts_manifest_dirs,
+    ))
+    _write("tsconfig.json", _emit_tsconfig_json(has_ts_fabric=has_ts_fabric))
+    if has_ts_fabric:
+        _write("tsconfig.fabrics.json", _emit_tsconfig_json(
+            has_ts_fabric=True, fabric_sources=ts_fabric_sources,
+        ))
     views = getattr(system, "views", [])
     has_py_manifest = any(f.get("lang") == "python" and f.get("manifest_sha256") for f in fabric_manifest)
-    _write("Dockerfile", _emit_dockerfile(has_ui=bool(views), has_py_manifest=has_py_manifest))
+    _write("Dockerfile", _emit_dockerfile(
+        has_ui=bool(views), has_py_manifest=has_py_manifest, ts_manifest_dirs=ts_manifest_dirs,
+    ))
     _write("docker-compose.yml", _emit_docker_compose(bool(getattr(system, "workflows", []))))
     if views:
         from skylang.ui_emitter import emit_reactive_ui_files
@@ -1338,6 +1530,11 @@ main().catch((err) => {
 
     if getattr(res.verify, "proof_certificate", None) is not None:
         _write("proof_cert.json", json.dumps(res.verify.proof_certificate, indent=2) + "\n")
+
+    if res.ui_ir is not None:
+        from skylang.loom.ir.ui_ir import ui_ir_json
+
+        _write("ui_ir.json", ui_ir_json(res.ui_ir), newline="\n")
 
     sys_dof = getattr(system, "dof_spec", None)
     manifest = {
@@ -1367,10 +1564,12 @@ main().catch((err) => {
     }
     _write("build_manifest.json", json.dumps(manifest, indent=2) + "\n")
 
-    return BuildResult(
+    br = BuildResult(
         halted=False,
         out_dir=str(out),
         system=system.name,
         files=sorted(written),
         manifest=manifest,
     )
+    br.repair = build_build_repair(br, loaded=loaded, target=Path(target))
+    return br

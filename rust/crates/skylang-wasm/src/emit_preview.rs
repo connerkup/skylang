@@ -111,6 +111,9 @@ pub fn emit_ts_preview(prog: &Program) -> String {
             let _ = writeln!(out, "// transitions {}.{}: {}", ent.name, tr.field, rules.join(", "));
         }
     }
+    for sm in &sys.streams {
+        let _ = writeln!(out, "// stream {}: {}<{}>", sm.name, sm.kind, sm.payload);
+    }
     for pol in &sys.policies {
         let target = match &pol.field {
             Some(f) => format!("{}.{f}", pol.entity),

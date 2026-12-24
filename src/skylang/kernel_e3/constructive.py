@@ -788,6 +788,7 @@ def _analyze_transition(
                 trig = any(
                     (sc == "create" and bname not in p.lookups)
                     or (sc == "update" and bname in p.lookups and bname in p.written)
+                    or (sc == "pairwise" and (bname not in p.lookups or bname in p.written))
                     for p in rel_paths
                 ) if rel_paths else False
                 if trig:
@@ -819,6 +820,14 @@ def _analyze_transition(
             else:
                 ok_all = False
                 obs.append(Obligation(tr.contract, ename, inv.name, formula, "needs_z3", proof_tier=TIER_REQUIRES_Z3))
+                tiers[key] = TIER_REQUIRES_Z3
+        partial_uqs = [uq for uq in getattr(ent, "uniques", []) if getattr(uq, "where", None) is not None]
+        if partial_uqs and rel_paths and any(bname not in p.lookups or bname in p.written for p in rel_paths):
+            for uq in partial_uqs:
+                uq_name = f"unique_{'_'.join(uq.fields)}_where"
+                key = f"{tr.contract}/{ename}/{uq_name}"
+                ok_all = False
+                obs.append(Obligation(tr.contract, ename, uq_name, expression_to_source(uq.where), "needs_z3", proof_tier=TIER_REQUIRES_Z3))
                 tiers[key] = TIER_REQUIRES_Z3
     for (ename, fld), st in sorted(trans_state.items()):
         inv_name = f"transitions.{fld}"
@@ -1010,6 +1019,21 @@ def verify_program_constructive(program: ast.Program, transitions: TransitionPro
         passed = passed and tr_ok
     unmodelled = _unmodelled_obligations(sys0)
     for tr in list(transitions.transitions) + list(getattr(transitions, "queries", [])):
+        if tr.query_includes:
+            obs.append(Obligation(tr.contract, tr.contract, "query.include", "query includes require Z3",
+                                  "needs_z3", proof_tier=TIER_REQUIRES_Z3))
+            tiers[f"{tr.contract}/{tr.contract}/query.include"] = TIER_REQUIRES_Z3
+            passed = False
+        if any(isinstance(op, ast.WhereStatement) and op.order_by for op in tr.operations):
+            obs.append(Obligation(tr.contract, tr.contract, "query.order_by", "ordered queries require Z3",
+                                  "needs_z3", proof_tier=TIER_REQUIRES_Z3))
+            tiers[f"{tr.contract}/{tr.contract}/query.order_by"] = TIER_REQUIRES_Z3
+            passed = False
+        if any(isinstance(op, ast.AggregateStatement) for op in tr.operations):
+            obs.append(Obligation(tr.contract, tr.contract, "query.aggregate", "aggregate queries require Z3",
+                                  "needs_z3", proof_tier=TIER_REQUIRES_Z3))
+            tiers[f"{tr.contract}/{tr.contract}/query.aggregate"] = TIER_REQUIRES_Z3
+            passed = False
         for ename in _bound_entities(tr.operations):
             for name in unmodelled.get(ename, []):
                 obs.append(Obligation(tr.contract, ename, name, f"{name} is not modelled by the E3 kernel", "needs_z3", proof_tier=TIER_REQUIRES_Z3))

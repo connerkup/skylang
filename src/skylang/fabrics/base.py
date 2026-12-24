@@ -8,6 +8,7 @@ contracts.
 
 from __future__ import annotations
 
+import json
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -104,12 +105,20 @@ def emit_ts_contract_wrapper(
     from skylang.loom.emitters.typescript import _ts_expr, _ts_type
 
     params_ts = ", ".join(f"{p.name}: {_ts_type(p.type_name, refinements)}" for p in sig.params)
+    params_ts = (params_ts + ", " if params_ts else "") + "$fabricCall?: { idempotencyKey: string; timeoutMs?: number }"
     ret_ts = _ts_type(sig.return_type, refinements)
     fn_ident = f"_fabric_{sig._fabric_name}_{sig.name}" if hasattr(sig, "_fabric_name") else sig.name
     env_names = {p.name: p.name for p in sig.params}
     pre_checks = [
         f'  if (!({_ts_expr(req, set(), set(), env_names)})) throw new HttpError(400, "FABRIC_PRECONDITION_FAILED");'
         for req in getattr(sig, "requires", [])
+    ]
+    arg_guards = [
+        guard
+        for param in sig.params
+        for guard in runtime_type_guard(
+            param.name, param.type_name, records, refinements, "FABRIC_ARGUMENT_TYPE_MISMATCH"
+        )
     ]
     ret_guards = runtime_type_guard(
         "result", sig.return_type, records, refinements, "FABRIC_RETURN_TYPE_MISMATCH"
@@ -120,13 +129,19 @@ def emit_ts_contract_wrapper(
         for ens in getattr(sig, "ensures", [])
     ]
     body_parts = (
-        pre_checks
-        + [f"  const result = {invoke_expr} as {ret_ts};"]
+        (["  if ($fabricCall) {", *[f"  {line}" for line in arg_guards], "  }"] if arg_guards else [])
+        + pre_checks
+        + [f"  const result = (await {invoke_expr}) as {ret_ts};"]
         + ret_guards
         + post_checks
         + ["  return result;"]
     )
-    return f"function {fn_ident}({params_ts}): {ret_ts} {{\n" + "\n".join(body_parts) + "\n}"
+    return (
+        f"async function {fn_ident}({params_ts}): Promise<{ret_ts}> {{\n"
+        f"  return _runFabricCall(_fabricOptions_{sig._fabric_name}, {json.dumps(sig.name)}, async () => {{\n"
+        + "\n".join(f"  {line}" for line in body_parts)
+        + "\n  });\n}"
+    )
 
 
 class FabricValidationError(Exception):
@@ -181,8 +196,9 @@ class FabricAdapter(ABC):
 _ADAPTERS: Dict[str, FabricAdapter] = {}
 
 
-def register_adapter(adapter: FabricAdapter) -> None:
-    _ADAPTERS[adapter.lang] = adapter
+def register_adapter(adapter: FabricAdapter, *aliases: str) -> None:
+    for lang in (adapter.lang, *aliases):
+        _ADAPTERS[lang] = adapter
 
 
 def get_adapter(lang: str) -> Optional[FabricAdapter]:

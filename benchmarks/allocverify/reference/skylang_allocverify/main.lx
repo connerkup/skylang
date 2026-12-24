@@ -1,0 +1,31 @@
+import "./core/constitution.lx"
+import "./core/clusters.lx"
+import "./core/batches.lx"
+import "./core/reservations.lx"
+
+system AllocVerify {
+  store Db: Relational<Cluster, BatchRun, Reservation>
+
+  query GetCluster(actor: Operator, id: UUID) -> List<Cluster, 1> {
+    rows = Db.where(Cluster, row => row.id == id && row.tenant_id == actor.tenant_id, limit: 1)
+    return rows
+  }
+
+  query GetBatch(actor: Operator, id: UUID) -> List<BatchRun, 1> {
+    rows = Db.where(BatchRun, row => row.id == id && row.tenant_id == actor.tenant_id, limit: 1)
+    return rows
+  }
+
+  query GetReservation(actor: Operator, id: UUID) -> List<Reservation, 1> {
+    rows = Db.where(Reservation, row => row.id == id && row.tenant_id == actor.tenant_id, limit: 1)
+    return rows
+  }
+
+  query ClusterHeadroom(actor: Operator, cluster_id: UUID) -> Int
+    ensures result >= 0 && result <= 256
+  {
+    cluster = Db.get(Cluster, cluster_id) else reject("NOT_FOUND")
+    ensure cluster.tenant_id == actor.tenant_id else reject("FORBIDDEN")
+    return (if cluster.tier == Dedicated then cluster.capacity_gpus else cluster.capacity_gpus / 2) - (cluster.allocated_gpus + cluster.reserved_gpus)
+  }
+}

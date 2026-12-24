@@ -1,0 +1,23 @@
+system ClearLedger:
+  contract CreateCampaign(request_id: UUID, actor: Operator, campaign_id: UUID, budget: Int):
+    guarantee: ExactlyOnce, Atomic
+    idempotency: request_id
+    require actor.role == Supervisor || actor.role == Admin else "FORBIDDEN"
+    require budget >= 1 && budget <= 100000000 else "BAD_BUDGET"
+    c = PromoCampaign(
+      id: campaign_id,
+      tenant_id: actor.tenant_id,
+      budget: budget,
+      status: Active
+    )
+    Db.save(c)
+
+  contract PauseCampaign(request_id: UUID, actor: Operator, campaign_id: UUID):
+    guarantee: ExactlyOnce, Atomic
+    idempotency: request_id
+    require actor.role == Supervisor || actor.role == Admin else "FORBIDDEN"
+    c = Db.get(PromoCampaign, campaign_id) else "NOT_FOUND"
+    require c.tenant_id == actor.tenant_id else "FORBIDDEN"
+    require c.status == Active else "ALREADY_PAUSED"
+    c.status = Paused
+    Db.save(c)

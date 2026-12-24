@@ -1,0 +1,12 @@
+system ClearLedger:
+  contract AddAuditNote(request_id: UUID, actor: Operator, note_id: UUID, severity: Int):
+    guarantee: ExactlyOnce, Atomic
+    idempotency: request_id
+    require actor.role == Supervisor || actor.role == Admin else "FORBIDDEN"
+    require severity >= 1 && severity <= 5 else "BAD_SEVERITY"
+    n = AuditNote(
+      id: note_id,
+      tenant_id: actor.tenant_id,
+      severity: severity
+    )
+    Db.save(n)

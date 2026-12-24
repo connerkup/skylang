@@ -1,0 +1,47 @@
+system ClearLedger:
+  contract OpenTicket(request_id: UUID, actor: Operator, ticket_id: UUID, priority: Int):
+    guarantee: ExactlyOnce, Atomic
+    idempotency: request_id
+    require priority >= 1 && priority <= 5 else "BAD_PRIORITY"
+    t = SupportTicket(
+      id: ticket_id,
+      tenant_id: actor.tenant_id,
+      priority: priority,
+      status: Open
+    )
+    Db.save(t)
+
+  contract CloseTicket(request_id: UUID, actor: Operator, ticket_id: UUID):
+    guarantee: ExactlyOnce, Atomic
+    idempotency: request_id
+    t = Db.get(SupportTicket, ticket_id) else "NOT_FOUND"
+    require t.tenant_id == actor.tenant_id else "FORBIDDEN"
+    require t.status == Open else "ALREADY_CLOSED"
+    t.status = Closed
+    Db.save(t)
+
+  contract TicketAdjustment(request_id: UUID, actor: Operator, ticket_id: UUID, account_id: UUID, amount: Int, is_debit: Bool, close_ticket: Bool):
+    guarantee: ExactlyOnce, Atomic
+    idempotency: request_id
+    require actor.role == Supervisor || actor.role == Admin else "FORBIDDEN"
+    require amount >= 1 && amount <= 50000000 else "BAD_AMOUNT"
+    t = Db.get(SupportTicket, ticket_id) else "NOT_FOUND"
+    require t.tenant_id == actor.tenant_id else "FORBIDDEN"
+    require t.status == Open else "ALREADY_CLOSED"
+    acc = Db.get(Account, account_id) else "NOT_FOUND"
+    require acc.tenant_id == actor.tenant_id else "FORBIDDEN"
+    require acc.status != Frozen else "FROZEN"
+    if is_debit:
+      require acc.status != Restricted || actor.role == Admin else "RESTRICTED_HOLD"
+      require amount < 5000 || actor.role == Admin else "ADMIN_ONLY"
+      require acc.balance - amount >= acc.reserve_floor else "BELOW_RESERVE_FLOOR"
+      require acc.daily_outflow + amount + acc.escrow_locked <= acc.max_daily_outflow else "EXPOSURE_CAP_EXCEEDED"
+      acc.balance = acc.balance - amount
+      acc.daily_outflow = acc.daily_outflow + amount
+    else:
+      require acc.balance + amount <= 100000000 else "EXCEEDS_CEILING"
+      acc.balance = acc.balance + amount
+    if close_ticket:
+      t.status = Closed
+    Db.save(acc)
+    Db.save(t)

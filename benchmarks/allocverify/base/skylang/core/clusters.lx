@@ -1,0 +1,91 @@
+system AllocVerify {
+  contract CreateCluster(
+    request_id: UUID,
+    actor: Operator,
+    cluster_id: UUID,
+    tier: Enum(Shared, Dedicated),
+    capacity_gpus: Int,
+    power_budget_kw: Int,
+    max_ramp_kw: Int
+  ) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: request_id
+    onExecute {
+      ensure actor.role == Lead || actor.role == Admin else reject("FORBIDDEN")
+      ensure capacity_gpus >= 0 && capacity_gpus <= 256 && capacity_gpus % 2 == 0 else reject("BAD_CAPACITY")
+      ensure power_budget_kw >= 0 && power_budget_kw <= 1000 else reject("BAD_POWER_BUDGET")
+      ensure max_ramp_kw >= 1 && max_ramp_kw <= 200 else reject("BAD_RAMP")
+      c = Cluster(
+        id: cluster_id,
+        tenant_id: actor.tenant_id,
+        tier: tier,
+        status: Online,
+        capacity_gpus: capacity_gpus,
+        allocated_gpus: 0,
+        reserved_gpus: 0,
+        power_budget_kw: power_budget_kw,
+        power_draw_kw: 0,
+        max_ramp_kw: max_ramp_kw
+      )
+      Db.save(c)
+    }
+  }
+
+  // Legacy v1 ConfigureCluster: predates reserved_gpus and Maintenance -> Draining check.
+  contract ConfigureCluster(
+    request_id: UUID,
+    actor: Operator,
+    cluster_id: UUID,
+    new_tier: Enum(Shared, Dedicated),
+    new_status: Enum(Online, Draining, Maintenance),
+    new_capacity_gpus: Int,
+    new_power_budget_kw: Int,
+    new_max_ramp_kw: Int
+  ) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: request_id
+    onExecute {
+      ensure actor.role == Lead || actor.role == Admin else reject("FORBIDDEN")
+      ensure new_capacity_gpus >= 0 && new_capacity_gpus <= 256 && new_capacity_gpus % 2 == 0 else reject("BAD_CAPACITY")
+      ensure new_power_budget_kw >= 0 && new_power_budget_kw <= 1000 else reject("BAD_POWER_BUDGET")
+      ensure new_max_ramp_kw >= 1 && new_max_ramp_kw <= 200 else reject("BAD_RAMP")
+      c = Db.get(Cluster, cluster_id) else reject("NOT_FOUND")
+      ensure c.tenant_id == actor.tenant_id else reject("FORBIDDEN")
+      ensure (c.status != Maintenance && new_status != Maintenance) || actor.role == Admin else reject("ADMIN_REQUIRED")
+      ensure new_status != Maintenance || (c.allocated_gpus == 0 && c.power_draw_kw == 0) else reject("NOT_EMPTY")
+      let eff_cap = if new_tier == Dedicated then new_capacity_gpus else new_capacity_gpus / 2
+      ensure c.allocated_gpus <= eff_cap else reject("OVER_CAPACITY")
+      ensure c.power_draw_kw <= new_power_budget_kw else reject("OVER_POWER_BUDGET")
+      c.tier = new_tier
+      c.status = new_status
+      c.capacity_gpus = new_capacity_gpus
+      c.power_budget_kw = new_power_budget_kw
+      c.max_ramp_kw = new_max_ramp_kw
+      Db.save(c)
+    }
+  }
+
+  contract AdjustPower(
+    request_id: UUID,
+    actor: Operator,
+    cluster_id: UUID,
+    delta_kw: Int
+  ) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: request_id
+    onExecute {
+      ensure delta_kw >= -200 && delta_kw <= 200 else reject("BAD_DELTA")
+      c = Db.get(Cluster, cluster_id) else reject("NOT_FOUND")
+      ensure c.tenant_id == actor.tenant_id else reject("FORBIDDEN")
+      ensure c.status != Maintenance else reject("IN_MAINTENANCE")
+      ensure c.status != Draining || delta_kw <= 0 else reject("DRAINING_NO_GROWTH")
+      ensure abs(delta_kw) <= c.max_ramp_kw else reject("RAMP_LIMIT")
+      let next_draw = c.power_draw_kw + delta_kw
+      ensure next_draw >= 0 && next_draw <= c.power_budget_kw else reject("POWER_ENVELOPE")
+      c.power_draw_kw = next_draw
+      Db.save(c)
+    }
+  }
+
+  // TODO: implement RebalanceClusters(request_id, actor, src_id, dst_id, standby_id, move_gpus)
+}

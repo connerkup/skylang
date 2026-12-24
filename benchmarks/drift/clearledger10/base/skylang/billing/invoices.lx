@@ -1,0 +1,22 @@
+system ClearLedger:
+  contract CreateInvoice(request_id: UUID, actor: Operator, invoice_id: UUID, amount: Int):
+    guarantee: ExactlyOnce, Atomic
+    idempotency: request_id
+    require amount >= 1 && amount <= 100000000 else "BAD_AMOUNT"
+    inv = Invoice(
+      id: invoice_id,
+      tenant_id: actor.tenant_id,
+      amount: amount,
+      status: Draft
+    )
+    Db.save(inv)
+
+  contract VoidInvoice(request_id: UUID, actor: Operator, invoice_id: UUID):
+    guarantee: ExactlyOnce, Atomic
+    idempotency: request_id
+    require actor.role == Supervisor || actor.role == Admin else "FORBIDDEN"
+    inv = Db.get(Invoice, invoice_id) else "NOT_FOUND"
+    require inv.tenant_id == actor.tenant_id else "FORBIDDEN"
+    require inv.status == Draft else "ALREADY_VOIDED"
+    inv.status = Voided
+    Db.save(inv)

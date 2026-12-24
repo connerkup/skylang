@@ -18,8 +18,10 @@ from typing import Iterator, Optional
 PG_MAJOR_VERSION = 16
 
 
-def find_pg_bin(tool: str) -> Optional[Path]:
-    found = shutil.which(tool)
+def find_pg_bin(tool: str, *, search_path: str | None = None) -> Optional[Path]:
+    found = shutil.which(tool, path=search_path)
+    if search_path is not None and found and not Path(found).is_absolute():
+        found = None
     if found:
         cand = Path(found)
         if cand.is_file():
@@ -92,7 +94,8 @@ def _replace_db_name(url: str, db_name: str) -> str:
 class EphemeralPostgres:
     """Provides an isolated PostgreSQL 16 database URL and cleans up automatically."""
 
-    def __init__(self, base_url: Optional[str] = None, *, secure: bool = False) -> None:
+    def __init__(self, base_url: Optional[str] = None, *, secure: bool = False,
+                 search_path: str | None = None) -> None:
         if secure and base_url:
             raise ValueError("Restricted trials require a private PostgreSQL cluster")
         self.secure = secure
@@ -104,7 +107,8 @@ class EphemeralPostgres:
         self._isolated_db: Optional[str] = None
         self._cluster_dir: Optional[Path] = None
         self._pg_ctl: Optional[Path] = None
-        self._psql: Optional[Path] = find_pg_bin("psql")
+        self._search_path = search_path
+        self._psql: Optional[Path] = find_pg_bin("psql", search_path=search_path)
 
     def _cleanup_cluster(self) -> None:
         if self._cluster_dir is not None and self._pg_ctl is not None:
@@ -137,9 +141,9 @@ class EphemeralPostgres:
             self.database_url = _replace_db_name(self.base_url, db_name)
             return self.database_url
 
-        initdb = find_pg_bin("initdb")
-        pg_ctl = find_pg_bin("pg_ctl")
-        postgres_bin = find_pg_bin("postgres")
+        initdb = find_pg_bin("initdb", search_path=self._search_path)
+        pg_ctl = find_pg_bin("pg_ctl", search_path=self._search_path)
+        postgres_bin = find_pg_bin("postgres", search_path=self._search_path)
         if initdb is None or pg_ctl is None or postgres_bin is None:
             raise RuntimeError(
                 "PostgreSQL 16 binaries (postgres, initdb, pg_ctl, psql) are required when LX_DATABASE_URL is unset"

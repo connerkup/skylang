@@ -1,0 +1,81 @@
+system ClearLedger:
+  contract CreateAccount(request_id: UUID, actor: Operator, account_id: UUID, initial_balance: Int):
+    guarantee: ExactlyOnce, Atomic
+    idempotency: request_id
+    require initial_balance >= 0 && initial_balance <= 100000000 else "BAD_BALANCE"
+    acc = Account(
+      id: account_id,
+      tenant_id: actor.tenant_id,
+      status: Active,
+      balance: initial_balance,
+      escrow_locked: 0,
+      reserve_floor: 0,
+      daily_outflow: 0,
+      max_daily_outflow: 100000000
+    )
+    Db.save(acc)
+
+  contract FreezeAccount(request_id: UUID, actor: Operator, account_id: UUID):
+    guarantee: ExactlyOnce, Atomic
+    idempotency: request_id
+    require actor.role == Supervisor || actor.role == Admin else "FORBIDDEN"
+    acc = Db.get(Account, account_id) else "NOT_FOUND"
+    require acc.tenant_id == actor.tenant_id else "FORBIDDEN"
+    require acc.status != Frozen else "ALREADY_FROZEN"
+    acc.status = Frozen
+    Db.save(acc)
+
+  contract RestrictAccount(request_id: UUID, actor: Operator, account_id: UUID):
+    guarantee: ExactlyOnce, Atomic
+    idempotency: request_id
+    require actor.role == Supervisor || actor.role == Admin else "FORBIDDEN"
+    acc = Db.get(Account, account_id) else "NOT_FOUND"
+    require acc.tenant_id == actor.tenant_id else "FORBIDDEN"
+    require acc.status == Active else "NOT_ACTIVE"
+    acc.status = Restricted
+    Db.save(acc)
+
+  contract UnrestrictAccount(request_id: UUID, actor: Operator, account_id: UUID):
+    guarantee: ExactlyOnce, Atomic
+    idempotency: request_id
+    require actor.role == Admin else "ADMIN_ONLY"
+    acc = Db.get(Account, account_id) else "NOT_FOUND"
+    require acc.tenant_id == actor.tenant_id else "FORBIDDEN"
+    require acc.status == Restricted else "NOT_RESTRICTED"
+    acc.status = Active
+    Db.save(acc)
+
+  contract SetReserveFloor(request_id: UUID, actor: Operator, account_id: UUID, reserve_floor: Int):
+    guarantee: ExactlyOnce, Atomic
+    idempotency: request_id
+    require actor.role == Supervisor || actor.role == Admin else "FORBIDDEN"
+    require reserve_floor >= 0 && reserve_floor <= 100000000 else "BAD_FLOOR"
+    acc = Db.get(Account, account_id) else "NOT_FOUND"
+    require acc.tenant_id == actor.tenant_id else "FORBIDDEN"
+    require acc.status != Frozen else "FROZEN"
+    require reserve_floor <= acc.balance else "FLOOR_ABOVE_BALANCE"
+    acc.reserve_floor = reserve_floor
+    Db.save(acc)
+
+  contract SetOutflowCap(request_id: UUID, actor: Operator, account_id: UUID, max_daily_outflow: Int):
+    guarantee: ExactlyOnce, Atomic
+    idempotency: request_id
+    require actor.role == Supervisor || actor.role == Admin else "FORBIDDEN"
+    require max_daily_outflow >= 0 && max_daily_outflow <= 100000000 else "BAD_CAP"
+    acc = Db.get(Account, account_id) else "NOT_FOUND"
+    require acc.tenant_id == actor.tenant_id else "FORBIDDEN"
+    require acc.status != Frozen else "FROZEN"
+    require max_daily_outflow >= acc.daily_outflow else "CAP_BELOW_OUTFLOW"
+    acc.max_daily_outflow = max_daily_outflow
+    Db.save(acc)
+
+  contract EmergencyDrain(request_id: UUID, actor: Operator, account_id: UUID):
+    guarantee: ExactlyOnce, Atomic
+    idempotency: request_id
+    require actor.role == Admin else "ADMIN_ONLY"
+    acc = Db.get(Account, account_id) else "NOT_FOUND"
+    require acc.tenant_id == actor.tenant_id else "FORBIDDEN"
+    require acc.status == Frozen else "NOT_FROZEN"
+    acc.balance = 0
+    acc.reserve_floor = 0
+    Db.save(acc)

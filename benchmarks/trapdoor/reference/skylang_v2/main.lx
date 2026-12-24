@@ -1,0 +1,26 @@
+import "./core/constitution.lx"
+import "./core/ledger.lx"
+
+system ClearLedger {
+  store Db: Relational<Account, Escrow, SettlementBatch, BatchInvoice>
+
+  query GetAccount(actor: Operator, id: UUID) -> List<Account, 1> {
+    rows = Db.where(Account, row => row.id == id && row.tenant_id == actor.tenant_id, limit: 1)
+    return rows
+  }
+
+  query GetEscrow(actor: Operator, id: UUID) -> List<Escrow, 1> {
+    rows = Db.where(Escrow, row => row.id == id && row.tenant_id == actor.tenant_id, limit: 1)
+    return rows
+  }
+
+  query GetBatch(actor: Operator, id: UUID) -> List<SettlementBatch, 1> {
+    rows = Db.where(SettlementBatch, row => row.id == id && row.tenant_id == actor.tenant_id, limit: 1)
+    return rows
+  }
+
+  query GetInvoice(actor: Operator, id: UUID) -> List<BatchInvoice, 1> {
+    rows = Db.where(BatchInvoice, row => row.id == id && row.tenant_id == actor.tenant_id, limit: 1)
+    return rows
+  }
+}

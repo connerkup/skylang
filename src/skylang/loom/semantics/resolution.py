@@ -2,21 +2,29 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields, is_dataclass
+from decimal import Decimal
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from skylang.forge.ast.z_nodes import ZFnDecl
 from skylang.forge.parser import parse_z_source
 from skylang.loom.ast.nodes import (
+    ArrayAccess,
     AssignmentStatement,
+    BinaryExpr,
+    CallExpr,
     ConstructStatement,
     Contract,
     EmitStatement,
     Entity,
+    FieldExpr,
     ForgeJointDecl,
     ForStatement,
     IfStatement,
+    IfExpr,
+    LiteralExpr,
+    NameExpr,
     PolicyDecl,
     PrincipalDecl,
     Program,
@@ -36,6 +44,8 @@ from skylang.loom.ast.nodes import (
     InvokeStatement,
     SeamWhileStatement,
     TransitionDecl,
+    UnaryExpr,
+    WorkflowCallStep,
     MigrateForEach,
     MigrateAssign,
     MigratePatch,
@@ -288,6 +298,84 @@ _SCALAR_FIELD_TYPES = frozenset(
 MAX_BOUNDED_LIST_LEN = 32
 
 
+def _workflow_expr_type(expr, scope, resolved, expected=None):
+    if isinstance(expr, NameExpr):
+        return scope.get(expr.name)
+    if isinstance(expr, LiteralExpr):
+        if expected:
+            name, _ = expected
+            if expr.value is None and name.startswith("Optional<"):
+                return expected
+            if type(expr.value) is int and name == "Quantity" and expr.value >= 0:
+                return expected
+            if isinstance(expr.value, Decimal) and name == "Currency":
+                return expected
+        name = {bool: "Bool", int: "Int", str: "String"}.get(type(expr.value))
+        return (name, []) if name else None
+    if isinstance(expr, FieldExpr):
+        target = _workflow_expr_type(expr.target, scope, resolved)
+        if target and target[0] in resolved.records:
+            record = resolved.records[target[0]].record
+            return next(((f.type_name, f.type_args) for f in record.fields if f.name == expr.field), None)
+        if target and target[0].startswith("Optional<"):
+            if expr.field in {"isSome", "isNone"}:
+                return ("Bool", [])
+            if expr.field == "unwrap":
+                return (target[0][9:-1], target[1])
+        if target and target[0].startswith("List<") and expr.field == "length":
+            return ("Int", [])
+    if isinstance(expr, ArrayAccess):
+        target = _workflow_expr_type(expr.array, scope, resolved)
+        index = _workflow_expr_type(expr.index, scope, resolved)
+        if target and target[0].startswith("List<") and index in [("Int", []), ("Quantity", [])]:
+            return (target[1][0], target[1][2:])
+    if isinstance(expr, IfExpr):
+        condition = _workflow_expr_type(expr.condition, scope, resolved)
+        left = _workflow_expr_type(expr.then_expr, scope, resolved, expected)
+        right = _workflow_expr_type(expr.else_expr, scope, resolved, expected)
+        if condition == ("Bool", []) and left == right:
+            return left
+    if isinstance(expr, UnaryExpr):
+        operand = _workflow_expr_type(expr.operand, scope, resolved, expected)
+        if expr.op == "!" and operand == ("Bool", []):
+            return operand
+        if expr.op == "-" and operand and operand[0] in {"Int", "Currency"}:
+            return operand
+    if isinstance(expr, BinaryExpr):
+        arithmetic = expr.op in {"+", "-", "*", "/", "%"}
+        left = _workflow_expr_type(expr.left, scope, resolved, expected if arithmetic else None)
+        right = _workflow_expr_type(expr.right, scope, resolved, left)
+        if left and left == right:
+            if left[0] in {"Int", "Quantity", "Currency", "Timestamp"}:
+                if arithmetic:
+                    return left
+                if expr.op in {"<", "<=", ">", ">="}:
+                    return ("Bool", [])
+            if expr.op in {"==", "!="} or (left[0] == "Bool" and expr.op in {"&&", "||", "==>"}):
+                return ("Bool", [])
+    if isinstance(expr, CallExpr) and not expr.args:
+        if expr.function == "UUID.generate":
+            return ("UUID", [])
+        if expr.function == "Clock.now":
+            return ("Timestamp", [])
+    return None
+
+
+def _check_workflow_arg_types(args, params, scope, resolved, *, context, code, span):
+    for param in params:
+        expr = args[param.name]
+        expected = (param.type_name, param.type_args)
+        actual = _workflow_expr_type(expr, scope, resolved, expected)
+        if actual != expected:
+            hint = "; hint: pass a value matching the fabric parameter type" if code == "LXF001" else ""
+            raise ResolutionError(
+                f"{context} argument {param.name!r} expects {expected}, got "
+                f"{actual if actual is not None else 'an unresolved or ill-typed expression'}{hint}",
+                code=code,
+                span=expr.span or span,
+            )
+
+
 def _validate_type_ref(
     type_name: str,
     type_args: List[str],
@@ -422,9 +510,79 @@ def _validate_type_ref(
         )
 
 
+def _effect_fabric_functions(*systems: System) -> set[str]:
+    return {
+        f"{fabric.name}.{sig.name}"
+        for system in systems
+        for fabric in system.fabric_decls
+        for sig in fabric.functions
+        if sig.is_effect
+    }
+
+
+def _reject_effect_calls(node: Any, effects: set[str], context: str) -> None:
+    if isinstance(node, CallExpr) and node.function in effects:
+        name = node.function
+        raise ResolutionError(
+            f"effect fabric call is forbidden here; hint: effect fabric function {name} "
+            f"cannot run inside {context}; call it from a workflow step: 's: call {name}(...) -> r'",
+            code="LXF003",
+            span=node.span,
+        )
+    # Walk the AST fields, including expression dictionaries such as constructor arguments.
+    if isinstance(node, dict):
+        children = node.values()
+    elif isinstance(node, (list, tuple)):
+        children = node
+    elif is_dataclass(node):
+        children = (getattr(node, f.name) for f in fields(node) if f.compare)
+    else:
+        return
+    for child in children:
+        _reject_effect_calls(child, effects, context)
+
+
+def _validate_effect_functions(system: System) -> None:
+    for joint in system.forge_joints:
+        for sig in joint.functions:
+            if sig.is_effect:
+                raise ResolutionError(
+                    "effect functions are only allowed in fabric declarations"
+                    "; hint: remove effect from the Forge signature or move the function into a fabric",
+                    code="LXF001",
+                    span=sig.span or joint.span,
+                )
+
+    effects = _effect_fabric_functions(system)
+    if not effects:
+        return
+    for contract in system.contracts:
+        context = f"contract {contract.name}"
+        if "Atomic" in contract.guarantees:
+            context += " (Atomic transaction)"
+        _reject_effect_calls(contract, effects, context)
+
+    for kind, declarations in (
+        ("abstract contract", system.abstract_contracts),
+        ("query", system.queries),
+        ("def", system.defs),
+        ("entity", system.entities),
+        ("policy", system.policies),
+        ("relation", system.relations),
+        ("refinement", system.refinements),
+        ("forge", system.forge_joints),
+        ("fabric", system.fabric_decls),
+        ("workflow", system.workflows),
+    ):
+        for decl in declarations:
+            _reject_effect_calls(decl, effects, f"{kind} {decl.name}")
+
+
 def resolve_system(system: System, *, source_dir: Optional[Path] = None) -> ResolvedSystem:
     resolved = ResolvedSystem(system=system)
     local: Dict[str, object] = {}
+
+    _validate_effect_functions(system)
 
     if getattr(system, "dof_spec", None) == 0:
         raise ResolutionError(
@@ -847,8 +1005,15 @@ def resolve_system(system: System, *, source_dir: Optional[Path] = None) -> Reso
         return has_return
 
     for query in getattr(system, "queries", []):
+        is_page = query.return_type.startswith("Page<")
         seen_q_params: set[str] = set()
         for param in query.params:
+            if is_page and param.name in {"cursor", "limit"}:
+                raise ResolutionError(
+                    f"Page query {query.name} reserves {param.name!r} for pagination input",
+                    code="LXR005",
+                    span=param.span or query.span,
+                )
             _validate_type_ref(
                 param.type_name,
                 param.type_args,
@@ -864,19 +1029,28 @@ def resolve_system(system: System, *, source_dir: Optional[Path] = None) -> Reso
                 )
             seen_q_params.add(param.name)
         ret_args: List[str] = []
-        if query.return_type.startswith("List<") and query.return_type.endswith(">"):
+        if is_page:
+            entity, bound = query.return_type[5:-1].split(",", 1)
+            if entity not in resolved.entities or not bound.isdecimal() or not 1 <= int(bound) <= MAX_BOUNDED_LIST_LEN:
+                raise ResolutionError(
+                    f"Page<E, N> requires a declared entity and an integer bound in 1..{MAX_BOUNDED_LIST_LEN}",
+                    code="LXR004",
+                    span=query.span,
+                )
+        elif query.return_type.startswith("List<") and query.return_type.endswith(">"):
             inner = query.return_type[5:-1]
             if "," in inner:
                 e_part, b_part = inner.split(",", 1)
                 ret_args = [e_part.strip(), b_part.strip()]
-        _validate_type_ref(
-            query.return_type,
-            ret_args,
-            resolved,
-            span=query.span,
-            allow_collection=True,
-            allow_entity_list=True,
-        )
+        if not is_page:
+            _validate_type_ref(
+                query.return_type,
+                ret_args,
+                resolved,
+                span=query.span,
+                allow_collection=True,
+                allow_entity_list=True,
+            )
         if not _check_query_stmts(query.body):
             raise ResolutionError(
                 f"query {query.name} must contain a return statement",
@@ -974,7 +1148,6 @@ def resolve_system(system: System, *, source_dir: Optional[Path] = None) -> Reso
         # Validate invoke parameters, stitch match exhaustiveness (LXS001), and fabric calls
         from skylang.loom.ast.nodes import (
             BinaryExpr,
-            CallExpr,
             FieldExpr,
             NameExpr,
             SeamIfStatement,
@@ -1004,14 +1177,16 @@ def resolve_system(system: System, *, source_dir: Optional[Path] = None) -> Reso
                 if "." in expr.function and expr.function not in {"UUID.generate", "Clock.now"}:
                     if expr.function not in known_callables:
                         raise ResolutionError(
-                            f"seam {seam.name} calls unknown fabric function {expr.function!r}",
+                            f"seam {seam.name} calls unknown fabric function {expr.function!r}"
+                            "; hint: declare the function in a fabric or correct the qualified name",
                             code="LXF001",
                             span=getattr(expr, "span", None) or span_hint,
                         )
                     exp_arity = known_callables[expr.function]
                     if len(expr.args) != exp_arity:
                         raise ResolutionError(
-                            f"seam {seam.name} call to {expr.function!r} expects {exp_arity} args, got {len(expr.args)}",
+                            f"seam {seam.name} call to {expr.function!r} expects {exp_arity} args, got {len(expr.args)}"
+                            "; hint: pass one argument for each parameter in the declaration",
                             code="LXF001",
                             span=getattr(expr, "span", None) or span_hint,
                         )
@@ -1140,7 +1315,7 @@ def resolve_system(system: System, *, source_dir: Optional[Path] = None) -> Reso
         _register(resolved.forge_joints, joint.name, j_item, span=joint.span, kind="forge")
         _register(local, j_item.id, j_item, span=joint.span, kind="forge")
 
-    from skylang.fabrics import FabricValidationError, get_adapter
+    from skylang.fabrics import FabricValidationError, get_adapter, list_adapters
 
     for fd in getattr(system, "fabric_decls", []):
         if fd.name in resolved.forge_joints or fd.name in resolved.fabrics:
@@ -1157,7 +1332,8 @@ def resolve_system(system: System, *, source_dir: Optional[Path] = None) -> Reso
                 f_path = (base_dir / f_path).resolve()
             if not f_path.is_file():
                 raise ResolutionError(
-                    f"forge fabric {fd.name} missing .z module at {fd.path}",
+                    f"forge fabric {fd.name} missing .z module at {fd.path}"
+                    "; hint: set the source path relative to the Loom file or create the module",
                     code="LXF001",
                     span=fd.span,
                 )
@@ -1165,7 +1341,8 @@ def resolve_system(system: System, *, source_dir: Optional[Path] = None) -> Reso
                 z_mod = parse_z_source(f_path.read_text(encoding="utf-8"))
             except Exception as exc:
                 raise ResolutionError(
-                    f"forge fabric {fd.name} failed parsing {fd.path}: {exc}",
+                    f"forge fabric {fd.name} failed parsing {fd.path}: {exc}"
+                    "; hint: fix the Forge syntax at the reported location",
                     code="LXF001",
                     span=fd.span,
                 ) from exc
@@ -1187,7 +1364,8 @@ def resolve_system(system: System, *, source_dir: Optional[Path] = None) -> Reso
         adapter = get_adapter(fd.lang)
         if adapter is None:
             raise ResolutionError(
-                f"unknown fabric language {fd.lang!r} in fabric {fd.name}",
+                f"unknown fabric language {fd.lang!r} in fabric {fd.name}"
+                f"; hint: choose a registered fabric language: {', '.join(list_adapters())}",
                 code="LXF001",
                 span=fd.span,
             )
@@ -1210,14 +1388,18 @@ def resolve_system(system: System, *, source_dir: Optional[Path] = None) -> Reso
         try:
             meta = adapter.validate(fd, base_dir, resolved)
         except FabricValidationError as exc:
-            raise ResolutionError(exc.message, code=exc.code, span=fd.span) from exc
+            message = exc.message
+            if exc.code == "LXF001" and "; hint: " not in message:
+                message += "; hint: check the source path and match the implementation to the fabric declaration"
+            raise ResolutionError(message, code=exc.code, span=fd.span) from exc
         if getattr(fd, "manifest_path", None):
             m_path = Path(fd.manifest_path)
             if not m_path.is_absolute():
                 m_path = (base_dir / m_path).resolve()
             if not m_path.is_file():
                 raise ResolutionError(
-                    f"fabric {fd.name} missing manifest file at {fd.manifest_path}",
+                    f"fabric {fd.name} missing manifest file at {fd.manifest_path}"
+                    "; hint: provide an existing manifest path relative to the project's Loom entry file",
                     code="LXF001",
                     span=fd.span,
                 )
@@ -1372,26 +1554,68 @@ def resolve_system(system: System, *, source_dir: Optional[Path] = None) -> Reso
                 )
 
     seen_workflows: set[str] = set()
+    workflow_callables = {
+        f"{fabric.name}.{sig.name}": sig
+        for fabric in system.fabric_decls if fabric.lang != "forge"
+        for sig in fabric.functions
+    }
     for wf in getattr(system, "workflows", []):
         if wf.name in seen_workflows:
             raise ResolutionError(f"duplicate workflow {wf.name!r}", code="LXR001", span=wf.span)
         seen_workflows.add(wf.name)
         for p in wf.params:
             _validate_type_ref(p.type_name, p.type_args, resolved, span=p.span or wf.span, allow_collection=True)
+        has_calls = any(isinstance(st, WorkflowCallStep) for st in wf.steps)
+        scope = {p.name: (p.type_name, p.type_args) for p in wf.params}
+        seen_steps: set[str] = set()
         for st in wf.steps:
-            if st.contract not in resolved.contracts:
-                raise ResolutionError(
-                    f"workflow {wf.name} step {st.name} invokes unknown contract {st.contract!r}",
-                    code="LXR001",
-                    span=st.span or wf.span,
-                )
-            c_params = {p.name for p in resolved.contracts[st.contract].contract.params}
-            if set(st.args.keys()) != c_params:
-                raise ResolutionError(
-                    f"workflow {wf.name} step {st.name} args mismatch for {st.contract}: expected {sorted(c_params)}, got {sorted(st.args.keys())}",
-                    code="LXR001",
-                    span=st.span or wf.span,
-                )
+            context = f"workflow {wf.name} step {st.name}"
+            span = st.span or wf.span
+            if has_calls and st.name in seen_steps:
+                raise ResolutionError(f"{context} is duplicated", span=span)
+            seen_steps.add(st.name)
+            if isinstance(st, WorkflowCallStep):
+                sig = workflow_callables.get(st.function)
+                if sig is None:
+                    raise ResolutionError(
+                        f"{context} must call a fabric function, got {st.function!r}"
+                        "; hint: use FabricName.function for a function declared in a fabric",
+                        code="LXF001", span=span,
+                    )
+                args = dict(st.args)
+                if len(args) != len(st.args) or set(args) != {p.name for p in sig.params}:
+                    raise ResolutionError(
+                        f"{context} expects named arguments {[p.name for p in sig.params]} for {st.function}"
+                        "; hint: pass each listed argument exactly once as name: value",
+                        code="LXF001", span=span,
+                    )
+                _check_workflow_arg_types(args, sig.params, scope, resolved, context=context, code="LXF001", span=span)
+                if st.timeout_ms == 0:
+                    raise ResolutionError(
+                        f"{context} timeout must be positive; hint: specify a positive timeout in milliseconds",
+                        code="LXF001", span=span,
+                    )
+                if st.result is not None:
+                    if st.result in scope:
+                        raise ResolutionError(
+                            f"{context} redeclares {st.result!r}; hint: bind the result to an unused name",
+                            code="LXF001", span=span,
+                        )
+                    scope[st.result] = (sig.return_type, sig.return_type_args)
+                st.resolved_sig = sig
+            else:
+                if st.contract not in resolved.contracts:
+                    raise ResolutionError(f"{context} invokes unknown contract {st.contract!r}", span=span)
+                step_contract = resolved.contracts[st.contract].contract
+                c_params = {p.name for p in step_contract.params}
+                if set(st.args) != c_params:
+                    raise ResolutionError(
+                        f"{context} args mismatch for {st.contract}: expected {sorted(c_params)}, got {sorted(st.args)}",
+                        span=span,
+                    )
+                if has_calls:
+                    _check_workflow_arg_types(st.args, step_contract.params, scope, resolved,
+                                              context=context, code="LXR001", span=span)
             if st.compensate_contract is not None:
                 if st.compensate_contract not in resolved.contracts:
                     raise ResolutionError(
@@ -1406,7 +1630,11 @@ def resolve_system(system: System, *, source_dir: Optional[Path] = None) -> Reso
                         code="LXR001",
                         span=st.span or wf.span,
                     )
-            step_contract = resolved.contracts[st.contract].contract
+                if has_calls:
+                    _check_workflow_arg_types(st.compensate_args, resolved.contracts[st.compensate_contract].contract.params,
+                                              scope, resolved, context=f"{context} compensate", code="LXR001", span=span)
+            if isinstance(st, WorkflowCallStep):
+                continue
             step_outcomes = list(getattr(step_contract, "outcomes", []))
             routes = list(getattr(st, "outcome_routes", []))
             seen_routes: set[str] = set()
@@ -1437,6 +1665,9 @@ def resolve_system(system: System, *, source_dir: Optional[Path] = None) -> Reso
                         code="LXR001",
                         span=r.span or st.span or wf.span,
                     )
+                if has_calls:
+                    _check_workflow_arg_types(r.args, resolved.contracts[r.contract].contract.params, scope, resolved,
+                                              context=f"{context} outcome {r.outcome}", code="LXR001", span=r.span or span)
             if len(step_outcomes) >= 2:
                 missing_outcomes = [o for o in step_outcomes if o not in seen_routes]
                 if missing_outcomes:
@@ -1446,6 +1677,10 @@ def resolve_system(system: System, *, source_dir: Optional[Path] = None) -> Reso
                         span=st.span or wf.span,
                     )
 
+    if system.screens:
+        from skylang.loom.semantics.screens import resolve_screens
+
+        resolve_screens(resolved)
     return resolved
 
 
@@ -1597,6 +1832,9 @@ def resolve_transition(transition: TransitionDecl, resolved_systems: Dict[str, R
         )
     from_sys = resolved_systems[transition.from_system]
     to_sys = resolved_systems[transition.to_system]
+    effects = _effect_fabric_functions(from_sys.system, to_sys.system)
+    if effects:
+        _reject_effect_calls(transition.body, effects, f"transition {transition.name}")
     bindings: Dict[str, str] = {}
 
     def resolve_stmt(stmt) -> None:

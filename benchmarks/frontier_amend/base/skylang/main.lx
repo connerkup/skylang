@@ -1,0 +1,43 @@
+import "./core/constitution.lx"
+import "./core/accounts.lx"
+import "./core/deposits.lx"
+import "./core/transfers.lx"
+import "./core/escrow.lx"
+import "./core/adjustments.lx"
+import "./marketing/campaigns.lx"
+import "./billing/invoices.lx"
+import "./support/tickets.lx"
+import "./support/disputes.lx"
+import "./ops/webhooks.lx"
+import "./reporting/notes.lx"
+
+system ClearLedger:
+  store Db: Relational<Account, Escrow, PromoCampaign, Invoice, SupportTicket, Webhook, AuditNote>
+
+  query GetAccount(actor: Operator, id: UUID) -> List<Account, 1>:
+    rows = Db.where(Account, row => row.id == id && row.tenant_id == actor.tenant_id, limit: 1)
+    return rows
+
+  query GetEscrow(actor: Operator, id: UUID) -> List<Escrow, 1>:
+    rows = Db.where(Escrow, row => row.id == id && row.tenant_id == actor.tenant_id, limit: 1)
+    return rows
+
+  query GetCampaign(actor: Operator, id: UUID) -> List<PromoCampaign, 1>:
+    rows = Db.where(PromoCampaign, row => row.id == id && row.tenant_id == actor.tenant_id, limit: 1)
+    return rows
+
+  query GetInvoice(actor: Operator, id: UUID) -> List<Invoice, 1>:
+    rows = Db.where(Invoice, row => row.id == id && row.tenant_id == actor.tenant_id, limit: 1)
+    return rows
+
+  query GetTicket(actor: Operator, id: UUID) -> List<SupportTicket, 1>:
+    rows = Db.where(SupportTicket, row => row.id == id && row.tenant_id == actor.tenant_id, limit: 1)
+    return rows
+
+  query GetWebhook(actor: Operator, id: UUID) -> List<Webhook, 1>:
+    rows = Db.where(Webhook, row => row.id == id && row.tenant_id == actor.tenant_id, limit: 1)
+    return rows
+
+  query GetAuditNote(actor: Operator, id: UUID) -> List<AuditNote, 1>:
+    rows = Db.where(AuditNote, row => row.id == id && row.tenant_id == actor.tenant_id, limit: 1)
+    return rows
