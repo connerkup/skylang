@@ -299,3 +299,164 @@ def test_duplicate_screen_across_modules_raises_lxr001(tmp_path: Path):
         and "ui/console_dup.lx" in d.get("message", "")
         for d in res.diagnostics
     ), res.diagnostics
+
+
+@pytest.mark.skipif(
+    not os.environ.get("LX_DATABASE_URL")
+    or not shutil.which("npx")
+    or not (TSCHECK / "node_modules" / "pg").is_dir(),
+    reason="LX_DATABASE_URL and tooling/tscheck dependencies are required",
+)
+def test_multifile_v1_to_v2_schema_evolution_live_postgres_16(tmp_path: Path):
+    from tempfile import TemporaryDirectory
+
+    from skylang.cli import main as cli_main
+
+    proj = tmp_path / "evolve_multi"
+    _write_multifile_project(proj)
+
+    v1_out = tmp_path / "dist_v1"
+    built_v1 = build_project(proj, v1_out, use_cache=False)
+    assert not built_v1.halted, built_v1.diagnostics
+    write_lockfile(proj)
+
+    # Evolve domain/entities.lx (add nullable notes, widen Enum with Archived, add index + partial unique)
+    entities_path = proj / "domain" / "entities.lx"
+    entities_v2 = entities_path.read_text(encoding="utf-8").replace(
+        "    status: Enum(Draft, Pending, Failed, Done)\n    index(workspace_id, score)",
+        "    notes: Optional<String>\n"
+        "    status: Enum(Draft, Pending, Failed, Done, Archived)\n"
+        "    index(workspace_id, score)\n"
+        "    index(workspace_id, status)\n"
+        "    unique(workspace_id, slug) where row.status == Archived",
+    )
+    entities_path.write_text(entities_v2, encoding="utf-8")
+
+    # Update CreateScan constructor to pass notes: none
+    contracts_path = proj / "api" / "contracts.lx"
+    contracts_v2 = contracts_path.read_text(encoding="utf-8").replace(
+        "        status: Draft\n      )",
+        "        status: Draft,\n        notes: none\n      )",
+    )
+    contracts_path.write_text(contracts_v2, encoding="utf-8")
+
+    # Add a || query returning Draft or Archived rows
+    queries_path = proj / "api" / "queries.lx"
+    queries_v2 = queries_path.read_text(encoding="utf-8").replace(
+        "  query TotalsByWorkspace",
+        """  query DraftOrArchived(requester: User) -> List<Scan, 16> ensures result.length <= 16 {
+    rows = Db.where(
+      Scan,
+      row => row.workspace_id == requester.workspace_id && (row.status == Draft || row.status == Archived),
+      limit: 16
+    )
+    return rows
+  }
+
+  query TotalsByWorkspace""",
+    )
+    queries_path.write_text(queries_v2, encoding="utf-8")
+
+    rc = cli_main(["migrate", str(proj), "--apply"])
+    assert rc == 0
+    mig_files = sorted((proj / "migrations").glob("0002_*.sql"))
+    assert len(mig_files) == 1
+    mig_sql = mig_files[0].read_text(encoding="utf-8")
+    assert "ADD COLUMN IF NOT EXISTS notes VARCHAR(255);" in mig_sql
+    assert "ADD CONSTRAINT status_enum_check CHECK (status IN ('Draft', 'Pending', 'Failed', 'Done', 'Archived'));" in mig_sql
+    assert "CREATE INDEX IF NOT EXISTS idx_scans_workspace_id_status ON scans (workspace_id, status);" in mig_sql
+    assert "CREATE UNIQUE INDEX IF NOT EXISTS uq_scans_workspace_id_slug_partial ON scans (workspace_id, slug) WHERE (status = 'Archived');" in mig_sql
+
+    v2_res, _ = compile_project(proj, run_surfaces=False, use_cache=False)
+    assert not v2_res.halted, v2_res.diagnostics
+
+    generated = TSCHECK / "generated"
+    generated.mkdir(exist_ok=True)
+    with TemporaryDirectory(prefix="pg_multifile_v2_", dir=generated) as tmp:
+        workdir = Path(tmp)
+        (workdir / "0001_initial.sql").write_text((v1_out / "schema.sql").read_text(encoding="utf-8"), encoding="utf-8")
+        (workdir / "0002_evolve.sql").write_text(mig_sql, encoding="utf-8")
+        (workdir / "typescript.ts").write_text(v2_res.emissions["typescript"], encoding="utf-8")
+        (workdir / "infrastructure.ts").write_text(
+            """import knex from "knex";
+export const schema = "multifile_evolve_" + process.pid;
+export const db = knex({
+  client: "pg",
+  connection: process.env.LX_DATABASE_URL,
+  searchPath: [schema],
+});
+""",
+            encoding="utf-8",
+        )
+        (workdir / "driver.ts").write_text(
+            r"""import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import express from "express";
+import request from "supertest";
+import { db, schema } from "./infrastructure";
+import { draftOrArchivedRouter } from "./typescript";
+
+const wsA = "11111111-1111-4111-8111-111111111111";
+const userA = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+const id = (n: number) => "00000000-0000-4000-8000-" + String(n).padStart(12, "0");
+
+const app = express();
+app.use((req, res, next) => {
+  res.locals.__skylangPrincipal = { id: userA, workspace_id: wsA };
+  next();
+});
+app.use(draftOrArchivedRouter);
+
+async function main() {
+  await db.raw("CREATE SCHEMA ??", [schema]);
+  try {
+    await db.raw(readFileSync("0001_initial.sql", "utf8"));
+    await db("workspaces").insert({ id: wsA, name: "Alpha", credits: "100" });
+    await db("scans").insert([
+      { id: id(1), workspace_id: wsA, slug: "scan-1", score: 70, is_public: false, status: "Draft" },
+      { id: id(2), workspace_id: wsA, slug: "scan-2", score: 80, is_public: false, status: "Done" },
+    ]);
+
+    await db.raw(readFileSync("0002_evolve.sql", "utf8"));
+    await db("scans").insert({
+      id: id(3), workspace_id: wsA, slug: "scan-1", score: 90, is_public: false, status: "Archived", notes: "migrated",
+    });
+
+    // Duplicate Archived (workspace_id, slug) must fail with PG 23505
+    await assert.rejects(
+      () => db("scans").insert({
+        id: id(4), workspace_id: wsA, slug: "scan-1", score: 95, is_public: false, status: "Archived", notes: "dup",
+      }),
+      (err: any) => err?.code === "23505",
+    );
+
+    // Non-archived duplicate slug still succeeds (partial unique)
+    await db("scans").insert({
+      id: id(5), workspace_id: wsA, slug: "scan-1", score: 60, is_public: false, status: "Pending", notes: "ok",
+    });
+
+    const { body } = await request(app).get("/draftorarchived").expect(200);
+    assert.deepEqual(body.map((r: any) => r.id).sort(), [id(1), id(3)]);
+  } finally {
+    await db.raw("DROP SCHEMA ?? CASCADE", [schema]);
+    await db.destroy();
+  }
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+""",
+            encoding="utf-8",
+        )
+        npx = shutil.which("npx") or "npx.cmd"
+        proc = subprocess.run(
+            [npx, "--no-install", "tsx", str(workdir / "driver.ts")],
+            cwd=workdir,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=60,
+        )
+        assert proc.returncode == 0, proc.stdout + "\n" + proc.stderr

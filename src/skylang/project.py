@@ -17,7 +17,7 @@ from skylang.loom.ast.nodes import (
     TransitionDecl,
 )
 from skylang.loom.compile import CompileResult, _compile_parsed_program, _halted_result
-from skylang.loom.emitters.sql import _col, _fk_clause, _rendered_invariant, _sql_type, emit_sql, emit_transition_sql
+from skylang.loom.emitters.sql import _col, _fk_clause, _rendered_invariant, _sql_expr, _sql_type, emit_sql, emit_transition_sql
 from skylang.loom.ir.transition import _unwrap_optional, expression_to_source
 from skylang.loom.parser import ParseError, parse_source
 
@@ -661,6 +661,7 @@ def diff_against_lock(project_or_file: Path | str) -> LockDiffReport:
             entity_diffs.append({"entity": e_name, "change": "added", "trivial": True})
             continue
         e_old = old_ents[e_name]
+        old_field_objs = {f.name: f for f in e_old.fields}
         old_fields = {f.name: f.type_name for f in e_old.fields}
         added_fields = [f for f in e_new.fields if f.name not in old_fields]
         added_non_null = [f for f in added_fields if _unwrap_optional(f.type_name) is None]
@@ -668,20 +669,72 @@ def diff_against_lock(project_or_file: Path | str) -> LockDiffReport:
         new_invs = {inv.name: expression_to_source(inv.expression) for inv in e_new.invariants if getattr(inv, "scope", None) is None}
         inv_changed = old_invs != new_invs
 
-        if not added_fields and not inv_changed:
+        old_indexes = {tuple(idx.fields) for idx in getattr(e_old, "indexes", [])}
+        added_indexes = [
+            idx for idx in getattr(e_new, "indexes", [])
+            if tuple(idx.fields) not in old_indexes
+        ]
+        old_uniques = {
+            (tuple(uq.fields), expression_to_source(uq.where) if getattr(uq, "where", None) is not None else None)
+            for uq in getattr(e_old, "uniques", [])
+        }
+        added_uniques = [
+            uq for uq in getattr(e_new, "uniques", [])
+            if (tuple(uq.fields), expression_to_source(uq.where) if getattr(uq, "where", None) is not None else None)
+            not in old_uniques
+        ]
+        widened_enums: List[Dict[str, Any]] = []
+        narrowed_enums: List[Dict[str, Any]] = []
+        for fld in e_new.fields:
+            if fld.name not in old_field_objs:
+                continue
+            old_f = old_field_objs[fld.name]
+            old_base = _unwrap_optional(old_f.type_name) or old_f.type_name
+            new_base = _unwrap_optional(fld.type_name) or fld.type_name
+            if old_base == "Enum" and new_base == "Enum":
+                old_vals = set(old_f.type_args)
+                new_vals = set(fld.type_args)
+                if old_vals < new_vals:
+                    widened_enums.append(
+                        {
+                            "field": fld.name,
+                            "optional": _unwrap_optional(fld.type_name) is not None,
+                            "values": list(fld.type_args),
+                            "added": sorted(new_vals - old_vals),
+                        }
+                    )
+                elif not (old_vals <= new_vals):
+                    removed = sorted(old_vals - new_vals)
+                    narrowed_enums.append({"field": fld.name, "removed": removed})
+
+        enum_changes = bool(widened_enums or narrowed_enums)
+        if not added_fields and not inv_changed and not added_indexes and not added_uniques and not enum_changes:
             continue
 
         entailed, cex = (True, {})
         if inv_changed:
             entailed, cex = _check_invariant_entailment(e_old, e_new, records=records_map)
+        if narrowed_enums:
+            for item in narrowed_enums:
+                cex.setdefault(item["field"], item["removed"][0])
 
-        trivial = (len(added_non_null) == 0) and entailed
+        trivial = (len(added_non_null) == 0) and entailed and not narrowed_enums
         entity_diffs.append(
             {
                 "entity": e_name,
                 "change": "modified",
                 "added_fields": [f.name for f in added_fields],
                 "added_non_null": [f.name for f in added_non_null],
+                "added_indexes": [list(idx.fields) for idx in added_indexes],
+                "added_uniques": [
+                    {
+                        "fields": list(uq.fields),
+                        "where": expression_to_source(uq.where) if getattr(uq, "where", None) is not None else None,
+                    }
+                    for uq in added_uniques
+                ],
+                "widened_enums": widened_enums,
+                "narrowed_enums": narrowed_enums,
                 "invariants_entailed": entailed,
                 "trivial": trivial,
                 "counterexample": cex,
@@ -689,7 +742,20 @@ def diff_against_lock(project_or_file: Path | str) -> LockDiffReport:
         )
         if not trivial:
             needs_verified_transition = True
-            if cex:
+            if narrowed_enums:
+                removed_desc = ", ".join(
+                    f"{item['field']} removed {item['removed']}" for item in narrowed_enums
+                )
+                migration_diags.append(
+                    {
+                        "stage": "migration",
+                        "code": "LXM001",
+                        "entity": e_name,
+                        "message": f"Enum narrowing on {e_name} ({removed_desc}) requires a verified transition backfill",
+                        "counterexample": cex,
+                    }
+                )
+            elif cex:
                 migration_diags.append(
                     {
                         "stage": "migration",
@@ -741,8 +807,33 @@ def diff_against_lock(project_or_file: Path | str) -> LockDiffReport:
                             sqlt = _sql_type(fld.type_name, fld.type_args, rec_names)
                             fk = _fk_clause(fld)
                             stmts.append(f"ALTER TABLE {tbl} ADD COLUMN IF NOT EXISTS {col} {sqlt}{fk};")
-                    ent_enums = {v for f in ent.fields if f.type_name == "Enum" for v in f.type_args}
-                    old_ent_enums = {v for f in old_ents[en].fields if f.type_name == "Enum" for v in f.type_args}
+                            opt_inner = _unwrap_optional(fld.type_name)
+                            if opt_inner == "Enum" and fld.type_args:
+                                vals = ", ".join(f"'{v}'" for v in fld.type_args)
+                                stmts.append(
+                                    f"ALTER TABLE {tbl} ADD CONSTRAINT {col}_enum_check "
+                                    f"CHECK ({col} IS NULL OR {col} IN ({vals}));"
+                                )
+                    for w_enum in diff_item.get("widened_enums", []):
+                        col = _col(w_enum["field"])
+                        vals = ", ".join(f"'{v}'" for v in w_enum["values"])
+                        null_prefix = f"{col} IS NULL OR " if w_enum["optional"] else ""
+                        stmts.append(f"ALTER TABLE {tbl} DROP CONSTRAINT IF EXISTS {tbl}_{col}_check;")
+                        stmts.append(f"ALTER TABLE {tbl} DROP CONSTRAINT IF EXISTS {col}_enum_check;")
+                        stmts.append(
+                            f"ALTER TABLE {tbl} ADD CONSTRAINT {col}_enum_check "
+                            f"CHECK ({null_prefix}{col} IN ({vals}));"
+                        )
+                    ent_enums = {
+                        v for f in ent.fields
+                        if (_unwrap_optional(f.type_name) or f.type_name) == "Enum"
+                        for v in f.type_args
+                    }
+                    old_ent_enums = {
+                        v for f in old_ents[en].fields
+                        if (_unwrap_optional(f.type_name) or f.type_name) == "Enum"
+                        for v in f.type_args
+                    }
                     all_ent_enums = ent_enums | old_ent_enums
                     old_invs_map = {i.name: _rendered_invariant(i, all_ent_enums) for i in old_ents[en].invariants if getattr(i, "scope", None) is None}
                     for inv in ent.invariants:
@@ -753,6 +844,35 @@ def diff_against_lock(project_or_file: Path | str) -> LockDiffReport:
                             stmts.append(f"ALTER TABLE {tbl} DROP CONSTRAINT IF EXISTS {_col(inv.name)};")
                             stmts.append(
                                 f"ALTER TABLE {tbl} ADD CONSTRAINT {_col(inv.name)} CHECK ({rendered});"
+                            )
+                    old_idx_set = {tuple(idx.fields) for idx in getattr(old_ents[en], "indexes", [])}
+                    for idx_c in getattr(ent, "indexes", []):
+                        if tuple(idx_c.fields) not in old_idx_set:
+                            idx_cols = ", ".join(_col(f) for f in idx_c.fields)
+                            idx_suffix = "_".join(_col(f) for f in idx_c.fields)
+                            stmts.append(f"CREATE INDEX IF NOT EXISTS idx_{tbl}_{idx_suffix} ON {tbl} ({idx_cols});")
+                    old_uq_set = {
+                        (tuple(uq.fields), expression_to_source(uq.where) if getattr(uq, "where", None) is not None else None)
+                        for uq in getattr(old_ents[en], "uniques", [])
+                    }
+                    for uq in getattr(ent, "uniques", []):
+                        uq_where = getattr(uq, "where", None)
+                        uq_key = (tuple(uq.fields), expression_to_source(uq_where) if uq_where is not None else None)
+                        if uq_key in old_uq_set:
+                            continue
+                        uq_cols = ", ".join(_col(f) for f in uq.fields)
+                        uq_suffix = "_".join(_col(f) for f in uq.fields)
+                        if uq_where is None:
+                            stmts.append(
+                                f"CREATE UNIQUE INDEX IF NOT EXISTS uq_{tbl}_{uq_suffix} ON {tbl} ({uq_cols});"
+                            )
+                        else:
+                            where_sql = _sql_expr(uq_where, all_ent_enums, allow_row_qualifier=True)
+                            if where_sql.startswith("(") and where_sql.endswith(")"):
+                                where_sql = where_sql[1:-1]
+                            stmts.append(
+                                f"CREATE UNIQUE INDEX IF NOT EXISTS uq_{tbl}_{uq_suffix}_partial "
+                                f"ON {tbl} ({uq_cols}) WHERE ({where_sql});"
                             )
             stmts.append("COMMIT;")
             migration_name = f"{rev + 1:04d}_schema_evolution.sql"

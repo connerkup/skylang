@@ -395,3 +395,59 @@ def test_cache_invalidates_on_ensures_change_and_rejects_tampered_witness(tmp_pa
         capture_output=True, text=True, env=env, check=False,
     )
     assert rv.returncode == 0, rv.stdout + rv.stderr
+
+
+def test_migrate_index_unique_partial_unique_and_enum_evolution(tmp_path: Path):
+    proj = tmp_path / "evolve_proj"
+    proj.mkdir()
+    base = """system Docs {
+  entity Document {
+    id: UUID
+    tenantId: UUID
+    slug: String
+    status: Enum(Draft, Pending)
+    archived: Bool
+  }
+  store Db: Relational<Document>
+}
+"""
+    (proj / "main.lx").write_text(base, encoding="utf-8")
+    write_lockfile(proj)
+
+    # Additive evolution: index, non-partial unique, partial unique (with row.), and Enum widening
+    v2 = """system Docs {
+  entity Document {
+    id: UUID
+    tenantId: UUID
+    slug: String
+    status: Enum(Draft, Pending, Archived)
+    archived: Bool
+    note: Optional<String>
+    index(tenantId, status)
+    unique(tenantId, slug)
+    unique(slug) where row.archived == false
+  }
+  store Db: Relational<Document>
+}
+"""
+    (proj / "main.lx").write_text(v2, encoding="utf-8")
+    rep = diff_against_lock(proj)
+    assert rep.migration_safe is True, rep.migration_diagnostics
+    sql = rep.migration_sql
+    assert "ADD COLUMN IF NOT EXISTS note VARCHAR(255);" in sql
+    assert "DROP CONSTRAINT IF EXISTS documents_status_check;" in sql
+    assert "DROP CONSTRAINT IF EXISTS status_enum_check;" in sql
+    assert "ADD CONSTRAINT status_enum_check CHECK (status IN ('Draft', 'Pending', 'Archived'));" in sql
+    assert "CREATE INDEX IF NOT EXISTS idx_documents_tenant_id_status ON documents (tenant_id, status);" in sql
+    assert "CREATE UNIQUE INDEX IF NOT EXISTS uq_documents_tenant_id_slug ON documents (tenant_id, slug);" in sql
+    assert "CREATE UNIQUE INDEX IF NOT EXISTS uq_documents_slug_partial ON documents (slug) WHERE (archived = FALSE);" in sql
+
+    # Narrowing evolution: removing Pending must fail closed with LXM001 naming Pending
+    narrowed = base.replace("Enum(Draft, Pending)", "Enum(Draft)")
+    (proj / "main.lx").write_text(narrowed, encoding="utf-8")
+    rep_bad = diff_against_lock(proj)
+    assert rep_bad.migration_safe is False
+    assert any(
+        d["code"] == "LXM001" and "Pending" in d["message"]
+        for d in rep_bad.migration_diagnostics
+    ), rep_bad.migration_diagnostics
