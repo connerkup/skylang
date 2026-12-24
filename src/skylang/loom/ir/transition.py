@@ -1068,15 +1068,24 @@ def _aggregate_type(operation: AggregateStatement, entity: Entity, return_type: 
     if not list_type or list_type[0] not in records or list_type[1] != operation.limit:
         raise TransitionLoweringError("Db.group requires a List<Record, N> query return type with N equal to its limit")
     group_fields = {declared.name: declared for declared in records[list_type[0]].fields}
+    key_wire_type = (
+        "UUID" if _unwrap_ref(key.type_name)
+        else "Optional<UUID>" if (inner := _unwrap_optional(key.type_name)) and _unwrap_ref(inner)
+        else key.type_name
+    )
+    key_matches = (
+        (group_fields.get("key") is not None and group_fields["key"].type_name == key.type_name and group_fields["key"].type_args == key.type_args)
+        or (group_fields.get("key") is not None and key_wire_type != key.type_name and group_fields["key"].type_name == key_wire_type)
+    )
     if (
         group_fields.keys() != {"key", "count", "sum"}
-        or group_fields["key"].type_name != key.type_name
-        or group_fields["key"].type_args != key.type_args
+        or not key_matches
         or group_fields["count"].type_name not in {"Int", "Quantity"}
         or not _compatible(group_fields["sum"].type_name, number_type)
     ):
+        expected_key = f"{key_wire_type} (or {key.type_name})" if key_wire_type != key.type_name else key.type_name
         raise TransitionLoweringError(
-            f"Db.group record {list_type[0]} requires key: {key.type_name}, count: Int or Quantity, and sum: {number_type}"
+            f"Db.group record {list_type[0]} requires key: {expected_key}, count: Int or Quantity, and sum: {number_type}"
         )
     return return_type
 

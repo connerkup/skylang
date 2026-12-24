@@ -135,3 +135,45 @@ def test_aggregate_queries_fail_closed_without_z3():
     result = _compile(no_z3=True)
     assert result.halted
     assert sum(ob.invariant == "query.aggregate" and ob.status == "needs_z3" for ob in result.verify.obligations) == 5
+
+
+@pytest.mark.parametrize("key_type", ["UUID", "ref<Zone>"])
+def test_group_by_fk_ref_entity_accepts_uuid_and_ref_key(key_type):
+    spec = f"""system ExposureLedger {{
+  principal User {{ tenantId: UUID }}
+  entity Zone {{ id: UUID code: String }}
+  entity Policy {{ id: UUID tenantId: UUID zone_id: ref<Zone> tiv: Quantity }}
+  record ZoneTotals {{ key: {key_type} count: Int sum: Quantity }}
+  store Db: Relational<Zone, Policy>
+  policy TenantRead on Policy: row.tenantId == actor.tenantId
+
+  query GroupByZone(requester: User) -> List<ZoneTotals, 4> ensures result.length <= 4 {{
+    groups = Db.group(Policy, row => row.tenantId == requester.tenantId, by: row.zone_id, limit: 4, count: true, sum: row.tiv)
+    return groups
+  }}
+}}
+"""
+    res = _compile(spec)
+    assert not res.halted, res.diagnostics
+    runtime = res.emissions["typescript"]
+    assert '.groupBy("policys.zone_id").orderBy("policys.zone_id").limit(4)' in runtime
+
+
+def test_group_by_fk_ref_entity_rejects_mismatched_key_type():
+    spec = """system ExposureLedger {
+  principal User { tenantId: UUID }
+  entity Zone { id: UUID code: String }
+  entity Policy { id: UUID tenantId: UUID zone_id: ref<Zone> tiv: Quantity }
+  record ZoneTotals { key: String count: Int sum: Quantity }
+  store Db: Relational<Zone, Policy>
+  policy TenantRead on Policy: row.tenantId == actor.tenantId
+
+  query GroupByZone(requester: User) -> List<ZoneTotals, 4> ensures result.length <= 4 {
+    groups = Db.group(Policy, row => row.tenantId == requester.tenantId, by: row.zone_id, limit: 4, count: true, sum: row.tiv)
+    return groups
+  }
+}
+"""
+    res = _compile(spec)
+    assert res.halted
+    assert any("requires key: UUID (or Ref<Zone>)" in d["message"] for d in res.diagnostics), res.diagnostics
