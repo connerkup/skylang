@@ -321,12 +321,22 @@ class _Screen:
         sends = {stmt.target: stmt for stmt in _nodes(screen.handlers) if isinstance(stmt, ast.ScreenSend)}
         self.pending = {name: z3.Int(f"pending:{name}") for name in sends}
         self.domains = z3.And(*self.state_domains, *(p >= 0 for p in self.pending.values()))
-        self.targets = {item.name: item for item in [*types.resolved.system.contracts, *types.resolved.system.queries]}
+        self.targets = {
+            item.name: item
+            for item in [
+                *types.resolved.system.contracts,
+                *types.resolved.system.queries,
+                *getattr(types.resolved.system, "workflows", []),
+            ]
+        }
         self.contracts = {}
         for name, send in sends.items():
             target = self.targets[name]
             if isinstance(target, ast.QueryDecl):
                 self.contracts[name] = _Contract({}, rejects={code: True for code in _query_reject_codes(transitions[name])})
+                continue
+            if isinstance(target, ast.WorkflowDecl):
+                self.contracts[name] = _Contract({}, rejects={"WORKFLOW_FAILED": True})
                 continue
             try:
                 contract = _contract_model(types, transitions[name], mirrors)

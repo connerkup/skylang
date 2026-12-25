@@ -91,6 +91,7 @@ from skylang.loom.ast.nodes import (
     WhereStatement,
     WhileStatement,
     WorkflowDecl,
+    WorkflowIfStep,
     WorkflowStep,
     WorkflowCallStep,
     ViewAction,
@@ -626,6 +627,23 @@ class LanguageXTransformer(Transformer):
                 args.append(item)
         return WorkflowCallStep(str(items[0]), items[1], args, span=_meta_span(meta), **options)
 
+    def workflow_then_block(self, meta, items):
+        return ("then", [item for item in items if isinstance(item, (WorkflowStep, WorkflowCallStep, WorkflowIfStep))])
+
+    def workflow_else_block(self, meta, items):
+        return ("else", [item for item in items if isinstance(item, (WorkflowStep, WorkflowCallStep, WorkflowIfStep))])
+
+    def workflow_if_step(self, meta, items):
+        condition = items[0]
+        then_steps: List = []
+        else_steps: List = []
+        for item in items[1:]:
+            if isinstance(item, tuple) and item[0] == "then":
+                then_steps = item[1]
+            elif isinstance(item, tuple) and item[0] == "else":
+                else_steps = item[1]
+        return WorkflowIfStep(condition=condition, then_steps=then_steps, else_steps=else_steps, span=_meta_span(meta))
+
     def workflow_decl(self, meta, items):
         name = str(items[0])
         idx = 1
@@ -633,7 +651,7 @@ class LanguageXTransformer(Transformer):
         while idx < len(items) and isinstance(items[idx], Param):
             params.append(items[idx])
             idx += 1
-        steps = [item for item in items[idx:] if isinstance(item, (WorkflowStep, WorkflowCallStep))]
+        steps = [item for item in items[idx:] if isinstance(item, (WorkflowStep, WorkflowCallStep, WorkflowIfStep))]
         return WorkflowDecl(name=name, params=params, steps=steps, span=_meta_span(meta))
 
     def def_decl(self, meta, items):

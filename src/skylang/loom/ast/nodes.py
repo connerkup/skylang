@@ -861,10 +861,18 @@ class WorkflowCallStep:
 
 
 @dataclass
+class WorkflowIfStep:
+    condition: Expression
+    then_steps: List[Any] = field(default_factory=list)
+    else_steps: List[Any] = field(default_factory=list)
+    span: Optional[SourceSpan] = _span_field()
+
+
+@dataclass
 class WorkflowDecl:
     name: str
     params: List[Param] = field(default_factory=list)
-    steps: List[Union[WorkflowStep, WorkflowCallStep]] = field(default_factory=list)
+    steps: List[Union[WorkflowStep, WorkflowCallStep, WorkflowIfStep]] = field(default_factory=list)
     span: Optional[SourceSpan] = _span_field()
 
 

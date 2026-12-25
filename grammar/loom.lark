@@ -75,7 +75,10 @@ guard_call: IDENT "(" [guard_arg ("," guard_arg)*] ")"
 ?guard_arg: named_arg | expression
 
 workflow_decl: "workflow" IDENT "(" [param ("," param)*] ")" "{" workflow_step* "}"
-?workflow_step: workflow_invoke_step | workflow_call_step
+?workflow_step: workflow_invoke_step | workflow_call_step | workflow_if_step
+workflow_if_step: "if" expression workflow_then_block [workflow_else_block]
+workflow_then_block: "{" workflow_step* "}"
+workflow_else_block: "else" "{" workflow_step* "}"
 workflow_invoke_step: IDENT ":" "invoke" IDENT "(" [named_arg ("," named_arg)*] ")" [workflow_comp] [workflow_outcomes]
 workflow_call_step: IDENT ":" "call" workflow_call_target "(" [named_arg ("," named_arg)*] ")" [workflow_bind] [workflow_policy] [workflow_retries] [workflow_timeout] [workflow_comp]
 workflow_policy: "policy" IDENT

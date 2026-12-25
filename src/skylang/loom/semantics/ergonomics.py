@@ -61,6 +61,8 @@ from skylang.loom.ast.nodes import (
     WhereStatement,
     WhileStatement,
     WorkflowCallStep,
+    WorkflowDecl,
+    WorkflowIfStep,
     WorkflowStep,
 )
 from skylang.loom.semantics.resolution import ResolutionError
@@ -537,6 +539,22 @@ def _collect_target_reject_codes(system: System) -> Dict[str, Set[str]]:
         codes = set()
         walk(query.body, codes)
         targets[query.name] = codes
+    def walk_wf(steps: Sequence, acc: Set[str]) -> None:
+        for st in steps:
+            if isinstance(st, WorkflowIfStep):
+                walk_wf(st.then_steps, acc)
+                walk_wf(st.else_steps, acc)
+            elif isinstance(st, WorkflowStep):
+                acc.update(targets.get(st.contract, set()))
+                for route in st.outcome_routes:
+                    acc.update(targets.get(route.contract, set()))
+            elif isinstance(st, WorkflowCallStep) and st.compensate_contract:
+                acc.update(targets.get(st.compensate_contract, set()))
+
+    for wf in getattr(system, "workflows", []):
+        codes = {"WORKFLOW_FAILED"}
+        walk_wf(wf.steps, codes)
+        targets[wf.name] = codes
     return targets
 
 
@@ -769,8 +787,16 @@ def _expand_retry_policies(system: System) -> None:
                 span=rp.span,
             )
         policies[rp.name] = rp
+    def _walk_wf_steps(steps: Sequence):
+        for st in steps:
+            if isinstance(st, WorkflowIfStep):
+                yield from _walk_wf_steps(st.then_steps)
+                yield from _walk_wf_steps(st.else_steps)
+            else:
+                yield st
+
     for wf in system.workflows:
-        for step in wf.steps:
+        for step in _walk_wf_steps(wf.steps):
             if not isinstance(step, WorkflowCallStep) or not step.policy:
                 continue
             rp = policies.get(step.policy)
@@ -925,10 +951,17 @@ def _expand_default_caller(system: System) -> None:
         if uses_caller:
             _inject_caller_param(query.name, query.params, principal_type, principal_names, query.span)
 
-    for wf in system.workflows:
-        wf_uses_caller = False
-        for step in wf.steps:
-            if isinstance(step, WorkflowStep):
+    def _walk_caller_steps(steps: Sequence) -> bool:
+        used = False
+        for step in steps:
+            if isinstance(step, WorkflowIfStep):
+                if _expr_references_name(step.condition, "caller"):
+                    used = True
+                if _walk_caller_steps(step.then_steps):
+                    used = True
+                if _walk_caller_steps(step.else_steps):
+                    used = True
+            elif isinstance(step, WorkflowStep):
                 if step.contract in caller_contracts and "caller" not in step.args:
                     step.args["caller"] = NameExpr("caller", span=step.span)
                 if step.compensate_contract in caller_contracts and "caller" not in step.compensate_args:
@@ -937,19 +970,22 @@ def _expand_default_caller(system: System) -> None:
                     if route.contract in caller_contracts and "caller" not in route.args:
                         route.args["caller"] = NameExpr("caller", span=route.span)
                     if any(_expr_references_name(v, "caller") for v in route.args.values()):
-                        wf_uses_caller = True
+                        used = True
                 if any(_expr_references_name(v, "caller") for v in step.args.values()):
-                    wf_uses_caller = True
+                    used = True
                 if any(_expr_references_name(v, "caller") for v in step.compensate_args.values()):
-                    wf_uses_caller = True
+                    used = True
             elif isinstance(step, WorkflowCallStep):
                 if step.compensate_contract in caller_contracts and "caller" not in step.compensate_args:
                     step.compensate_args["caller"] = NameExpr("caller", span=step.span)
                 if any(_expr_references_name(v, "caller") for _k, v in step.args):
-                    wf_uses_caller = True
+                    used = True
                 if any(_expr_references_name(v, "caller") for v in step.compensate_args.values()):
-                    wf_uses_caller = True
-        if wf_uses_caller:
+                    used = True
+        return used
+
+    for wf in system.workflows:
+        if _walk_caller_steps(wf.steps):
             _inject_caller_param(wf.name, wf.params, principal_type, principal_names, wf.span)
 
 

@@ -257,6 +257,8 @@ def _check_block(screen, body, scope, state, collections, targets, resolved, sen
 def _accept_type(target):
     if isinstance(target, ast.QueryDecl):
         return target.return_type, ()
+    if isinstance(target, ast.WorkflowDecl):
+        return NONE
     construct = _contract_result_construct(target.body)
     return (construct.entity, ()) if construct else NONE
 
@@ -290,6 +292,7 @@ def _check_collections(screen, scope, resolved):
 def resolve_screens(resolved: ResolvedSystem) -> None:
     targets = {name: item.query for name, item in resolved.queries.items()}
     targets.update((name, item.contract) for name, item in resolved.contracts.items())
+    targets.update((wf.name, wf) for wf in getattr(resolved.system, "workflows", []))
     names = set()
     for screen in resolved.system.screens:
         if screen.name in names:
