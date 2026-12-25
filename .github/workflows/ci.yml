@@ -78,7 +78,6 @@ jobs:
           pytest -q \
             tests/test_grammar_parser.py \
             tests/test_solidity_errors_guards.py \
-            tests/test_screen_xstate_effect.py \
             tests/test_spec_operators.py \
             tests/test_quantifiers_and_indexing.py \
             tests/test_pairwise_and_partial_unique.py \
@@ -216,7 +215,7 @@ jobs:
 
       - name: TypeScript compiler checks, Studio API & transactional Node runtime tests
         run: |
-          pytest -v tests/test_screen_emitter.py tests/test_screen_conformance.py
+          pytest -v tests/test_screen_emitter.py tests/test_screen_conformance.py tests/test_screen_xstate_effect.py
           pytest -v tests/test_typescript_typecheck.py tests/test_behavioral_execution.py tests/test_envelope.py tests/test_forge_wasm_joint.py tests/test_forge_turing_wasm.py tests/test_composite_wasm_abi.py tests/test_build_server_sdk.py tests/test_relational_auth_core.py tests/test_grid_control_tower.py tests/test_studio_server.py tests/test_polyglot_fabrics.py tests/test_live_seams_and_stitches.py tests/test_pythonic_loom_and_adts.py tests/test_v06_wasm_workflows_ui.py tests/test_v07_polyglot_fabrics.py tests/test_v07_multiworld_dof_outcomes.py tests/test_v08_durable_workflows.py tests/test_v08_pythonic_loops_and_reactive_ui.py tests/test_v10_production_fabrics.py tests/test_fabric_async_bridge.py tests/test_fabric_hardening.py tests/test_fabric_scaffold.py tests/test_typescript_fabric.py tests/test_v10_scalable_runtime.py tests/test_v10_conformance_and_adversarial.py tests/test_emitter_security_and_idempotency.py
 
   postgres-integration:
