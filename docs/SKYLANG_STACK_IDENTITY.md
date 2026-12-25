@@ -1,8 +1,14 @@
 # SkyLang Stack Identity & Isolation
 
-**Status:** identity + honesty (2026-08-15)  
+**Status:** identity + honesty (2026-08-15; updated 2026-12-25)  
 **Canonical repo:** [`connerkup/skylang`](https://github.com/connerkup/skylang)  
-**Companion:** [`ARCHITECTURE_SPECIFICATION.md`](ARCHITECTURE_SPECIFICATION.md), [`BOOTSTRAP_V0.1.md`](BOOTSTRAP_V0.1.md), [`ROADMAP.md`](ROADMAP.md)
+**Companion:** [`ADR_RUST_TOOLCHAIN_AND_Y0_ARCHIVE.md`](ADR_RUST_TOOLCHAIN_AND_Y0_ARCHIVE.md), [`ARCHITECTURE_SPECIFICATION.md`](ARCHITECTURE_SPECIFICATION.md), [`BOOTSTRAP_V0.1.md`](BOOTSTRAP_V0.1.md), [`ROADMAP.md`](ROADMAP.md)
+
+> **Superseding Product Decision (2026-12-25):** The bare-metal `Clay Y0 -> ELF` product-TCB destination recorded on `2026-08-15` below is **formally archived as historical research (`W landed`)**. The active product architecture is **Loom** (verified specification/control plane + `screen`) + **locked zero-dependency Rust `skylang-e3` verifier** (proof-checking TCB) + **standard production targets** (PostgreSQL + TypeScript/Express today; optional Rust/Workers later) + **Polyglot Fabrics** (with **Forge `.z` -> Clay `.ly` -> Wasm 1.0** as the built-in sandboxed compute-kernel fabric). The active toolchain retirement goal is graduating the zero-dependency Rust compiler (`skylang-core` + `skylang-e3` + `skylang-emit`) to retire Python from the CLI/toolchain. See [`ADR_RUST_TOOLCHAIN_AND_Y0_ARCHIVE.md`](ADR_RUST_TOOLCHAIN_AND_Y0_ARCHIVE.md).
+
+---
+
+*Historical identity record (2026-08-15, Plane A archived 2026-12-25) preserved below:*
 
 
 ## 1. What SkyLang is
@@ -65,6 +71,7 @@ Short version:
 
 | Need | Doc |
 |---|---|
+| **Active toolchain & Y0 archive ADR** | [`ADR_RUST_TOOLCHAIN_AND_Y0_ARCHIVE.md`](ADR_RUST_TOOLCHAIN_AND_Y0_ARCHIVE.md) |
 | **Product TCB MVP** | [`TCB_MVP.md`](TCB_MVP.md) |
 | **Proof-potent emit (host)** | [`PROOF_POTENT_EMIT_V0.1.md`](PROOF_POTENT_EMIT_V0.1.md) |
 | **Golden scout harness** | [`GOLDEN_SCOUT_HARNESS_V0.1.md`](GOLDEN_SCOUT_HARNESS_V0.1.md) |

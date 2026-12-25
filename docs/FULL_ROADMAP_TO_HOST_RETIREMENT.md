@@ -1,6 +1,8 @@
 # Full SkyLang roadmap — light at the end of the tunnel
 
-**Status:** living map (2026-08-16) · **Checkpoint:** Mouths **A–F** + **G1–G3** + **H1–H3** + **W landed** (sealed-mvp compiles); Phase 8 sealed; **Next:** hold densify ([`TCB_MVP.md`](TCB_MVP.md))  
+> **ARCHIVED (2026-12-25):** This bare-metal host-retirement track (`Loom -> Forge -> Clay Y0 -> ELF`, Plane A) is formally archived as a completed historical research milestone (`W landed`). It is no longer a product destination. Active product direction has moved to retiring Python from the SkyLang compiler/CLI toolchain via the zero-dependency Rust `skylang` binary while emitting standard production runtimes: see [`ADR_RUST_TOOLCHAIN_AND_Y0_ARCHIVE.md`](ADR_RUST_TOOLCHAIN_AND_Y0_ARCHIVE.md) and [`ROADMAP.md`](ROADMAP.md).
+
+**Status:** archived historical map (2026-08-16; formally archived 2026-12-25) · **Checkpoint:** Mouths **A–F** + **G1–G3** + **H1–H3** + **W landed** (sealed-mvp compiles); Phase 8 sealed; **Next:** hold densify ([`TCB_MVP.md`](TCB_MVP.md))  
 **Posture:** [`SKYSCRAPER_THESIS_V0.1.md`](SKYSCRAPER_THESIS_V0.1.md) · **Altitude:** [`TCB_AND_SELF_HOST_ALTITUDE.md`](TCB_AND_SELF_HOST_ALTITUDE.md) · **Ops status:** [`ROADMAP.md`](ROADMAP.md) · **Native scout:** [`NATIVE_CLOSED_LOOP_SCOUT.md`](NATIVE_CLOSED_LOOP_SCOUT.md) · **AOT gap:** [`MOUTH_A_ELF_GEN_GAP.md`](MOUTH_A_ELF_GEN_GAP.md) · **MVP spec:** [`TCB_MVP.md`](TCB_MVP.md)
 
 Prefer witnessed altitude over aspiration. This document is the **ordered critical path** to host retirement — not a wish list.

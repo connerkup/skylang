@@ -4,14 +4,22 @@ Operational status. Prefer witnessed altitude over aspiration.
 
 Two planes share this repo:
 
-- **Plane B (product):** the Loom/Forge/Clay compiler, Z3 + E3 verification, emitters, Studio, LSP, the zero-dependency Rust crates and the browser Academy. This is where active work happens.
-- **Plane A (research archive):** the minimal-TCB Clay `Y0` self-host climb, frozen at `W landed`. Its status is preserved verbatim below and is not on the v1.x critical path.
+- **Plane B (product):** the Loom compiler, locked zero-dependency Rust `skylang-e3` proof checker, Z3 automation oracle, production emitters (PostgreSQL + TypeScript/Express), embedded Forge/Clay Wasm 1.0 fabric, Studio, LSP, the Rust crates, and the browser Academy. This is where active work happens.
+- **Plane A (formally archived historical research track, 2026-12-25):** the minimal-TCB Clay `Y0 -> bare-metal ELF` self-host climb, sealed at `W landed`. Formally archived as a product goal (not a future destination); see [`ADR_RUST_TOOLCHAIN_AND_Y0_ARCHIVE.md`](ADR_RUST_TOOLCHAIN_AND_Y0_ARCHIVE.md). Its historical status is preserved verbatim below.
 
-**Release notes:** [`V1_RELEASE_NOTES.md`](V1_RELEASE_NOTES.md) · [`V1_1_RELEASE_NOTES.md`](V1_1_RELEASE_NOTES.md) · [`V1_2_RELEASE_NOTES.md`](V1_2_RELEASE_NOTES.md) · [`V1_3_RELEASE_NOTES.md`](V1_3_RELEASE_NOTES.md) · [`V1_4_RELEASE_NOTES.md`](V1_4_RELEASE_NOTES.md) · **Benchmarks:** [`BENCHMARKS.md`](BENCHMARKS.md) · **Spec:** [`LANGUAGE_SPEC_V1.md`](LANGUAGE_SPEC_V1.md) · **Changelog:** [`../DEVLOG.md`](../DEVLOG.md)
+**ADR:** [`ADR_RUST_TOOLCHAIN_AND_Y0_ARCHIVE.md`](ADR_RUST_TOOLCHAIN_AND_Y0_ARCHIVE.md) · **Release notes:** [`V1_RELEASE_NOTES.md`](V1_RELEASE_NOTES.md) · [`V1_1_RELEASE_NOTES.md`](V1_1_RELEASE_NOTES.md) · [`V1_2_RELEASE_NOTES.md`](V1_2_RELEASE_NOTES.md) · [`V1_3_RELEASE_NOTES.md`](V1_3_RELEASE_NOTES.md) · [`V1_4_RELEASE_NOTES.md`](V1_4_RELEASE_NOTES.md) · [`V1_6_RELEASE_NOTES.md`](V1_6_RELEASE_NOTES.md) · [`V1_7_RELEASE_NOTES.md`](V1_7_RELEASE_NOTES.md) · **Benchmarks:** [`BENCHMARKS.md`](BENCHMARKS.md) · **Spec:** [`LANGUAGE_SPEC_V1.md`](LANGUAGE_SPEC_V1.md) · **Changelog:** [`../DEVLOG.md`](../DEVLOG.md)
 
 ---
 
-## Plane B: honest altitude (2026-12-20, `v1.4.0`)
+## Plane B: honest altitude (2026-12-25, `v1.7.0` / `main` `v1.8.0-dev`)
+
+Since `v1.4.0`, Plane B has shipped:
+
+- **`v1.6.0`:** Effect-safe polyglot fabrics, read-side queries with FK joins and cursor pagination, Verified Screens v2 (`mirrors`, `scope`, `scoped state`, `collection`, `canDispatch`, `check-ui`, `ui-conformance`), UIVerify benchmarks, and the 60-second client-side Wasm interactive demo.
+- **`v1.7.0`:** Five Loom compiler gap closures surfaced by real-world full-stack apps (`launchfizz_core`, `vesperspatial_core`, `documenso/documenso`, `calcom/cal.com`, `dubinc/dub`) plus JWT hardening on generated workflow HTTP endpoints.
+- **`v1.8.0-dev` (`main` at `8957b9a`, PRs `#128` to `#134`):** Solidity-style typed `error` and reusable `guard` (`uses`), XState-style `when` screen blocks and Effect-TS exhaustive `on reject Target.Case`, `default principal` + `caller` injection and workflow `retry_policy`, unbounded `Text` scalar type, `Db.delete(...)` and `Db.where` `contains`/`starts_with`/`in_list`, `workflow` `if/else` branching and screen-to-workflow `send`, first-class `cron` triggers with constant-time auth, and `CreateAppOptions` middleware/route hooks.
+
+Baseline layer breakdown (original `v1.4.0` snapshot, updated through `v1.8.0-dev` above):
 
 | Layer | Status |
 |---|---|
@@ -86,7 +94,23 @@ Native `check` certifies standalone specs with `transitions`, `policy`, `refine`
 
 ---
 
-## Plane A: honest altitude (2026-08-15, frozen at `W landed`)
+## Next Product Milestone: Python Toolchain Retirement (`R1` to `R4`)
+
+Per [`ADR_RUST_TOOLCHAIN_AND_Y0_ARCHIVE.md`](ADR_RUST_TOOLCHAIN_AND_Y0_ARCHIVE.md) (accepted 2026-12-25), SkyLang's next product toolchain milestone is **retiring Python from the compiler and CLI toolchain** by graduating the zero-dependency Rust stack (`skylang-core`, `skylang-e3`, `skylang-wasm`) into a single static `skylang` binary that emits standard production targets (PostgreSQL + TypeScript/Express today; optional `--target rust` and `--target workers` later).
+
+| Phase | Focus | Exit Gate |
+|---|---|---|
+| **R1** | Rust frontend & ergonomics parity (`screen`, `when`, `on reject`, `error`, `guard`/`uses`, `default principal`, `retry_policy`, `Text`, `Db.delete`, `contains`/`starts_with`/`in_list`, `workflow if/else`, `cron`, `stream`, `fabrics`, `seam`/`stitch`, `Page<E, N>`, `Db.where` `\|\|`/`!`, `desugar_ergonomics`) | 100% parse + Contract IR parity on all examples and v1.7/v1.8 fixtures; zero silent skips (`LXE303`). |
+| **R2** | Native Rust production emitters (`skylang-emit`: SQL DDL, migrations, Express routers + `server.ts`, OpenAPI 3.0.3, `client.ts`, `screens/*.ts`) | Differential build and behavioral parity against the Python reference compiler. |
+| **R3** | Optional external `z3` binary over SMT-LIB2 pipes for out-of-E3 obligations (`WorldDiff`, `screen` Z3 verification, quantifiers, nonlinear/two-state invariants) | End-to-end check/build/worlds with zero Python runtime; `--no-z3` / `--strict-no-oracle` work with zero external binaries. |
+| **R4** | Single static binary distribution (GitHub Releases, `cargo install`, Homebrew, `npx`) and deprecation of Python as a required user runtime | Clean-machine install and build without Python; differential CI oracle retired once parity holds. |
+| **Post-R2 (optional)** | `--target rust` (Axum + SQLx) and `--target workers` (Cloudflare Workers) | Targets stand on LLVM/Rust/V8 rather than bespoke ELF codegen. |
+
+---
+
+## Plane A: honest altitude (2026-08-15, formally archived 2026-12-25 at `W landed`)
+
+> **Formally archived:** Plane A (`Clay Y0 -> bare-metal ELF`) is preserved below as a completed historical research track and is no longer a product goal. See [`ADR_RUST_TOOLCHAIN_AND_Y0_ARCHIVE.md`](ADR_RUST_TOOLCHAIN_AND_Y0_ARCHIVE.md).
 
 **Altitude map:** [`TCB_AND_SELF_HOST_ALTITUDE.md`](TCB_AND_SELF_HOST_ALTITUDE.md) · **Full path to host retirement:** [`FULL_ROADMAP_TO_HOST_RETIREMENT.md`](FULL_ROADMAP_TO_HOST_RETIREMENT.md) · **TCB MVP:** [`TCB_MVP.md`](TCB_MVP.md) · **Bootstrap:** [`BOOTSTRAP_V0.1.md`](BOOTSTRAP_V0.1.md) · **Progress:** [`BOOTSTRAP_PROGRESS_M6.md`](BOOTSTRAP_PROGRESS_M6.md) · **Identity:** [`SKYLANG_STACK_IDENTITY.md`](SKYLANG_STACK_IDENTITY.md)
 

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Formally archived the legacy Plane A bare-metal host-retirement goal (`Loom -> Forge -> Clay Y0 -> ELF`, sealed at `W landed`) as historical research and adopted the Rust static-binary Python toolchain retirement roadmap (`R1` to `R4`) in [`docs/ADR_RUST_TOOLCHAIN_AND_Y0_ARCHIVE.md`](docs/ADR_RUST_TOOLCHAIN_AND_Y0_ARCHIVE.md), updating `docs/ROADMAP.md`, `docs/ARCHITECTURE_SPECIFICATION.md`, `docs/SKYLANG_STACK_IDENTITY.md`, `docs/FULL_ROADMAP_TO_HOST_RETIREMENT.md`, `README.md`, and `AGENTS.md`.
+
 ## [1.7.0] - 2026-12-24
 
 Closes five Loom compiler gaps surfaced by stress-testing five real full-stack applications (`launchfizz_core`, `vesperspatial_core`, `documenso/documenso`, `calcom/cal.com`, and `dubinc/dub`), and hardens generated workflow HTTP endpoints discovered during live PostgreSQL 16 + Express + fabric dogfooding. Full release notes: [`docs/V1_7_RELEASE_NOTES.md`](docs/V1_7_RELEASE_NOTES.md).
