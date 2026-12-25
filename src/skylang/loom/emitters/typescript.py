@@ -651,7 +651,7 @@ def _scalar_validation(
         return [f'  if (typeof {expr_js} !== "string" || !UUID_RE.test({expr_js})) throw new HttpError(400, "{reject_code}");']
     if type_name == "Email":
         return [f'  if (typeof {expr_js} !== "string" || !EMAIL_RE.test({expr_js})) throw new HttpError(400, "{reject_code}");']
-    if type_name == "String":
+    if type_name in {"String", "Text"}:
         return [f'  if (typeof {expr_js} !== "string") throw new HttpError(400, "{reject_code}");']
     if type_name == "Bool":
         return [f'  if (typeof {expr_js} !== "boolean") throw new HttpError(400, "{reject_code}");']
@@ -844,7 +844,7 @@ def _aggregate_predicate_sql(
                 sql = "(?? * 100)"
             elif is_row_field and kind == "Timestamp":
                 sql = "floor(extract(epoch FROM ??) * 1000)"
-        elif kind in {"String", "Email", "Enum", "UUID"} or _unwrap_ref(kind):
+        elif kind in {"String", "Text", "Email", "Enum", "UUID"} or _unwrap_ref(kind):
             sql = f'{placeholder}::text COLLATE "C"'
         else:
             raise ValueError(f"unsupported aggregate predicate value of type {declared}")
@@ -939,7 +939,7 @@ function $validPageKey(value: unknown, key: PageOrderKey): boolean {
     return typeof value === "number" && Number.isInteger(value) && value >= -2147483648 && value <= 2147483647;
   }
   if (typeof value !== "string") return false;
-  if (key.kind === "String" || key.kind === "Email") {
+  if (key.kind === "String" || key.kind === "Text" || key.kind === "Email") {
     return !value.includes("\0") && Array.from(value).length <= 255 && Buffer.from(value).toString("utf8") === value;
   }
   if (value !== value.trim()) return false;
@@ -1041,7 +1041,7 @@ def _join_policy_sql(
         if type_name.startswith("Ref<"):
             type_name = "UUID"
         pg_type = {
-            "String": "text", "Email": "text", "Enum": "text", "UUID": "text",
+            "String": "text", "Text": "text", "Email": "text", "Enum": "text", "UUID": "text",
             "Bool": "boolean", "Int": "integer",
         }.get(type_name)
         if pg_type:
@@ -1972,7 +1972,7 @@ def _ts_type(type_name: str, refinements: dict | None = None) -> str:
         return "number"
     if type_name == "Bool":
         return "boolean"
-    if type_name in {"UUID", "String", "Email", "Enum"}:
+    if type_name in {"UUID", "String", "Text", "Email", "Enum"}:
         return "string"
     return type_name
 

@@ -704,6 +704,8 @@ def diff_against_lock(project_or_file: Path | str) -> LockDiffReport:
         ]
         widened_enums: List[Dict[str, Any]] = []
         narrowed_enums: List[Dict[str, Any]] = []
+        widened_texts: List[Dict[str, Any]] = []
+        narrowed_texts: List[Dict[str, Any]] = []
         for fld in e_new.fields:
             if fld.name not in old_field_objs:
                 continue
@@ -725,8 +727,12 @@ def diff_against_lock(project_or_file: Path | str) -> LockDiffReport:
                 elif not (old_vals <= new_vals):
                     removed = sorted(old_vals - new_vals)
                     narrowed_enums.append({"field": fld.name, "removed": removed})
+            elif old_base == "String" and new_base == "Text":
+                widened_texts.append({"field": fld.name})
+            elif old_base == "Text" and new_base == "String":
+                narrowed_texts.append({"field": fld.name})
 
-        enum_changes = bool(widened_enums or narrowed_enums)
+        enum_changes = bool(widened_enums or narrowed_enums or widened_texts or narrowed_texts)
         if not added_fields and not inv_changed and not added_indexes and not added_uniques and not enum_changes:
             continue
 
@@ -736,8 +742,11 @@ def diff_against_lock(project_or_file: Path | str) -> LockDiffReport:
         if narrowed_enums:
             for item in narrowed_enums:
                 cex.setdefault(item["field"], item["removed"][0])
+        if narrowed_texts:
+            for item in narrowed_texts:
+                cex.setdefault(item["field"], "x" * 256)
 
-        trivial = (len(added_non_null) == 0) and entailed and not narrowed_enums
+        trivial = (len(added_non_null) == 0) and entailed and not narrowed_enums and not narrowed_texts
         entity_diffs.append(
             {
                 "entity": e_name,
@@ -754,6 +763,8 @@ def diff_against_lock(project_or_file: Path | str) -> LockDiffReport:
                 ],
                 "widened_enums": widened_enums,
                 "narrowed_enums": narrowed_enums,
+                "widened_texts": widened_texts,
+                "narrowed_texts": narrowed_texts,
                 "invariants_entailed": entailed,
                 "trivial": trivial,
                 "counterexample": cex,
@@ -771,6 +782,17 @@ def diff_against_lock(project_or_file: Path | str) -> LockDiffReport:
                         "code": "LXM001",
                         "entity": e_name,
                         "message": f"Enum narrowing on {e_name} ({removed_desc}) requires a verified transition backfill",
+                        "counterexample": cex,
+                    }
+                )
+            elif narrowed_texts:
+                fields_desc = ", ".join(item["field"] for item in narrowed_texts)
+                migration_diags.append(
+                    {
+                        "stage": "migration",
+                        "code": "LXM001",
+                        "entity": e_name,
+                        "message": f"Narrowing Text to String on {e_name} ({fields_desc}) requires a verified transition backfill",
                         "counterexample": cex,
                     }
                 )
@@ -833,6 +855,9 @@ def diff_against_lock(project_or_file: Path | str) -> LockDiffReport:
                                     f"ALTER TABLE {tbl} ADD CONSTRAINT {col}_enum_check "
                                     f"CHECK ({col} IS NULL OR {col} IN ({vals}));"
                                 )
+                    for w_text in diff_item.get("widened_texts", []):
+                        col = _col(w_text["field"])
+                        stmts.append(f"ALTER TABLE {tbl} ALTER COLUMN {col} TYPE TEXT;")
                     for w_enum in diff_item.get("widened_enums", []):
                         col = _col(w_enum["field"])
                         vals = ", ".join(f"'{v}'" for v in w_enum["values"])

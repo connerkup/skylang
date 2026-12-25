@@ -49,6 +49,8 @@ def _sql_type(
         return "UUID"
     if type_name == "String":
         return "VARCHAR(255)"
+    if type_name == "Text":
+        return "TEXT"
     if type_name == "Email":
         return "VARCHAR(255)"
     if type_name == "Int":
