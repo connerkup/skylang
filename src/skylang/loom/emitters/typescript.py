@@ -36,6 +36,7 @@ from skylang.loom.ast.nodes import (
     RecordDecl,
     ReturnStatement,
     SaveStatement,
+    DeleteStatement,
     SetStatement,
     Statement,
     System,
@@ -772,6 +773,19 @@ def _emit_where_filters(
                 for idx, item in enumerate(sub)
             ]
             return f"{target}.{w}(function (this: any) {{ {''.join(rendered)}; }})"
+        if isinstance(clause, CallExpr) and clause.function in {"contains", "starts_with"} and len(clause.args) == 2:
+            if _is_row_field(clause.args[0]):
+                col = table_alias + _col(clause.args[0].field)
+                arg_js = _constructor_value(clause.args[1], {}, value_names, entity_bindings, fabric_names)
+                escaped = f'String({arg_js}).replace(/[\\\\%_]/g, "\\\\$&")'
+                pattern = f"`%${{{escaped}}}%`" if clause.function == "contains" else f"`${{{escaped}}}%`"
+                return f'{target}.{w_raw}("{col} ILIKE ? ESCAPE \'\\\\\'", [{pattern}])'
+        if isinstance(clause, CallExpr) and clause.function == "in_list" and len(clause.args) == 2:
+            if _is_row_field(clause.args[0]):
+                col = table_alias + _col(clause.args[0].field)
+                list_js = _constructor_value(clause.args[1], {}, value_names, entity_bindings, fabric_names)
+                w_in = "orWhereIn" if or_mode else "whereIn"
+                return f'{target}.{w_in}("{col}", {list_js})'
         if isinstance(clause, BinaryExpr) and clause.op in {"==", "!=", "<", "<=", ">", ">="}:
             left_is_row = _is_row_field(clause.left)
             right_is_row = _is_row_field(clause.right)
@@ -1767,6 +1781,16 @@ def _emit_router_body(
                 operation_lines.append(
                     f"{pad}const {operation.binding} = {{\n{values}\n{pad}}};"
                 )
+            elif isinstance(operation, DeleteStatement):
+                for val in operation.values:
+                    binding = val.name if isinstance(val, NameExpr) else str(val)
+                    ent_name = selected.bindings.get(binding)
+                    if ent_name is None:
+                        raise ValueError(f"cannot delete unknown binding {binding!r}")
+                    tbl = f"{ent_name.lower()}s"
+                    operation_lines.append(
+                        f'{pad}await trx("{tbl}").where({{ id: {binding}.id }}).delete();'
+                    )
             elif isinstance(operation, SaveStatement):
                 operation_lines.extend(
                     _emit_save(

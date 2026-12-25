@@ -508,6 +508,18 @@ def z3_expr(
             s_val = z3_expr(expr.args[0], names, fields, enum_values, fresh, type_of, side, forge_sigs, assumptions, deterministic_forge, records, adts, pre_names=pre_names, pre_fields=pre_fields)
             sub_val = z3_expr(expr.args[1], names, fields, enum_values, fresh, type_of, side, forge_sigs, assumptions, deterministic_forge, records, adts, pre_names=pre_names, pre_fields=pre_fields)
             return z3.Contains(s_val, sub_val)
+        if expr.function == "contains" and len(expr.args) == 2:
+            idx = int(fresh.get("_pred_count", 0))  # type: ignore[arg-type]
+            fresh["_pred_count"] = idx + 1  # type: ignore[assignment]
+            return z3.Bool(f"__contains_{idx}")
+        if expr.function == "starts_with" and len(expr.args) == 2:
+            idx = int(fresh.get("_pred_count", 0))  # type: ignore[arg-type]
+            fresh["_pred_count"] = idx + 1  # type: ignore[assignment]
+            return z3.Bool(f"__starts_with_{idx}")
+        if expr.function == "in_list" and len(expr.args) == 2:
+            idx = int(fresh.get("_pred_count", 0))  # type: ignore[arg-type]
+            fresh["_pred_count"] = idx + 1  # type: ignore[assignment]
+            return z3.Bool(f"__in_list_{idx}")
         if expr.function in {"Duration.seconds", "Duration.minutes", "Duration.hours", "Duration.days"} and len(expr.args) == 1:
             n_val = z3_expr(expr.args[0], names, fields, enum_values, fresh, type_of, side, forge_sigs, assumptions, deterministic_forge, records, adts, pre_names=pre_names, pre_fields=pre_fields)
             mult = {"Duration.seconds": 1000, "Duration.minutes": 60000, "Duration.hours": 3600000, "Duration.days": 86400000}[expr.function]
@@ -1538,7 +1550,7 @@ def encode_contract_world(
                     _record_world_observation(
                         encoding, key, expr, field_types.get(field_name, "")
                     )
-            elif operation.__class__.__name__ == "SaveStatement":
+            elif operation.__class__.__name__ in {"SaveStatement", "DeleteStatement"}:
                 continue
             else:
                 raise SymbolicUnsupported(

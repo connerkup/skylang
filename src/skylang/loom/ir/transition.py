@@ -36,6 +36,7 @@ from skylang.loom.ast.nodes import (
     RefinementDecl,
     ReturnStatement,
     SaveStatement,
+    DeleteStatement,
     SetStatement,
     Statement,
     System,
@@ -626,6 +627,27 @@ def _expression_type(
                 for v in adt.variants:
                     if v.name == expr.function:
                         return adt.name
+        if expr.function in {"contains", "starts_with"} and len(expr.args) == 2:
+            a_t = _expression_type(
+                expr.args[0], params, bindings, entities, enum_values, records, forge_sigs, principals, allow_old=allow_old
+            )
+            b_t = _expression_type(
+                expr.args[1], params, bindings, entities, enum_values, records, forge_sigs, principals, allow_old=allow_old
+            )
+            if a_t not in {"String", "Text"} or b_t not in {"String", "Text"}:
+                raise TransitionLoweringError(
+                    f"{expr.function}() requires String/Text arguments, got ({a_t}, {b_t})"
+                )
+            return "Bool"
+        if expr.function == "in_list" and len(expr.args) == 2:
+            list_t = _expression_type(
+                expr.args[1], params, bindings, entities, enum_values, records, forge_sigs, principals, allow_old=allow_old
+            )
+            if _unwrap_list(list_t) is None:
+                raise TransitionLoweringError(
+                    f"in_list() second argument must be List<T, N>, got {list_t}"
+                )
+            return "Bool"
         if expr.function == "some" and len(expr.args) == 1:
             inner_t = _expression_type(
                 expr.args[0], params, bindings, entities, enum_values, records, forge_sigs, principals, allow_old=allow_old
@@ -1696,6 +1718,27 @@ def _lower_system_execs(system: System, *, is_query: bool) -> List[Transition]:
                                 f"{contract.name}: save of unmodified binding {binding}"
                             )
                         saved.add(binding)
+                elif isinstance(operation, DeleteStatement):
+                    if in_branch or in_loop:
+                        raise TransitionLoweringError(
+                            f"{contract.name}: store delete is not allowed inside control flow blocks; "
+                            "hint: move Db.delete(...) to the top level of the contract body"
+                        )
+                    store = stores.get(operation.store)
+                    if store is None:
+                        raise TransitionLoweringError(
+                            f"{contract.name}: delete from unknown store {operation.store}"
+                        )
+                    for value in operation.values:
+                        binding = _name(value, "delete")
+                        entity_name = transition.bindings.get(binding)
+                        if entity_name is None or entity_name not in store.entities:
+                            raise TransitionLoweringError(
+                                f"{contract.name}: cannot delete {binding} from {operation.store}"
+                            )
+                        transition.writes.append(
+                            ResourceAccess(operation.store, entity_name, binding)
+                        )
                 elif isinstance(operation, EmitStatement):
                     if in_branch or in_loop:
                         raise TransitionLoweringError(
