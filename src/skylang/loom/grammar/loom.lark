@@ -315,7 +315,8 @@ assign_stmt: IDENT "." IDENT assign_op expression
 construct_stmt: IDENT "=" IDENT "(" [named_arg ("," named_arg)*] ")"
 named_arg: IDENT ":" expression
 save_stmt: IDENT ".save" "(" expression ("," expression)* ")"
-delete_stmt: IDENT ".delete" "(" expression ("," expression)* ")"
+delete_stmt: IDENT _DOT_DELETE "(" expression ("," expression)* ")"
+_DOT_DELETE.2: /\.delete(?=\s*\()/
 emit_stmt: IDENT ".emit" "(" expression ")"
 patch_stmt: IDENT "=" patch_expr
 
