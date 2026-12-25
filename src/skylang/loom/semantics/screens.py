@@ -61,6 +61,10 @@ def _expr_type(expr, scope, resolved, expected=None):
     if isinstance(expr, ast.LiteralExpr):
         if expected and isinstance(expr.value, Decimal) and expected[0] == "Currency":
             return expected
+        if expected and isinstance(expr.value, str) and (
+            expected[0] == "Text" or _unwrap_optional(expected[0]) == "Text"
+        ):
+            return ("Text", ())
         return _LITERALS.get(type(expr.value))
     if isinstance(expr, ast.UnaryExpr):
         operand = _expr_type(expr.operand, scope, resolved, expected)
@@ -178,13 +182,11 @@ def _value_scope(screen, resolved):
                 _error(screen, value, f"state {value.name!r} must match the type of {entity}.{field}", code="LXU106")
         base = _unwrap_optional(name) or name
         allowed = (
-            {"Bool", "Int", "Quantity", "Currency", "Enum"}
-            if base != name
-            else {"Bool", "Int", "Quantity", "Currency", "Enum", "UUID", "String"}
+            {"Bool", "Int", "Quantity", "Currency", "Enum", "UUID", "String", "Text"}
         )
         if base not in allowed:
             _error(screen, value, f"unsupported type for {value.name!r}: {name}",
-                   "Use Bool, Int, Quantity, Currency, Enum, UUID, String, or Optional<Bool|Int|Quantity|Currency|Enum>.")
+                   "Use Bool, Int, Quantity, Currency, Enum, UUID, String, Text, or Optional<...>.")
         _check_expr(screen, value.expression, state, (name, args), resolved, f"initializer for {value.name}")
         state[value.name] = name, args
 

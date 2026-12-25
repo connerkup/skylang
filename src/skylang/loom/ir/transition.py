@@ -1017,7 +1017,7 @@ def _check_order_by(operation: WhereStatement, entity: Entity, refinements: dict
         if paged:
             declared = fields[name].type_name
             base = _resolve_base_type(_unwrap_optional(declared) or declared, refinements)
-            if base not in {"Int", "Quantity", "Currency", "Bool", "Timestamp", "UUID", "String", "Email", "Enum"} and not _unwrap_ref(base):
+            if base not in {"Int", "Quantity", "Currency", "Bool", "Timestamp", "UUID", "String", "Text", "Email", "Enum"} and not _unwrap_ref(base):
                 raise TransitionLoweringError(
                     f"order_by field {entity.name}.{name} cannot be encoded as a cursor key; "
                     "hint: use an indexed scalar field"
@@ -1062,7 +1062,7 @@ def _aggregate_type(operation: AggregateStatement, entity: Entity, return_type: 
 
     key = fields[operation.group_by]
     key_type = _resolve_base_type(_unwrap_optional(key.type_name) or key.type_name, refinements)
-    if key_type not in NUMERIC_TYPES | {"String", "Bool", "Enum", "Email", "UUID", "Timestamp"} and not _unwrap_ref(key_type):
+    if key_type not in NUMERIC_TYPES | {"String", "Text", "Bool", "Enum", "Email", "UUID", "Timestamp"} and not _unwrap_ref(key_type):
         raise TransitionLoweringError(f"Db.group requires a scalar key, got {entity.name}.{key.name}: {key.type_name}")
     list_type = _unwrap_list(return_type)
     if not list_type or list_type[0] not in records or list_type[1] != operation.limit:

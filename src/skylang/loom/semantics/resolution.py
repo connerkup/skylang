@@ -293,7 +293,7 @@ def _register(table: Dict[str, object], key: str, value: object, *, span: Option
 
 
 _SCALAR_FIELD_TYPES = frozenset(
-    {"UUID", "String", "Int", "Quantity", "Currency", "Bool", "Timestamp", "Enum"}
+    {"UUID", "String", "Text", "Int", "Quantity", "Currency", "Bool", "Timestamp", "Enum"}
 )
 MAX_BOUNDED_LIST_LEN = 32
 MAX_PAGE_LEN = 100
@@ -495,7 +495,7 @@ def _validate_type_ref(
                 span=span,
             )
         k_t, v_t, bound_str = type_args[0], type_args[1], type_args[2]
-        if k_t not in {"String", "UUID", "Email", "Int"}:
+        if k_t not in {"String", "Text", "UUID", "Email", "Int"}:
             raise ResolutionError(
                 f"Map key type {k_t!r} must be String, UUID, Email, or Int",
                 code="LXR004",

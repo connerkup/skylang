@@ -128,7 +128,7 @@ def symbol_for(name: str, type_name: str, refinements: Optional[Dict[str, Any]] 
         return z3.Int(name)
     if type_name == "Bool":
         return z3.Bool(name)
-    if type_name in {"UUID", "String", "Email", "Enum"} or (
+    if type_name in {"UUID", "String", "Text", "Email", "Enum"} or (
         type_name.startswith("Ref<") and type_name.endswith(">")
     ):
         return z3.String(name)
