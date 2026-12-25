@@ -47,6 +47,7 @@ from skylang.loom.ast.nodes import (
     TransitionDecl,
     UnaryExpr,
     WorkflowCallStep,
+    WorkflowIfStep,
     MigrateForEach,
     MigrateAssign,
     MigratePatch,
@@ -1588,10 +1589,34 @@ def resolve_system(system: System, *, source_dir: Optional[Path] = None) -> Reso
         seen_workflows.add(wf.name)
         for p in wf.params:
             _validate_type_ref(p.type_name, p.type_args, resolved, span=p.span or wf.span, allow_collection=True)
-        has_calls = any(isinstance(st, WorkflowCallStep) for st in wf.steps)
+        def _walk_has_call(steps) -> bool:
+            for item in steps:
+                if isinstance(item, WorkflowCallStep):
+                    return True
+                if isinstance(item, WorkflowIfStep) and (_walk_has_call(item.then_steps) or _walk_has_call(item.else_steps)):
+                    return True
+            return False
+
+        has_calls = _walk_has_call(wf.steps)
         scope = {p.name: (p.type_name, p.type_args) for p in wf.params}
         seen_steps: set[str] = set()
-        for st in wf.steps:
+
+        def _validate_steps(steps, cur_scope) -> None:
+            for st in steps:
+                if isinstance(st, WorkflowIfStep):
+                    cond_t = _workflow_expr_type(st.condition, cur_scope, resolved)
+                    if not cond_t or cond_t[0] != "Bool":
+                        raise ResolutionError(
+                            f"workflow {wf.name} if condition must be Bool, got {cond_t}",
+                            code="LXR001",
+                            span=st.span or wf.span,
+                        )
+                    _validate_steps(st.then_steps, dict(cur_scope))
+                    _validate_steps(st.else_steps, dict(cur_scope))
+                    continue
+                _validate_single_step(st, cur_scope)
+
+        def _validate_single_step(st, scope) -> None:
             context = f"workflow {wf.name} step {st.name}"
             span = st.span or wf.span
             if has_calls and st.name in seen_steps:
@@ -1657,7 +1682,7 @@ def resolve_system(system: System, *, source_dir: Optional[Path] = None) -> Reso
                     _check_workflow_arg_types(st.compensate_args, resolved.contracts[st.compensate_contract].contract.params,
                                               scope, resolved, context=f"{context} compensate", code="LXR001", span=span)
             if isinstance(st, WorkflowCallStep):
-                continue
+                return
             step_outcomes = list(getattr(step_contract, "outcomes", []))
             routes = list(getattr(st, "outcome_routes", []))
             seen_routes: set[str] = set()
@@ -1699,6 +1724,8 @@ def resolve_system(system: System, *, source_dir: Optional[Path] = None) -> Reso
                         code="LXD003",
                         span=st.span or wf.span,
                     )
+
+        _validate_steps(wf.steps, scope)
 
     if system.screens:
         from skylang.loom.semantics.screens import resolve_screens

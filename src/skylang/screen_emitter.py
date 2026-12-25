@@ -114,8 +114,11 @@ def _emit_core(screen: ast.ScreenDecl, resolved: ResolvedSystem, transitions: Tr
     scope_type = f"State[{scope_field}]" if scope_field else "undefined"
     state = {value.name: _type(value) for value in screen.state}
     scope = {**state, **{value.name: _type(value) for value in screen.derives}}
-    targets = {target.name: target for target in [*system.contracts, *system.queries]}
-    methods = {name: name[:1].lower() + name[1:] for name in targets}
+    targets = {target.name: target for target in [*system.contracts, *system.queries, *getattr(system, "workflows", [])]}
+    methods = {
+        name: (f"run{name}" if isinstance(target, ast.WorkflowDecl) else name[:1].lower() + name[1:])
+        for name, target in targets.items()
+    }
     sends = sorted({stmt.target for stmt in _nodes(screen.handlers) if isinstance(stmt, ast.ScreenSend)})
     principal_params = {
         tr.contract: tr.principal_param[0]
@@ -146,10 +149,16 @@ def _emit_core(screen: ast.ScreenDecl, resolved: ResolvedSystem, transitions: Tr
         completions.extend([f'{{ type: "accept {name}"; value: {result_type} }}',
                             event(f"reject {name}", [("code", STRING)])])
         effects.append(f'{{ target: {_quote(name)}; input: Parameters<ScreenClient["{method}"]>[0] }}')
+        is_wf = isinstance(target, ast.WorkflowDecl)
+        call_expr = (
+            f"client.{method}({{ ...effect.input, runId: crypto.randomUUID() }})"
+            if is_wf
+            else f"client.{method}(effect.input, {{ idempotencyKey: crypto.randomUUID() }})"
+        )
         perform.extend([
             f'      case {_quote(name)}:',
             '        event = await Promise.resolve()',
-            f'          .then(() => client.{method}(effect.input, {{ idempotencyKey: crypto.randomUUID() }}))',
+            f'          .then(() => {call_expr})',
             '          .then(',
             f'            (result) => ({{ type: "accept {name}", value: {result} }}),',
             f'            (error: unknown) => ({{ type: "reject {name}", code: rejectCode(error) }}),',
