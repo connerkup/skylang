@@ -261,6 +261,7 @@ class LookupStatement:
     key: Expression
     reject_code: str
     span: Optional[SourceSpan] = _span_field()
+    reject_is_ident: bool = False
 
 
 @dataclass(frozen=True)
@@ -268,6 +269,7 @@ class EnsureStatement:
     condition: Expression
     reject_code: str
     span: Optional[SourceSpan] = _span_field()
+    reject_is_ident: bool = False
 
 
 @dataclass(frozen=True)
@@ -409,6 +411,30 @@ Statement = Union[
 
 
 @dataclass
+class ErrorDecl:
+    name: str
+    code: str
+    span: Optional[SourceSpan] = _span_field()
+
+
+@dataclass(frozen=True)
+class GuardCall:
+    name: str
+    positional_args: List[Expression] = field(default_factory=list)
+    named_args: List[Tuple[str, Expression]] = field(default_factory=list)
+    span: Optional[SourceSpan] = _span_field()
+
+
+@dataclass
+class GuardDecl:
+    name: str
+    params: List[Param] = field(default_factory=list)
+    guards: List[GuardCall] = field(default_factory=list)
+    body: List[Statement] = field(default_factory=list)
+    span: Optional[SourceSpan] = _span_field()
+
+
+@dataclass
 class Contract:
     name: str
     params: List[Param] = field(default_factory=list)
@@ -419,6 +445,7 @@ class Contract:
     dof_spec: Optional[Union[int, str]] = None
     outcomes: List[str] = field(default_factory=list)
     ensures: List[Expression] = field(default_factory=list)
+    guards: List[GuardCall] = field(default_factory=list)
     span: Optional[SourceSpan] = _span_field()
 
 
@@ -526,6 +553,7 @@ class SeamEnsureStatement:
     condition: Expression
     reject_code: str
     span: Optional[SourceSpan] = _span_field()
+    reject_is_ident: bool = False
 
 
 @dataclass(frozen=True)
@@ -811,6 +839,7 @@ class QueryDecl:
     return_type: str = "Int"
     ensures: List["Expression"] = field(default_factory=list)
     body: List[Statement] = field(default_factory=list)
+    guards: List[GuardCall] = field(default_factory=list)
     span: Optional[SourceSpan] = _span_field()
 
 
@@ -841,6 +870,8 @@ class System:
     workflows: List[WorkflowDecl] = field(default_factory=list)
     collapses: List[CollapseDecl] = field(default_factory=list)
     queries: List[QueryDecl] = field(default_factory=list)
+    errors: List[ErrorDecl] = field(default_factory=list)
+    guards: List[GuardDecl] = field(default_factory=list)
     span: Optional[SourceSpan] = _span_field()
     screens: List[ScreenDecl] = field(default_factory=list)
 

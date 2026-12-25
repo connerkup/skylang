@@ -34,6 +34,7 @@ from skylang.loom.ast.nodes import (
     EmitStatement,
     Entity,
     EnsureStatement,
+    ErrorDecl,
     Expression,
     FabricDecl,
     Field,
@@ -41,6 +42,8 @@ from skylang.loom.ast.nodes import (
     ForgeFnSig,
     ForgeJointDecl,
     ForStatement,
+    GuardCall,
+    GuardDecl,
     IfExpr,
     IfStatement,
     IndexConstraint,
@@ -338,6 +341,10 @@ class LanguageXTransformer(Transformer):
                 system.collapses.append(item)
             elif isinstance(item, QueryDecl):
                 system.queries.append(item)
+            elif isinstance(item, ErrorDecl):
+                system.errors.append(item)
+            elif isinstance(item, GuardDecl):
+                system.guards.append(item)
             else:
                 raise ParseError(f"unexpected system item {type(item).__name__}")
         return system
@@ -622,6 +629,45 @@ class LanguageXTransformer(Transformer):
             span=_meta_span(meta),
         )
 
+    def error_decl(self, meta, items):
+        name = str(items[0])
+        code = _unquote(str(items[1])) if len(items) > 1 else name
+        return ErrorDecl(name=name, code=code, span=_meta_span(meta))
+
+    def guard_call(self, meta, items):
+        name = str(items[0])
+        pos_args: List[Expression] = []
+        named_args: List[tuple[str, Expression]] = []
+        for item in items[1:]:
+            if isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], str):
+                named_args.append((item[0], item[1]))
+            else:
+                pos_args.append(item)
+        return GuardCall(name=name, positional_args=pos_args, named_args=named_args, span=_meta_span(meta))
+
+    def guard_uses(self, meta, items):
+        return ("guards", list(items))
+
+    def guard_decl(self, meta, items):
+        name = str(items[0])
+        idx = 1
+        params: List[Param] = []
+        while idx < len(items) and isinstance(items[idx], Param):
+            params.append(items[idx])
+            idx += 1
+        guards: List[GuardCall] = []
+        if idx < len(items) and isinstance(items[idx], tuple) and items[idx][0] == "guards":
+            guards.extend(items[idx][1])
+            idx += 1
+        body = list(items[idx:])
+        return GuardDecl(name=name, params=params, guards=guards, body=body, span=_meta_span(meta))
+
+    def reject_str(self, meta, items):
+        return (_unquote(str(items[0])), False)
+
+    def reject_ident(self, meta, items):
+        return (str(items[0]), True)
+
     def query_ensures(self, meta, items):
         return ("ensures", items[0])
 
@@ -634,6 +680,10 @@ class LanguageXTransformer(Transformer):
             idx += 1
         ret_type, _ = items[idx]
         idx += 1
+        guards: List[GuardCall] = []
+        if idx < len(items) and isinstance(items[idx], tuple) and items[idx][0] == "guards":
+            guards.extend(items[idx][1])
+            idx += 1
         ensures: List[Expression] = []
         while idx < len(items) and isinstance(items[idx], tuple) and items[idx][0] == "ensures":
             ensures.append(items[idx][1])
@@ -645,6 +695,7 @@ class LanguageXTransformer(Transformer):
             return_type=ret_type,
             ensures=ensures,
             body=body,
+            guards=guards,
             span=_meta_span(meta),
         )
 
@@ -978,6 +1029,7 @@ class LanguageXTransformer(Transformer):
         dof_spec = None
         outcomes: List[str] = []
         ensures: List[Expression] = []
+        guards: List[GuardCall] = []
         body: List = []
         while idx < len(items):
             item = items[idx]
@@ -993,6 +1045,8 @@ class LanguageXTransformer(Transformer):
                     outcomes.extend(item[1])
                 elif kind == "ensures":
                     ensures.append(item[1])
+                elif kind == "guards":
+                    guards.extend(item[1])
             else:
                 body.append(item)
             idx += 1
@@ -1006,6 +1060,7 @@ class LanguageXTransformer(Transformer):
             dof_spec=dof_spec,
             outcomes=outcomes,
             ensures=ensures,
+            guards=guards,
             span=_meta_span(meta),
         )
 
@@ -1104,7 +1159,8 @@ class LanguageXTransformer(Transformer):
         return ScreenIf(condition, then_body, other[0] if other else [], span=_meta_span(meta))
 
     def screen_ensure(self, meta, items):
-        return SeamEnsureStatement(items[0], _unquote(str(items[1])), span=_meta_span(meta))
+        code, is_ident = items[1]
+        return SeamEnsureStatement(items[0], code, span=_meta_span(meta), reject_is_ident=is_ident)
 
     def screen_send(self, meta, items):
         return ScreenSend(str(items[0]), list(items[1:]), span=_meta_span(meta))
@@ -1233,10 +1289,12 @@ class LanguageXTransformer(Transformer):
         return SeamAssignStatement(target=target, op=op, value=value, span=_meta_span(meta))
 
     def seam_ensure_stmt(self, meta, items):
+        code, is_ident = items[1]
         return SeamEnsureStatement(
             condition=items[0],
-            reject_code=_unquote(str(items[1])),
+            reject_code=code,
             span=_meta_span(meta),
+            reject_is_ident=is_ident,
         )
 
     def patch_code(self, meta, items):
@@ -1499,20 +1557,24 @@ class LanguageXTransformer(Transformer):
         )
 
     def lookup_stmt(self, meta, items):
+        code, is_ident = items[4]
         return LookupStatement(
             binding=str(items[0]),
             store=str(items[1]),
             entity=str(items[2]),
             key=items[3],
-            reject_code=_unquote(str(items[4])),
+            reject_code=code,
             span=_meta_span(meta),
+            reject_is_ident=is_ident,
         )
 
     def ensure_stmt(self, meta, items):
+        code, is_ident = items[1]
         return EnsureStatement(
             condition=items[0],
-            reject_code=_unquote(str(items[1])),
+            reject_code=code,
             span=_meta_span(meta),
+            reject_is_ident=is_ident,
         )
 
     def outcome_stmt(self, meta, items):

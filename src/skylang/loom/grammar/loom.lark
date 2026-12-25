@@ -57,6 +57,15 @@ system_item: entity_decl
            | def_decl
            | workflow_decl
            | query_decl
+           | error_decl
+           | guard_decl
+
+error_decl: _ERROR_KW IDENT ["=" STRING]
+_ERROR_KW.2: /(?<!\w)error(?=[ \t]+[A-Za-z_])/
+guard_decl: "guard" IDENT "(" [param ("," param)*] ")" [guard_uses] "{" statement* "}"
+guard_uses: "uses" guard_call ("," guard_call)*
+guard_call: IDENT "(" [guard_arg ("," guard_arg)*] ")"
+?guard_arg: named_arg | expression
 
 workflow_decl: "workflow" IDENT "(" [param ("," param)*] ")" "{" workflow_step* "}"
 ?workflow_step: workflow_invoke_step | workflow_call_step
@@ -89,7 +98,7 @@ principal_decl: "principal" IDENT "{" field_decl* "}"
 policy_decl: "policy" IDENT (ON_POLICY_ACTION | "on") IDENT ["." IDENT] ":" expression
 relation_decl: "relation" IDENT (ON_SCOPE | "on") IDENT "(" relation_binding ("," relation_binding)* ")" ":" expression
 relation_binding: IDENT "->" IDENT
-query_decl: "query" IDENT "(" [param ("," param)*] ")" "->" query_type query_meta* "{" (statement | aggregate_stmt)* "}"
+query_decl: "query" IDENT "(" [param ("," param)*] ")" "->" query_type [guard_uses] query_meta* "{" (statement | aggregate_stmt)* "}"
 ?query_type: type_ref | _PAGE_TYPE "<" IDENT "," NUMBER ">" -> type_page
 _PAGE_TYPE.2: /Page(?=\s*<)/
 query_meta: "ensures" expression -> query_ensures
@@ -146,7 +155,7 @@ route_arm: IDENT "=>" STRING
 screen_block: "{" screen_stmt* "}"
 ?screen_stmt: screen_target "=" expression                       -> screen_assign
             | "if" expression screen_block ["else" screen_block] -> screen_if
-            | "ensure" expression "else" "reject" "(" STRING ")" -> screen_ensure
+            | "ensure" expression "else" "reject" "(" reject_code ")" -> screen_ensure
             | "send" IDENT "(" [named_arg ("," named_arg)*] ")"   -> screen_send
 ?screen_target: IDENT | "send" -> screen_send_target
 
@@ -179,7 +188,7 @@ seam_pattern: IDENT "(" [IDENT ("," IDENT)*] ")" -> seam_pat_ctor
 invoke_stmt: "invoke" IDENT "(" [named_arg ("," named_arg)*] ")"
 seam_while_stmt: "while" expression "{" seam_stmt* "}"
 seam_assign_stmt: IDENT assign_op expression
-seam_ensure_stmt: "ensure" expression "else" "reject" "(" STRING ")"
+seam_ensure_stmt: "ensure" expression "else" "reject" "(" reject_code ")"
 
 import_patch_decl: "import" "patch" IDENT "{" patch_fabric+ "}"
 patch_expr: "patch" "{" patch_fabric+ "}"
@@ -191,7 +200,7 @@ migrate_stmt: "for" "each" IDENT IDENT "{" migrate_stmt* "}" -> migrate_for_each
             | patch_expr                                    -> migrate_patch
 
 
-contract_decl: modifier* "contract" IDENT "(" [param ("," param)*] ")" "{" contract_meta* "onExecute" "{" statement* "}" "}"
+contract_decl: modifier* "contract" IDENT "(" [param ("," param)*] ")" [guard_uses] "{" contract_meta* "onExecute" "{" statement* "}" "}"
 param: IDENT ":" type_ref
 guarantee: IDENT
 
@@ -278,8 +287,10 @@ set_stmt: "set" IDENT assign_op expression
 
 let_stmt: [LINEAR] "let" IDENT [":" type_ref] "=" expression
 
-lookup_stmt: IDENT "=" IDENT ".get" "(" IDENT "," expression ")" "else" "reject" "(" STRING ")"
-ensure_stmt: "ensure" expression "else" "reject" "(" STRING ")"
+reject_code: STRING -> reject_str
+           | IDENT  -> reject_ident
+lookup_stmt: IDENT "=" IDENT ".get" "(" IDENT "," expression ")" "else" "reject" "(" reject_code ")"
+ensure_stmt: "ensure" expression "else" "reject" "(" reject_code ")"
 outcome_stmt: "outcome" IDENT
 assign_stmt: IDENT "." IDENT assign_op expression
 construct_stmt: IDENT "=" IDENT "(" [named_arg ("," named_arg)*] ")"

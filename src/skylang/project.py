@@ -219,6 +219,12 @@ def _merge_systems(target: System, addition: System, rel_file: str, origin_file:
     for q in addition.queries:
         _claim("query", q.name)
         target.queries.append(q)
+    for err in getattr(addition, "errors", []):
+        _claim("error", err.name)
+        target.errors.append(err)
+    for gd in getattr(addition, "guards", []):
+        _claim("guard", gd.name)
+        target.guards.append(gd)
     for s in addition.stores:
         _claim("store", s.name)
         target.stores.append(s)

@@ -164,10 +164,13 @@ def _compile_parsed_program(
     require_e3: bool = False,
 ) -> CompileResult:
     diagnostics: list[dict] = []
-    # Certificates bind to the IR of the source as written: resolution rewrites the program
-    # in place (for example, inlining pure `def` helpers).
-    source_ir = contract_ir(program)
     try:
+        from skylang.loom.semantics.ergonomics import desugar_ergonomics
+
+        desugar_ergonomics(program)
+        # Certificates bind to the IR of the source as written: resolution rewrites the program
+        # in place (for example, inlining pure `def` helpers).
+        source_ir = contract_ir(program)
         resolved = resolve_program(program, source_dir=source_dir)
         verify_patches(program)
         transitions = lower_program(program)
