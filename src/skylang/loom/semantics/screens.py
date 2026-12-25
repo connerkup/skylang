@@ -242,11 +242,12 @@ def _check_block(screen, body, scope, state, collections, targets, resolved, sen
             target = targets.get(stmt.target)
             if target is None:
                 _error(screen, stmt, f"unknown send target {stmt.target!r}", "Name a declared contract or query.")
+            client_params = [p for p in target.params if p.type_name not in resolved.principals]
             args = dict(stmt.args)
-            if len(args) != len(stmt.args) or set(args) != {p.name for p in target.params}:
-                _error(screen, stmt, f"send {stmt.target} expects arguments {[p.name for p in target.params]}",
+            if len(args) != len(stmt.args) or set(args) != {p.name for p in client_params}:
+                _error(screen, stmt, f"send {stmt.target} expects arguments {[p.name for p in client_params]}",
                        "Pass each declared parameter exactly once as name: value.")
-            for param in target.params:
+            for param in client_params:
                 _check_expr(screen, args[param.name], scope, _type(param), resolved, f"send {stmt.target} argument {param.name}")
             sends.setdefault(stmt.target, stmt)
 

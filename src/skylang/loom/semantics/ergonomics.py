@@ -34,10 +34,12 @@ from skylang.loom.ast.nodes import (
     MatchExpr,
     NameExpr,
     OutcomeStatement,
+    Param,
     PatchExpr,
     PatchStatement,
     Program,
     QuantifierExpr,
+    RetryPolicyDecl,
     ReturnStatement,
     SaveStatement,
     ScreenDecl,
@@ -57,6 +59,8 @@ from skylang.loom.ast.nodes import (
     UnaryExpr,
     WhereStatement,
     WhileStatement,
+    WorkflowCallStep,
+    WorkflowStep,
 )
 from skylang.loom.semantics.resolution import ResolutionError
 
@@ -753,6 +757,200 @@ def _desugar_screen_when_and_reject_cases(
     screen.reject_cases = []
 
 
+def _expand_retry_policies(system: System) -> None:
+    policies: Dict[str, RetryPolicyDecl] = {}
+    for rp in getattr(system, "retry_policies", []):
+        if rp.name in policies:
+            raise ResolutionError(
+                f"duplicate retry_policy {rp.name!r}",
+                code="LXR001",
+                span=rp.span,
+            )
+        policies[rp.name] = rp
+    for wf in system.workflows:
+        for step in wf.steps:
+            if not isinstance(step, WorkflowCallStep) or not step.policy:
+                continue
+            rp = policies.get(step.policy)
+            if rp is None:
+                raise ResolutionError(
+                    f"undeclared retry_policy {step.policy!r}",
+                    code="LXR002",
+                    span=step.span,
+                )
+            if not step.retries_explicit and rp.retries is not None:
+                step.retries = rp.retries
+            if step.timeout_ms is None and rp.timeout_ms is not None:
+                step.timeout_ms = rp.timeout_ms
+            step.policy = None
+
+
+def _expr_references_name(expr: Optional[Expression], target: str) -> bool:
+    if expr is None:
+        return False
+    if isinstance(expr, NameExpr):
+        return expr.name == target
+    if isinstance(expr, FieldExpr):
+        return _expr_references_name(expr.target, target)
+    if isinstance(expr, UnaryExpr):
+        return _expr_references_name(expr.operand, target)
+    if isinstance(expr, BinaryExpr):
+        return _expr_references_name(expr.left, target) or _expr_references_name(expr.right, target)
+    if isinstance(expr, IfExpr):
+        return (
+            _expr_references_name(expr.condition, target)
+            or _expr_references_name(expr.then_expr, target)
+            or _expr_references_name(expr.else_expr, target)
+        )
+    if isinstance(expr, ArrayAccess):
+        return _expr_references_name(expr.array, target) or _expr_references_name(expr.index, target)
+    if isinstance(expr, CallExpr):
+        return any(_expr_references_name(a, target) for a in expr.args)
+    if isinstance(expr, QuantifierExpr):
+        if expr.var == target:
+            return _expr_references_name(expr.collection, target)
+        return (
+            _expr_references_name(expr.collection, target)
+            or _expr_references_name(expr.body, target)
+        )
+    if isinstance(expr, MatchExpr):
+        if _expr_references_name(expr.expr, target):
+            return True
+        return any(
+            _expr_references_name(arm.guard, target) or _expr_references_name(arm.body, target)
+            for arm in expr.arms
+        )
+    return False
+
+
+def _stmts_reference_name(stmts: Sequence, target: str) -> bool:
+    for stmt in stmts:
+        if isinstance(stmt, LookupStatement):
+            if _expr_references_name(stmt.key, target):
+                return True
+        elif isinstance(stmt, EnsureStatement):
+            if _expr_references_name(stmt.condition, target):
+                return True
+        elif isinstance(stmt, WhereStatement):
+            if stmt.row_var != target and _expr_references_name(stmt.predicate, target):
+                return True
+        elif isinstance(stmt, AggregateStatement):
+            if stmt.row_var != target and _expr_references_name(stmt.predicate, target):
+                return True
+        elif isinstance(stmt, AssignmentStatement):
+            if _expr_references_name(stmt.target, target) or _expr_references_name(stmt.value, target):
+                return True
+        elif isinstance(stmt, ConstructStatement):
+            if any(_expr_references_name(v, target) for v in stmt.fields.values()):
+                return True
+        elif isinstance(stmt, SaveStatement):
+            if any(_expr_references_name(v, target) for v in stmt.values):
+                return True
+        elif isinstance(stmt, EmitStatement):
+            if _expr_references_name(stmt.value, target):
+                return True
+        elif isinstance(stmt, LetStatement):
+            if _expr_references_name(stmt.value, target):
+                return True
+        elif isinstance(stmt, SetStatement):
+            if _expr_references_name(stmt.value, target):
+                return True
+        elif isinstance(stmt, ReturnStatement):
+            if _expr_references_name(stmt.value, target):
+                return True
+        elif isinstance(stmt, IfStatement):
+            if (
+                _expr_references_name(stmt.condition, target)
+                or _stmts_reference_name(stmt.then_body, target)
+                or _stmts_reference_name(stmt.else_body, target)
+            ):
+                return True
+        elif isinstance(stmt, ForStatement):
+            if _expr_references_name(stmt.iterable, target) or (
+                stmt.binding != target and _stmts_reference_name(stmt.body, target)
+            ):
+                return True
+        elif isinstance(stmt, WhileStatement):
+            if (
+                _expr_references_name(stmt.condition, target)
+                or any(_expr_references_name(i, target) for i in stmt.invariants)
+                or _expr_references_name(stmt.decreases, target)
+                or _stmts_reference_name(stmt.body, target)
+            ):
+                return True
+    return False
+
+
+def _inject_caller_param(name: str, params: List[Param], principal_type: str, principal_names: Set[str], span) -> None:
+    if any(p.name == "caller" for p in params):
+        return
+    explicit = [p for p in params if p.type_name in principal_names]
+    if explicit:
+        raise ResolutionError(
+            f"{name!r} cannot mix implicit caller with explicit principal parameter {explicit[0].name!r}: {explicit[0].type_name}",
+            code="LXR007",
+            span=span,
+        )
+    params.append(Param(name="caller", type_name=principal_type, type_args=[], span=span))
+
+
+def _expand_default_caller(system: System) -> None:
+    principal_type = getattr(system, "caller_principal", None)
+    if not principal_type:
+        return
+    principal_names = {p.name for p in system.principals}
+    if principal_type not in principal_names:
+        raise ResolutionError(
+            f"default principal {principal_type!r} does not name a declared principal",
+            code="LXR002",
+            span=system.span,
+        )
+
+    caller_contracts: Set[str] = set()
+    for contract in system.contracts:
+        uses_caller = _stmts_reference_name(contract.body, "caller") or any(
+            _expr_references_name(e, "caller") for e in contract.ensures
+        )
+        if uses_caller:
+            _inject_caller_param(contract.name, contract.params, principal_type, principal_names, contract.span)
+        if any(p.name == "caller" and p.type_name == principal_type for p in contract.params):
+            caller_contracts.add(contract.name)
+
+    for query in system.queries:
+        uses_caller = _stmts_reference_name(query.body, "caller") or any(
+            _expr_references_name(e, "caller") for e in query.ensures
+        )
+        if uses_caller:
+            _inject_caller_param(query.name, query.params, principal_type, principal_names, query.span)
+
+    for wf in system.workflows:
+        wf_uses_caller = False
+        for step in wf.steps:
+            if isinstance(step, WorkflowStep):
+                if step.contract in caller_contracts and "caller" not in step.args:
+                    step.args["caller"] = NameExpr("caller", span=step.span)
+                if step.compensate_contract in caller_contracts and "caller" not in step.compensate_args:
+                    step.compensate_args["caller"] = NameExpr("caller", span=step.span)
+                for route in step.outcome_routes:
+                    if route.contract in caller_contracts and "caller" not in route.args:
+                        route.args["caller"] = NameExpr("caller", span=route.span)
+                    if any(_expr_references_name(v, "caller") for v in route.args.values()):
+                        wf_uses_caller = True
+                if any(_expr_references_name(v, "caller") for v in step.args.values()):
+                    wf_uses_caller = True
+                if any(_expr_references_name(v, "caller") for v in step.compensate_args.values()):
+                    wf_uses_caller = True
+            elif isinstance(step, WorkflowCallStep):
+                if step.compensate_contract in caller_contracts and "caller" not in step.compensate_args:
+                    step.compensate_args["caller"] = NameExpr("caller", span=step.span)
+                if any(_expr_references_name(v, "caller") for _k, v in step.args):
+                    wf_uses_caller = True
+                if any(_expr_references_name(v, "caller") for v in step.compensate_args.values()):
+                    wf_uses_caller = True
+        if wf_uses_caller:
+            _inject_caller_param(wf.name, wf.params, principal_type, principal_names, wf.span)
+
+
 def desugar_ergonomics(program: Program) -> None:
     """Apply all Loom ergonomics desugaring passes in place (idempotent)."""
     if getattr(program, "_ergonomics_desugared", False):
@@ -761,6 +959,8 @@ def desugar_ergonomics(program: Program) -> None:
         errors = _error_map(system)
         _resolve_system_errors(system, errors)
         _expand_system_guards(system)
+        _expand_retry_policies(system)
+        _expand_default_caller(system)
         target_codes = _collect_target_reject_codes(system)
         for screen in system.screens:
             _desugar_screen_when_and_reject_cases(screen, errors, target_codes)

@@ -225,6 +225,19 @@ def _merge_systems(target: System, addition: System, rel_file: str, origin_file:
     for gd in getattr(addition, "guards", []):
         _claim("guard", gd.name)
         target.guards.append(gd)
+    if getattr(addition, "caller_principal", None) is not None:
+        if (
+            getattr(target, "caller_principal", None) is not None
+            and target.caller_principal != addition.caller_principal
+        ):
+            raise ProjectError(
+                f"conflicting default principal declarations ({target.caller_principal!r} vs {addition.caller_principal!r}) in {rel_file}",
+                code="LXR001",
+            )
+        target.caller_principal = addition.caller_principal
+    for rp in getattr(addition, "retry_policies", []):
+        _claim("retry_policy", rp.name)
+        target.retry_policies.append(rp)
     for s in addition.stores:
         _claim("store", s.name)
         target.stores.append(s)

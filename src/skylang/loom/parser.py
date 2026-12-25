@@ -63,6 +63,7 @@ from skylang.loom.ast.nodes import (
     RefinementDecl,
     RelationBinding,
     RelationDecl,
+    RetryPolicyDecl,
     ReturnStatement,
     SaveStatement,
     ScreenCollection,
@@ -347,6 +348,12 @@ class LanguageXTransformer(Transformer):
                 system.errors.append(item)
             elif isinstance(item, GuardDecl):
                 system.guards.append(item)
+            elif isinstance(item, RetryPolicyDecl):
+                system.retry_policies.append(item)
+            elif isinstance(item, tuple) and item[0] == "default_principal":
+                if system.caller_principal is not None:
+                    raise ParseError(f"duplicate default principal declaration in system {name}")
+                system.caller_principal = item[1]
             else:
                 raise ParseError(f"unexpected system item {type(item).__name__}")
         return system
@@ -566,8 +573,35 @@ class LanguageXTransformer(Transformer):
     def workflow_bind(self, meta, items):
         return {"result": str(items[0])}
 
+    def default_principal_decl(self, meta, items):
+        return ("default_principal", str(items[0]))
+
+    def rp_retries(self, meta, items):
+        return ("retries", self._workflow_integer(items[0]))
+
+    def rp_timeout(self, meta, items):
+        return ("timeout_ms", self._workflow_integer(items[0]))
+
+    def retry_policy_decl(self, meta, items):
+        name = str(items[0])
+        retries = None
+        timeout_ms = None
+        for key, value in items[1:]:
+            if key == "retries":
+                if retries is not None:
+                    raise ParseError(f"duplicate retries option in retry_policy {name!r}")
+                retries = value
+            elif key == "timeout_ms":
+                if timeout_ms is not None:
+                    raise ParseError(f"duplicate timeout option in retry_policy {name!r}")
+                timeout_ms = value
+        return RetryPolicyDecl(name=name, retries=retries, timeout_ms=timeout_ms, span=_meta_span(meta))
+
+    def workflow_policy(self, meta, items):
+        return {"policy": str(items[0])}
+
     def workflow_retries(self, meta, items):
-        return {"retries": self._workflow_integer(items[0])}
+        return {"retries": self._workflow_integer(items[0]), "retries_explicit": True}
 
     def workflow_timeout(self, meta, items):
         return {"timeout_ms": self._workflow_integer(items[0])}

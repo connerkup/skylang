@@ -59,6 +59,13 @@ system_item: entity_decl
            | query_decl
            | error_decl
            | guard_decl
+           | default_principal_decl
+           | retry_policy_decl
+
+default_principal_decl: "default" "principal" IDENT
+retry_policy_decl: "retry_policy" IDENT "{" retry_policy_opt+ "}"
+retry_policy_opt: "retries" NUMBER -> rp_retries
+                | "timeout" NUMBER -> rp_timeout
 
 error_decl: _ERROR_KW IDENT ["=" STRING]
 _ERROR_KW.2: /(?<!\w)error(?=[ \t]+[A-Za-z_])/
@@ -70,7 +77,8 @@ guard_call: IDENT "(" [guard_arg ("," guard_arg)*] ")"
 workflow_decl: "workflow" IDENT "(" [param ("," param)*] ")" "{" workflow_step* "}"
 ?workflow_step: workflow_invoke_step | workflow_call_step
 workflow_invoke_step: IDENT ":" "invoke" IDENT "(" [named_arg ("," named_arg)*] ")" [workflow_comp] [workflow_outcomes]
-workflow_call_step: IDENT ":" "call" workflow_call_target "(" [named_arg ("," named_arg)*] ")" [workflow_bind] [workflow_retries] [workflow_timeout] [workflow_comp]
+workflow_call_step: IDENT ":" "call" workflow_call_target "(" [named_arg ("," named_arg)*] ")" [workflow_bind] [workflow_policy] [workflow_retries] [workflow_timeout] [workflow_comp]
+workflow_policy: "policy" IDENT
 workflow_call_target: IDENT ["." IDENT]
 workflow_bind: "->" IDENT
 workflow_retries: "retries" NUMBER
