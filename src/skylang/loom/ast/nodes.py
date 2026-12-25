@@ -829,12 +829,22 @@ class WorkflowStep:
 
 
 @dataclass
+class RetryPolicyDecl:
+    name: str
+    retries: Optional[int] = None
+    timeout_ms: Optional[int] = None
+    span: Optional[SourceSpan] = _span_field()
+
+
+@dataclass
 class WorkflowCallStep:
     name: str
     function: str
     args: List[Tuple[str, Expression]]
     result: Optional[str] = None
+    policy: Optional[str] = None
     retries: int = 0
+    retries_explicit: bool = False
     timeout_ms: Optional[int] = None
     compensate_contract: Optional[str] = None
     compensate_args: Dict[str, Expression] = field(default_factory=dict)
@@ -890,6 +900,8 @@ class System:
     queries: List[QueryDecl] = field(default_factory=list)
     errors: List[ErrorDecl] = field(default_factory=list)
     guards: List[GuardDecl] = field(default_factory=list)
+    caller_principal: Optional[str] = None
+    retry_policies: List[RetryPolicyDecl] = field(default_factory=list)
     span: Optional[SourceSpan] = _span_field()
     screens: List[ScreenDecl] = field(default_factory=list)
 

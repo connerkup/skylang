@@ -157,17 +157,19 @@ def _contract_model(types, transition, mirrors):
     if not operations:
         return _Contract({})
 
-    params, client_symbols, domains = {}, set(), []
+    params, client_symbols, db_symbols, domains = {}, set(), set(), []
     for name, type_name in transition.params.items():
         value, free, premises = types.alloc(f"contract:{transition.contract}:{name}", (
             type_name, transition.param_type_args.get(name, ()),
         ))
         params[name] = value
-        client_symbols.update(free)
+        if type_name in types.principals:
+            db_symbols.update(free)
+        else:
+            client_symbols.update(free)
         domains.extend(premises)
     model = _Contract(params)
     candidates = {}
-    db_symbols = set()
     lookups = {}
 
     def type_of(expr):
