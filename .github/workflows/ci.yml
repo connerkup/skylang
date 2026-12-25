@@ -78,6 +78,7 @@ jobs:
           pytest -q \
             tests/test_grammar_parser.py \
             tests/test_solidity_errors_guards.py \
+            tests/test_screen_xstate_effect.py \
             tests/test_spec_operators.py \
             tests/test_quantifiers_and_indexing.py \
             tests/test_pairwise_and_partial_unique.py \

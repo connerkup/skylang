@@ -69,10 +69,12 @@ from skylang.loom.ast.nodes import (
     ScreenDecl,
     ScreenHandler,
     ScreenIf,
+    ScreenRejectCase,
     ScreenRoute,
     ScreenScope,
     ScreenSend,
     ScreenValue,
+    ScreenWhenBlock,
     SetStatement,
     SourceSpan,
     Store,
@@ -1140,6 +1142,33 @@ class LanguageXTransformer(Transformer):
 
     def screen_on_reject(self, meta, items):
         return self._screen_handler("reject", meta, items)
+
+    def reject_case_str(self, meta, items):
+        return (_unquote(str(items[0])), False)
+
+    def reject_case_ident(self, meta, items):
+        return (str(items[0]), True)
+
+    def screen_on_reject_case(self, meta, items):
+        target = str(items[0])
+        code, is_ident = items[1]
+        body = items[2]
+        return "reject_cases", ScreenRejectCase(
+            target=target,
+            code=code,
+            code_is_ident=is_ident,
+            body=body,
+            span=_meta_span(meta),
+        )
+
+    def screen_when(self, meta, items):
+        condition = items[0]
+        inner = [item for _, item in items[1:]]
+        return "when_blocks", ScreenWhenBlock(
+            condition=condition,
+            items=inner,
+            span=_meta_span(meta),
+        )
 
     def _screen_handler(self, kind, meta, items):
         name, *params, body = items

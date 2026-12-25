@@ -623,6 +623,22 @@ class ScreenHandler:
 
 
 @dataclass
+class ScreenRejectCase:
+    target: str
+    code: str
+    code_is_ident: bool = False
+    body: List[ScreenStatement] = field(default_factory=list)
+    span: Optional[SourceSpan] = _span_field()
+
+
+@dataclass
+class ScreenWhenBlock:
+    condition: Expression
+    items: List[Union[ScreenHandler, "ScreenWhenBlock", ScreenRejectCase]] = field(default_factory=list)
+    span: Optional[SourceSpan] = _span_field()
+
+
+@dataclass
 class ScreenDecl:
     name: str
     stitch: str
@@ -631,6 +647,8 @@ class ScreenDecl:
     invariants: List[Invariant] = field(default_factory=list)
     routes: List[ScreenRoute] = field(default_factory=list)
     handlers: List[ScreenHandler] = field(default_factory=list)
+    when_blocks: List[ScreenWhenBlock] = field(default_factory=list)
+    reject_cases: List[ScreenRejectCase] = field(default_factory=list)
     span: Optional[SourceSpan] = _span_field()
     scopes: List[ScreenScope] = field(default_factory=list)
     collections: List[ScreenCollection] = field(default_factory=list)

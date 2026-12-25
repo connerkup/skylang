@@ -151,6 +151,16 @@ screen_decl: "screen" IDENT "via" IDENT "{" screen_item* "}"
             | "on" "navigate" "(" IDENT ")" screen_block           -> screen_on_navigate
             | "on" "accept" IDENT "(" [IDENT] ")" screen_block     -> screen_on_accept
             | "on" "reject" IDENT "(" IDENT ")" screen_block       -> screen_on_reject
+            | "on" "reject" IDENT "." reject_case screen_block     -> screen_on_reject_case
+            | "when" expression "{" screen_when_item+ "}"          -> screen_when
+?screen_when_item: "on" IDENT "(" [IDENT ("," IDENT)*] ")" screen_block -> screen_on_stitch
+                 | "on" "navigate" "(" IDENT ")" screen_block           -> screen_on_navigate
+                 | "on" "accept" IDENT "(" [IDENT] ")" screen_block     -> screen_on_accept
+                 | "on" "reject" IDENT "(" IDENT ")" screen_block       -> screen_on_reject
+                 | "on" "reject" IDENT "." reject_case screen_block     -> screen_on_reject_case
+                 | "when" expression "{" screen_when_item+ "}"          -> screen_when
+reject_case: STRING -> reject_case_str
+           | IDENT  -> reject_case_ident
 route_arm: IDENT "=>" STRING
 screen_block: "{" screen_stmt* "}"
 ?screen_stmt: screen_target "=" expression                       -> screen_assign
