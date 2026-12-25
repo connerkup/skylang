@@ -40,7 +40,12 @@ from skylang.loom.ast.nodes import (
     QuantifierExpr,
     ReturnStatement,
     SaveStatement,
+    ScreenDecl,
+    ScreenHandler,
     ScreenIf,
+    ScreenRejectCase,
+    ScreenSend,
+    ScreenWhenBlock,
     SeamAssignStatement,
     SeamEnsureStatement,
     SeamIfStatement,
@@ -156,6 +161,10 @@ def _resolve_system_errors(system: System, errors: Dict[str, ErrorDecl]) -> None
     for screen in system.screens:
         for handler in screen.handlers:
             handler.body = _resolve_errors_in_stmts(handler.body, errors)
+        for case in getattr(screen, "reject_cases", []):
+            case.body = _resolve_errors_in_stmts(case.body, errors)
+        for block in getattr(screen, "when_blocks", []):
+            _resolve_errors_in_when(block, errors)
     for seam in system.seams:
         if seam.body:
             seam.body = _resolve_errors_in_stmts(seam.body, errors)
@@ -466,6 +475,284 @@ def _expand_system_guards(system: System) -> None:
         query.guards = []
 
 
+def _resolve_errors_in_when(block: ScreenWhenBlock, errors: Dict[str, ErrorDecl]) -> None:
+    for item in block.items:
+        if isinstance(item, ScreenWhenBlock):
+            _resolve_errors_in_when(item, errors)
+        else:
+            item.body = _resolve_errors_in_stmts(item.body, errors)
+
+
+def _rename_screen_stmts(stmts: Sequence, mapping: Dict[str, Expression]) -> List:
+    out: List = []
+    for stmt in stmts:
+        if isinstance(stmt, SeamAssignStatement):
+            out.append(replace(stmt, value=_subst_expr(stmt.value, mapping)))
+        elif isinstance(stmt, SeamEnsureStatement):
+            out.append(replace(stmt, condition=_subst_expr(stmt.condition, mapping)))
+        elif isinstance(stmt, ScreenIf):
+            out.append(
+                replace(
+                    stmt,
+                    condition=_subst_expr(stmt.condition, mapping),
+                    then_body=_rename_screen_stmts(stmt.then_body, mapping),
+                    else_body=_rename_screen_stmts(stmt.else_body, mapping),
+                )
+            )
+        elif isinstance(stmt, ScreenSend):
+            out.append(
+                replace(
+                    stmt,
+                    args=[(name, _subst_expr(expr, mapping)) for name, expr in stmt.args],
+                )
+            )
+        else:
+            out.append(stmt)
+    return out
+
+
+def _collect_target_reject_codes(system: System) -> Dict[str, Set[str]]:
+    def walk(stmts: Sequence, acc: Set[str]) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, (LookupStatement, EnsureStatement)) and stmt.reject_code:
+                acc.add(stmt.reject_code)
+            elif isinstance(stmt, IfStatement):
+                walk(stmt.then_body, acc)
+                walk(stmt.else_body, acc)
+            elif isinstance(stmt, (ForStatement, WhileStatement)):
+                walk(stmt.body, acc)
+
+    targets: Dict[str, Set[str]] = {}
+    for contract in system.contracts:
+        codes: Set[str] = set()
+        walk(contract.body, codes)
+        targets[contract.name] = codes
+    for query in system.queries:
+        codes = set()
+        walk(query.body, codes)
+        targets[query.name] = codes
+    return targets
+
+
+def _desugar_screen_when_and_reject_cases(
+    screen: ScreenDecl,
+    errors: Dict[str, ErrorDecl],
+    target_codes: Dict[str, Set[str]],
+) -> None:
+    when_blocks = getattr(screen, "when_blocks", None) or []
+    reject_cases = list(getattr(screen, "reject_cases", None) or [])
+    if not when_blocks and not reject_cases:
+        return
+
+    guarded_handlers: Dict[Tuple[str, str], List[Tuple[Expression, ScreenHandler]]] = {}
+    all_reject_cases: List[Tuple[Optional[Expression], ScreenRejectCase]] = [
+        (None, case) for case in reject_cases
+    ]
+
+    def flatten(block: ScreenWhenBlock, outer: Optional[Expression]) -> None:
+        cond = (
+            block.condition
+            if outer is None
+            else BinaryExpr(outer, "&&", block.condition, span=block.span)
+        )
+        for item in block.items:
+            if isinstance(item, ScreenWhenBlock):
+                flatten(item, cond)
+            elif isinstance(item, ScreenRejectCase):
+                all_reject_cases.append((cond, item))
+            elif isinstance(item, ScreenHandler):
+                guarded_handlers.setdefault((item.kind, item.name), []).append((cond, item))
+
+    for block in when_blocks:
+        flatten(block, None)
+
+    # Group unguarded handlers by (kind, name) preserving declaration order.
+    unguarded_by_key: Dict[Tuple[str, str], List[ScreenHandler]] = {}
+    order: List[Tuple[str, str]] = []
+    for handler in screen.handlers:
+        key = (handler.kind, handler.name)
+        if key not in unguarded_by_key:
+            order.append(key)
+        unguarded_by_key.setdefault(key, []).append(handler)
+    for key in guarded_handlers:
+        if key not in unguarded_by_key:
+            order.append(key)
+
+    merged_handlers: List[ScreenHandler] = []
+    for key in order:
+        unguarded = unguarded_by_key.get(key, [])
+        guarded = guarded_handlers.get(key, [])
+        if not guarded:
+            merged_handlers.extend(unguarded)
+            continue
+        # Leave duplicate unguarded handlers alone so resolve_screens emits LXU101/LXU103.
+        if len(unguarded) > 1:
+            merged_handlers.extend(unguarded)
+            continue
+
+        fallback = unguarded[0] if unguarded else None
+        canonical = fallback if fallback is not None else guarded[0][1]
+        canon_params = list(canonical.params)
+        for _cond, arm in guarded:
+            if len(arm.params) != len(canon_params):
+                raise ResolutionError(
+                    f"handler for {arm.name!r} has mismatched parameter counts across when blocks",
+                    code="LXU101",
+                    span=arm.span,
+                )
+
+        def align(arm: ScreenHandler) -> List:
+            if arm.params == canon_params:
+                return list(arm.body)
+            mapping = {
+                old: NameExpr(new, span=arm.span)
+                for old, new in zip(arm.params, canon_params)
+            }
+            return _rename_screen_stmts(arm.body, mapping)
+
+        if len(guarded) == 1 and fallback is None:
+            cond, arm = guarded[0]
+            body = [
+                SeamEnsureStatement(cond, "INVALID_STATE", span=arm.span),
+                *align(arm),
+            ]
+        else:
+            else_branch: List = (
+                list(fallback.body)
+                if fallback is not None
+                else [SeamEnsureStatement(LiteralExpr(False), "INVALID_STATE", span=canonical.span)]
+            )
+            for cond, arm in reversed(guarded):
+                else_branch = [
+                    ScreenIf(
+                        condition=cond,
+                        then_body=align(arm),
+                        else_body=else_branch,
+                        span=arm.span,
+                    )
+                ]
+            body = else_branch
+
+        merged_handlers.append(
+            ScreenHandler(
+                kind=canonical.kind,
+                name=canonical.name,
+                params=canon_params,
+                body=body,
+                span=canonical.span,
+            )
+        )
+
+    screen.handlers = merged_handlers
+    screen.when_blocks = []
+
+    if not all_reject_cases:
+        screen.reject_cases = []
+        return
+
+    cases_by_target: Dict[str, List[Tuple[str, List, Optional[object]]]] = {}
+    seen_target_codes: Set[Tuple[str, str]] = set()
+    for guard_cond, case in all_reject_cases:
+        if case.target not in target_codes:
+            raise ResolutionError(
+                f"unknown reject target {case.target!r}",
+                code="LXU103",
+                span=case.span,
+            )
+        known = target_codes[case.target]
+        if case.code_is_ident:
+            if case.code in errors:
+                resolved_code = errors[case.code].code
+            elif case.code in known:
+                resolved_code = case.code
+            else:
+                hint = f" (known codes: {', '.join(sorted(known))})" if known else ""
+                raise ResolutionError(
+                    f"unknown reject code {case.code!r} for {case.target}{hint}",
+                    code="LXU109",
+                    span=case.span,
+                )
+        else:
+            if known and case.code not in known:
+                raise ResolutionError(
+                    f"unknown reject code {case.code!r} for {case.target} (known codes: {', '.join(sorted(known))})",
+                    code="LXU109",
+                    span=case.span,
+                )
+            resolved_code = case.code
+
+        dup_key = (case.target, resolved_code)
+        if dup_key in seen_target_codes:
+            raise ResolutionError(
+                f"duplicate reject case {resolved_code!r} for {case.target}",
+                code="LXU103",
+                span=case.span,
+            )
+        seen_target_codes.add(dup_key)
+
+        body = list(case.body)
+        if guard_cond is not None:
+            body = [SeamEnsureStatement(guard_cond, "INVALID_STATE", span=case.span), *body]
+        cases_by_target.setdefault(case.target, []).append((resolved_code, body, case.span))
+
+    # Index existing catch-all reject handlers by target.
+    catch_alls: Dict[str, ScreenHandler] = {}
+    remaining: List[ScreenHandler] = []
+    for handler in screen.handlers:
+        if handler.kind == "reject" and handler.name in cases_by_target:
+            catch_alls[handler.name] = handler
+        else:
+            remaining.append(handler)
+
+    for target, arms in cases_by_target.items():
+        known = target_codes[target]
+        handled = {code for code, _body, _span in arms}
+        catch_all = catch_alls.get(target)
+        if catch_all is None:
+            missing = sorted(known - handled)
+            if missing:
+                raise ResolutionError(
+                    f"non-exhaustive reject handlers for {target}: missing {', '.join(missing)}",
+                    code="LXU110",
+                    span=arms[0][2],
+                )
+            if screen.scopes:
+                raise ResolutionError(
+                    f"non-exhaustive reject handlers for {target}: missing catch-all for scoped transport errors",
+                    code="LXU110",
+                    span=arms[0][2],
+                )
+
+        param_name = catch_all.params[0] if catch_all is not None else "__reject_code"
+        else_branch: List = list(catch_all.body) if catch_all is not None else []
+        for code, arm_body, arm_span in reversed(arms):
+            else_branch = [
+                ScreenIf(
+                    condition=BinaryExpr(
+                        NameExpr(param_name, span=arm_span),
+                        "==",
+                        LiteralExpr(code, span=arm_span),
+                        span=arm_span,
+                    ),
+                    then_body=arm_body,
+                    else_body=else_branch,
+                    span=arm_span,
+                )
+            ]
+        remaining.append(
+            ScreenHandler(
+                kind="reject",
+                name=target,
+                params=[param_name],
+                body=else_branch,
+                span=catch_all.span if catch_all is not None else arms[0][2],
+            )
+        )
+
+    screen.handlers = remaining
+    screen.reject_cases = []
+
+
 def desugar_ergonomics(program: Program) -> None:
     """Apply all Loom ergonomics desugaring passes in place (idempotent)."""
     if getattr(program, "_ergonomics_desugared", False):
@@ -474,4 +761,7 @@ def desugar_ergonomics(program: Program) -> None:
         errors = _error_map(system)
         _resolve_system_errors(system, errors)
         _expand_system_guards(system)
+        target_codes = _collect_target_reject_codes(system)
+        for screen in system.screens:
+            _desugar_screen_when_and_reject_cases(screen, errors, target_codes)
     setattr(program, "_ergonomics_desugared", True)
