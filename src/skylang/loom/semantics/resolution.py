@@ -1727,6 +1727,53 @@ def resolve_system(system: System, *, source_dir: Optional[Path] = None) -> Reso
 
         _validate_steps(wf.steps, scope)
 
+    import re as _re
+
+    _CRON_FIELD_RE = _re.compile(r"^\*(?:/\d+)?$|^\d+(?:-\d+)?(?:/\d+)?(?:,\d+(?:-\d+)?(?:/\d+)?)*$")
+    seen_crons: set[str] = set()
+    wf_by_name = {w.name: w for w in getattr(system, "workflows", [])}
+    for cr in getattr(system, "crons", []):
+        if cr.name in seen_crons:
+            raise ResolutionError(f"duplicate cron {cr.name!r}", code="LXR001", span=cr.span)
+        seen_crons.add(cr.name)
+        fields_parts = cr.schedule.strip().split()
+        if len(fields_parts) != 5 or not all(_CRON_FIELD_RE.match(fp) for fp in fields_parts):
+            raise ResolutionError(
+                f"cron {cr.name!r} has invalid 5-field schedule {cr.schedule!r}",
+                code="LXR008",
+                span=cr.span,
+            )
+        if cr.action_kind == "invoke":
+            if cr.target not in resolved.contracts:
+                raise ResolutionError(
+                    f"cron {cr.name!r} invokes unknown contract {cr.target!r}",
+                    code="LXR002",
+                    span=cr.span,
+                )
+            target_obj = resolved.contracts[cr.target].contract
+        else:
+            if cr.target not in wf_by_name:
+                raise ResolutionError(
+                    f"cron {cr.name!r} triggers unknown workflow {cr.target!r}",
+                    code="LXR002",
+                    span=cr.span,
+                )
+            target_obj = wf_by_name[cr.target]
+        principal_p = [p for p in target_obj.params if p.type_name in resolved.principals]
+        if principal_p:
+            raise ResolutionError(
+                f"cron {cr.name!r} cannot target principal-gated {cr.target!r} (requires {principal_p[0].name}: {principal_p[0].type_name})",
+                code="LXR008",
+                span=cr.span,
+            )
+        expected_params = {p.name for p in target_obj.params}
+        if set(cr.args.keys()) != expected_params:
+            raise ResolutionError(
+                f"cron {cr.name!r} args mismatch for {cr.target!r}: expected {sorted(expected_params)}, got {sorted(cr.args.keys())}",
+                code="LXR008",
+                span=cr.span,
+            )
+
     if system.screens:
         from skylang.loom.semantics.screens import resolve_screens
 

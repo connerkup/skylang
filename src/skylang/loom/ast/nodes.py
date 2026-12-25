@@ -869,6 +869,16 @@ class WorkflowIfStep:
 
 
 @dataclass
+class CronDecl:
+    name: str
+    schedule: str
+    action_kind: str  # "invoke" | "workflow"
+    target: str
+    args: Dict[str, Expression] = field(default_factory=dict)
+    span: Optional[SourceSpan] = _span_field()
+
+
+@dataclass
 class WorkflowDecl:
     name: str
     params: List[Param] = field(default_factory=list)
@@ -918,6 +928,7 @@ class System:
     guards: List[GuardDecl] = field(default_factory=list)
     caller_principal: Optional[str] = None
     retry_policies: List[RetryPolicyDecl] = field(default_factory=list)
+    crons: List[CronDecl] = field(default_factory=list)
     span: Optional[SourceSpan] = _span_field()
     screens: List[ScreenDecl] = field(default_factory=list)
 

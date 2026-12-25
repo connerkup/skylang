@@ -61,6 +61,11 @@ system_item: entity_decl
            | guard_decl
            | default_principal_decl
            | retry_policy_decl
+           | cron_decl
+
+cron_decl: "cron" IDENT STRING "{" cron_action "}"
+cron_action: "invoke" IDENT "(" [named_arg ("," named_arg)*] ")" -> cron_invoke
+           | "workflow" IDENT "(" [named_arg ("," named_arg)*] ")" -> cron_workflow
 
 default_principal_decl: "default" "principal" IDENT
 retry_policy_decl: "retry_policy" IDENT "{" retry_policy_opt+ "}"

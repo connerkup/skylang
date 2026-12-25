@@ -238,6 +238,9 @@ def _merge_systems(target: System, addition: System, rel_file: str, origin_file:
     for rp in getattr(addition, "retry_policies", []):
         _claim("retry_policy", rp.name)
         target.retry_policies.append(rp)
+    for cr in getattr(addition, "crons", []):
+        _claim("cron", cr.name)
+        target.crons.append(cr)
     for s in addition.stores:
         _claim("store", s.name)
         target.stores.append(s)
