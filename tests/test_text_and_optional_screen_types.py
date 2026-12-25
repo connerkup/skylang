@@ -180,7 +180,7 @@ system Editor {
         ]
         proc = subprocess.run(cmd, cwd=str(_TSCHECK), capture_output=True, text=True)
         assert proc.returncode == 0, proc.stdout + proc.stderr
-        screen_ts = (out_dir / "screens" / "editorscreen.ts").read_text(encoding="utf-8")
+        screen_ts = (out_dir / "screens" / "EditorScreen.ts").read_text(encoding="utf-8")
         assert '"selected_id": string | null;' in screen_ts
         assert '"filter_note": string | null;' in screen_ts
         assert '"body": string;' in screen_ts
