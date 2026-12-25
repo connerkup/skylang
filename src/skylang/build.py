@@ -598,6 +598,114 @@ def _emit_server_ts(
     if any(fd.lang != "forge" for fd in getattr(system, "fabric_decls", [])):
         router_imports.append("getFabricMetrics")
         fabric_metrics = " + getFabricMetrics()"
+    cron_jobs = list(getattr(system, "crons", []))
+    cron_entries_ts: List[str] = []
+    for cr in cron_jobs:
+        if cr.action_kind == "invoke":
+            rname = _router_name(cr.target)
+            exec_name = f"{rname}Execute"
+            if exec_name not in router_imports:
+                router_imports.append(exec_name)
+            args_js = ", ".join(
+                f"{k}: {json.dumps(v.value if hasattr(v, 'value') else (v.name if hasattr(v, 'name') else str(v)))}"
+                for k, v in cr.args.items()
+            )
+            run_js = f"async () => {{ await {exec_name}({{ {args_js} }}); }}"
+        else:
+            fn_name = f"run{cr.target}Workflow"
+            if fn_name not in router_imports:
+                router_imports.append(fn_name)
+            args_js = ", ".join(
+                f"{k}: {json.dumps(v.value if hasattr(v, 'value') else (v.name if hasattr(v, 'name') else str(v)))}"
+                for k, v in cr.args.items()
+            )
+            run_js = f"async () => {{ await {fn_name}({{ {args_js} }} as any, {{}}); }}"
+        cron_entries_ts.append(
+            f"  {{ name: {json.dumps(cr.name)}, schedule: {json.dumps(cr.schedule)}, target: {json.dumps(cr.target)}, run: {run_js} }},"
+        )
+    cron_block = ""
+    cron_route_block = ""
+    if cron_entries_ts:
+        cron_block = (
+            "\nexport const CRON_JOBS = [\n"
+            + "\n".join(cron_entries_ts)
+            + "\n];\n\n"
+            """function _cronFieldMatches(field: string, value: number): boolean {
+  for (const part of field.split(",")) {
+    const [rangePart, stepStr] = part.split("/");
+    const step = stepStr ? Number(stepStr) : 1;
+    if (!Number.isFinite(step) || step <= 0) return false;
+    if (rangePart === "*") {
+      if (value % step === 0) return true;
+      continue;
+    }
+    const bounds = rangePart.split("-");
+    const lo = Number(bounds[0]);
+    const hi = bounds.length > 1 ? Number(bounds[1]) : lo;
+    if (value >= lo && value <= hi && (value - lo) % step === 0) return true;
+  }
+  return false;
+}
+
+export function _cronMatches(schedule: string, date: Date): boolean {
+  const parts = schedule.trim().split(/\\s+/);
+  if (parts.length !== 5) return false;
+  return (
+    _cronFieldMatches(parts[0], date.getUTCMinutes()) &&
+    _cronFieldMatches(parts[1], date.getUTCHours()) &&
+    _cronFieldMatches(parts[2], date.getUTCDate()) &&
+    _cronFieldMatches(parts[3], date.getUTCMonth() + 1) &&
+    _cronFieldMatches(parts[4], date.getUTCDay())
+  );
+}
+
+export async function runCronJob(name: string): Promise<{ ok: true; job: string; target: string }> {
+  const job = CRON_JOBS.find((j) => j.name === name);
+  if (!job) throw new Error(`CRON_JOB_NOT_FOUND:${name}`);
+  await job.run();
+  return { ok: true, job: job.name, target: job.target };
+}
+
+export function startCronScheduler(): NodeJS.Timeout {
+  const timer = setInterval(() => {
+    const now = new Date();
+    for (const job of CRON_JOBS) {
+      if (_cronMatches(job.schedule, now)) {
+        void job.run().catch((err) => console.error(`cron ${job.name} failed:`, err));
+      }
+    }
+  }, 60_000);
+  if (typeof timer.unref === "function") timer.unref();
+  return timer;
+}
+"""
+        )
+        cron_route_block = """
+  app.post("/api/cron/:name", async (req, res) => {
+    const expected = opts?.cronSecret || process.env.SKYLANG_CRON_SECRET || "";
+    if (!expected) {
+      return res.status(503).json({ ok: false, error: "CRON_SECRET_NOT_CONFIGURED" });
+    }
+    const authHeader = String(req.headers.authorization || "");
+    const bearer = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+    const provided = bearer || String(req.headers["x-cron-secret"] || "");
+    const expBuf = Buffer.from(expected);
+    const provBuf = Buffer.from(provided);
+    if (expBuf.length !== provBuf.length || !timingSafeEqual(expBuf, provBuf)) {
+      return res.status(401).json({ ok: false, error: "UNAUTHORIZED" });
+    }
+    try {
+      const out = await runCronJob(req.params.name);
+      return res.json(out);
+    } catch (err: any) {
+      const msg = String(err?.message || "");
+      if (msg.startsWith("CRON_JOB_NOT_FOUND:")) {
+        return res.status(404).json({ ok: false, error: "CRON_JOB_NOT_FOUND" });
+      }
+      return res.status(500).json({ ok: false, error: err?.code || msg || "CRON_FAILED" });
+    }
+  });
+"""
     imports_csv = ", ".join(router_imports)
 
     return f'''/**
@@ -605,7 +713,7 @@ def _emit_server_ts(
  */
 
 import express from "express";
-import {{ randomBytes }} from "node:crypto";
+import {{ {"randomBytes, timingSafeEqual" if cron_entries_ts else "randomBytes"} }} from "node:crypto";
 import {{ db }} from "./infrastructure";
 import {{
   SKYLANG_PRINCIPAL_LOCAL,
@@ -618,9 +726,18 @@ import {{ {imports_csv} }} from "./routers";
 export {{ signJwtHs256, verifyJwtHs256 }};
 
 export const OPENAPI_SPEC = {openapi_literal};
+{cron_block}
+export interface CreateAppOptions {{
+  jwtSecret?: string;
+  cronSecret?: string;
+  enableCron?: boolean;
+  beforeJson?: (app: express.Express) => void;
+  registerRoutes?: (app: express.Express, ctx: {{ db: typeof db; jwtSecret: () => string }}) => void;
+}}
 
-export function createApp(opts?: {{ jwtSecret?: string }}): express.Express {{
+export function createApp(opts?: CreateAppOptions): express.Express {{
   const app = express();
+  opts?.beforeJson?.(app);
   app.use(express.json());
 
   const getSecret = () =>
@@ -705,7 +822,11 @@ export function createApp(opts?: {{ jwtSecret?: string }}): express.Express {{
     return res.json(OPENAPI_SPEC);
   }});
 
-{mw_block}{mounts_block}{seam_block}
+{mw_block}{mounts_block}{seam_block}{cron_route_block}
+  opts?.registerRoutes?.(app, {{ db, jwtSecret: getSecret }});
+  if ({"opts?.enableCron || process.env.SKYLANG_ENABLE_CRON === '1'" if cron_entries_ts else "false"}) {{
+    {"startCronScheduler();" if cron_entries_ts else ""}
+  }}
 
   return app;
 }}

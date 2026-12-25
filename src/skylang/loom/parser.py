@@ -30,6 +30,7 @@ from skylang.loom.ast.nodes import (
     CollapseDecl,
     Contract,
     ConstructStatement,
+    CronDecl,
     DefDecl,
     EmitStatement,
     Entity,
@@ -352,6 +353,8 @@ class LanguageXTransformer(Transformer):
                 system.guards.append(item)
             elif isinstance(item, RetryPolicyDecl):
                 system.retry_policies.append(item)
+            elif isinstance(item, CronDecl):
+                system.crons.append(item)
             elif isinstance(item, tuple) and item[0] == "default_principal":
                 if system.caller_principal is not None:
                     raise ParseError(f"duplicate default principal declaration in system {name}")
@@ -574,6 +577,29 @@ class LanguageXTransformer(Transformer):
 
     def workflow_bind(self, meta, items):
         return {"result": str(items[0])}
+
+    def cron_invoke(self, meta, items):
+        target = str(items[0])
+        args = {k: v for k, v in items[1:]}
+        return ("invoke", target, args)
+
+    def cron_workflow(self, meta, items):
+        target = str(items[0])
+        args = {k: v for k, v in items[1:]}
+        return ("workflow", target, args)
+
+    def cron_decl(self, meta, items):
+        name = str(items[0])
+        schedule = _unquote(str(items[1]))
+        action_kind, target, args = items[2]
+        return CronDecl(
+            name=name,
+            schedule=schedule,
+            action_kind=action_kind,
+            target=target,
+            args=args,
+            span=_meta_span(meta),
+        )
 
     def default_principal_decl(self, meta, items):
         return ("default_principal", str(items[0]))
