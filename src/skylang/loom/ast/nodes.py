@@ -296,6 +296,13 @@ class SaveStatement:
 
 
 @dataclass(frozen=True)
+class DeleteStatement:
+    store: str
+    values: List[Expression]
+    span: Optional[SourceSpan] = _span_field()
+
+
+@dataclass(frozen=True)
 class EmitStatement:
     stream: str
     value: Expression
@@ -399,6 +406,7 @@ Statement = Union[
     AssignmentStatement,
     ConstructStatement,
     SaveStatement,
+    DeleteStatement,
     EmitStatement,
     PatchStatement,
     LetStatement,

@@ -17,6 +17,7 @@ from skylang.loom.ast.nodes import (
     BinaryExpr,
     CallExpr,
     ConstructStatement,
+    DeleteStatement,
     EmitStatement,
     EnsureStatement,
     ErrorDecl,
@@ -66,6 +67,7 @@ from skylang.loom.semantics.resolution import ResolutionError
 
 _FORBIDDEN_GUARD_STMTS = (
     SaveStatement,
+    DeleteStatement,
     EmitStatement,
     AssignmentStatement,
     OutcomeStatement,
@@ -843,7 +845,7 @@ def _stmts_reference_name(stmts: Sequence, target: str) -> bool:
         elif isinstance(stmt, ConstructStatement):
             if any(_expr_references_name(v, target) for v in stmt.fields.values()):
                 return True
-        elif isinstance(stmt, SaveStatement):
+        elif isinstance(stmt, (SaveStatement, DeleteStatement)):
             if any(_expr_references_name(v, target) for v in stmt.values):
                 return True
         elif isinstance(stmt, EmitStatement):

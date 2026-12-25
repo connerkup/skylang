@@ -278,7 +278,7 @@ def _contract_model(types, transition, mirrors):
                 scope[target] = value
                 if row:
                     names[row] = scope
-            elif not isinstance(stmt, (ast.SaveStatement, ast.EmitStatement, ast.OutcomeStatement)):
+            elif not isinstance(stmt, (ast.SaveStatement, ast.DeleteStatement, ast.EmitStatement, ast.OutcomeStatement)):
                 raise SymbolicUnsupported(f"contract statement {type(stmt).__name__}")
             path = replace(path, names=names)
         yield path

@@ -66,6 +66,7 @@ from skylang.loom.ast.nodes import (
     RetryPolicyDecl,
     ReturnStatement,
     SaveStatement,
+    DeleteStatement,
     ScreenCollection,
     ScreenDecl,
     ScreenHandler,
@@ -1674,6 +1675,11 @@ class LanguageXTransformer(Transformer):
 
     def save_stmt(self, meta, items):
         return SaveStatement(
+            store=str(items[0]), values=list(items[1:]), span=_meta_span(meta)
+        )
+
+    def delete_stmt(self, meta, items):
+        return DeleteStatement(
             store=str(items[0]), values=list(items[1:]), span=_meta_span(meta)
         )
 

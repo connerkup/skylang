@@ -271,6 +271,7 @@ statement: lookup_stmt
          | assign_stmt
          | construct_stmt
          | save_stmt
+         | delete_stmt
          | emit_stmt
          | patch_stmt
          | return_stmt
@@ -314,6 +315,7 @@ assign_stmt: IDENT "." IDENT assign_op expression
 construct_stmt: IDENT "=" IDENT "(" [named_arg ("," named_arg)*] ")"
 named_arg: IDENT ":" expression
 save_stmt: IDENT ".save" "(" expression ("," expression)* ")"
+delete_stmt: IDENT ".delete" "(" expression ("," expression)* ")"
 emit_stmt: IDENT ".emit" "(" expression ")"
 patch_stmt: IDENT "=" patch_expr
 

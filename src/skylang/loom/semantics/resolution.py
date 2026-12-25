@@ -33,6 +33,7 @@ from skylang.loom.ast.nodes import (
     RefinementDecl,
     ReturnStatement,
     SaveStatement,
+    DeleteStatement,
     SourceSpan,
     Store,
     Stream,
@@ -1006,6 +1007,7 @@ def resolve_system(system: System, *, source_dir: Optional[Path] = None) -> Reso
                     AssignmentStatement,
                     ConstructStatement,
                     SaveStatement,
+                    DeleteStatement,
                     EmitStatement,
                 ),
             ):
