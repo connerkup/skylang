@@ -1901,6 +1901,9 @@ def resolve_transition(transition: TransitionDecl, resolved_systems: Dict[str, R
 
 
 def resolve_program(program: Program, *, source_dir: Optional[Path] = None) -> ResolvedProgram:
+    from skylang.loom.semantics.ergonomics import desugar_ergonomics
+
+    desugar_ergonomics(program)
     result = ResolvedProgram(program=program)
     for system in program.systems:
         if system.name in result.systems:
