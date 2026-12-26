@@ -262,16 +262,105 @@ fn cmd_bench(args: &[String]) -> i32 {
     0
 }
 
+fn cmd_emit_sql(args: &[String]) -> i32 {
+    let Some(path) = args.iter().find(|a| !a.starts_with('-')) else {
+        eprintln!("Usage: skylang-native emit-sql <file.lx|dir> [--project] [--transitions]");
+        return 2;
+    };
+    let resolve_project = args.iter().any(|a| a == "--project") || Path::new(path).is_dir();
+    let loaded = if resolve_project {
+        load_project_from_disk(Path::new(path)).map(|p| p.program)
+    } else {
+        load_single_file(path)
+    };
+    let mut prog = match loaded {
+        Ok(p) => p,
+        Err(perr) => {
+            eprintln!("{}:{}: {}", perr.code, path, perr.message);
+            return 2;
+        }
+    };
+    if let Err(e) = skylang_core::ergonomics::desugar_ergonomics(&mut prog) {
+        eprintln!("{}:{}: {}", e.code, path, e.message);
+        return 2;
+    }
+    if args.iter().any(|a| a == "--transitions") {
+        match skylang_core::emit::sql::emit_transition_sql(&prog) {
+            Ok(map) => {
+                let obj: BTreeMap<String, JsonValue> = map
+                    .into_iter()
+                    .map(|(k, v)| (k, JsonValue::Str(v)))
+                    .collect();
+                println!("{}", to_canonical_json(&JsonValue::Object(obj)));
+                0
+            }
+            Err(e) => {
+                eprintln!("emit-sql error: {e}");
+                2
+            }
+        }
+    } else {
+        let mut parts = Vec::new();
+        for sys in &prog.systems {
+            match skylang_core::emit::sql::emit_sql(sys) {
+                Ok(sql) => parts.push(sql),
+                Err(e) => {
+                    eprintln!("emit-sql error: {e}");
+                    return 2;
+                }
+            }
+        }
+        print!("{}", parts.join("\n"));
+        0
+    }
+}
+
+fn cmd_emit_openapi(args: &[String]) -> i32 {
+    let Some(path) = args.iter().find(|a| !a.starts_with('-')) else {
+        eprintln!("Usage: skylang-native emit-openapi <file.lx|dir> [--project]");
+        return 2;
+    };
+    let resolve_project = args.iter().any(|a| a == "--project") || Path::new(path).is_dir();
+    let loaded = if resolve_project {
+        load_project_from_disk(Path::new(path)).map(|p| p.program)
+    } else {
+        load_single_file(path)
+    };
+    let mut prog = match loaded {
+        Ok(p) => p,
+        Err(perr) => {
+            eprintln!("{}:{}: {}", perr.code, path, perr.message);
+            return 2;
+        }
+    };
+    if let Err(e) = skylang_core::ergonomics::desugar_ergonomics(&mut prog) {
+        eprintln!("{}:{}: {}", e.code, path, e.message);
+        return 2;
+    }
+    match skylang_core::emit::openapi::emit_openapi_program(&prog.systems) {
+        Ok(doc) => {
+            print!("{doc}");
+            0
+        }
+        Err(e) => {
+            eprintln!("emit-openapi error: {e}");
+            2
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
-        eprintln!("Usage: skylang-native <verify-cert|check|parse|lsp|bench> ...");
+        eprintln!("Usage: skylang-native <verify-cert|check|parse|emit-sql|emit-openapi|lsp|bench> ...");
         process::exit(2);
     }
     let code = match args[0].as_str() {
         "verify-cert" => cmd_verify_cert(&args[1..]),
         "check" => cmd_check(&args[1..]),
         "parse" => cmd_parse(&args[1..]),
+        "emit-sql" => cmd_emit_sql(&args[1..]),
+        "emit-openapi" => cmd_emit_openapi(&args[1..]),
         "lsp" => run_stdio_lsp(),
         "bench" => cmd_bench(&args[1..]),
         other => {

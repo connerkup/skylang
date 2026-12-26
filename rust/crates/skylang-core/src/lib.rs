@@ -3,6 +3,7 @@
 pub mod ast;
 pub mod constructive;
 pub mod contract_ir;
+pub mod emit;
 pub mod ergonomics;
 pub mod lsp;
 pub mod parser;
@@ -1374,6 +1375,62 @@ transition Mig(from: Full, to: Full) {
         assert!(ir_json.contains(r#"["other"]"#), "{ir_json}");
         let rep = verify_program_constructive(&prog);
         assert!(!rep.passed && rep.halted);
+    }
+
+    #[test]
+    fn r2a_emit_sql_transition_and_openapi() {
+        let src = r#"
+system BillingV1 {
+  def min_bal() -> Quantity { 0 }
+  entity Account {
+    id: UUID
+    creditLimit: Currency(USD)
+    invariant nonneg: creditLimit >= min_bal()
+  }
+  store Db: Relational<Account>
+  contract Charge(requestId: UUID, acctId: UUID, amount: Currency(USD)) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: requestId
+    onExecute {
+      a = Db.get(Account, acctId) else reject("NO_ACCT")
+      ensure amount > 0 else reject("BAD_AMT")
+      a.creditLimit -= amount
+      Db.save(a)
+    }
+  }
+}
+system BillingV2 {
+  entity Account {
+    id: UUID
+    creditLimit: Currency(USD)
+    creditHold: Bool
+    invariant min_fac: creditLimit >= 100.00
+  }
+}
+transition Upgrade(from: BillingV1, to: BillingV2) {
+  onMigrate {
+    for each Account a {
+      a.creditLimit += 100.00
+      a.creditHold = false
+    }
+  }
+}
+"#;
+        let mut prog = parse_source(src).expect("parse");
+        crate::ergonomics::desugar_ergonomics(&mut prog).expect("desugar");
+        let sql = crate::emit::sql::emit_sql(&prog.systems[0]).expect("sql");
+        assert!(sql.contains("CREATE TABLE accounts ("), "{sql}");
+        assert!(sql.contains("CONSTRAINT nonneg CHECK (credit_limit >= 0)"), "{sql}");
+        assert!(sql.contains("CREATE TABLE lx_contract_executions ("), "{sql}");
+        let migs = crate::emit::sql::emit_transition_sql(&prog).expect("mig");
+        let mig = migs.get("Upgrade").expect("Upgrade");
+        assert!(mig.contains("BEGIN;") && mig.contains("COMMIT;"), "{mig}");
+        assert!(mig.contains("UPDATE accounts SET credit_limit = credit_limit + 100.00, credit_hold = FALSE;"), "{mig}");
+        let oa = crate::emit::openapi::emit_openapi_program(&prog.systems).expect("openapi");
+        assert!(oa.contains("\"openapi\": \"3.0.3\""), "{oa}");
+        assert!(oa.contains("\"/charge\""), "{oa}");
+        assert!(oa.contains("\"NO_ACCT\""), "{oa}");
+        assert!(oa.contains("\"BAD_AMT\""), "{oa}");
     }
 }
 
