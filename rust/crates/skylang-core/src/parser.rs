@@ -3984,8 +3984,9 @@ impl Cursor {
             return Ok(Stmt::Return { value, span });
         }
         if self.eat_ident("outcome") {
+            let (name, _) = self.expect_ident()?;
             self.skip_line();
-            return Ok(Stmt::Outcome { span });
+            return Ok(Stmt::Outcome { name, span });
         }
 
         // `set x = ...` / `set x += ...` is the Pythonic assignment keyword.

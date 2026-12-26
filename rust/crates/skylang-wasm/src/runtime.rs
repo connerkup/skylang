@@ -1358,7 +1358,7 @@ impl<'a> ExecEnv<'a> {
                     self.log(span.line, "return", "return", v.summary(), "ok");
                     self.ret_val = Some(v);
                 }
-                Stmt::Outcome { span } => {
+                Stmt::Outcome { span, .. } => {
                     self.log(span.line, "outcome", "outcome", "recorded".to_string(), "ok");
                 }
                 Stmt::Patch { binding, span, .. } => {

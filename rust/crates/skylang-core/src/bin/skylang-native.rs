@@ -597,10 +597,62 @@ fn cmd_diff_schema(args: &[String]) -> i32 {
     }
 }
 
+fn cmd_emit_ts(args: &[String]) -> i32 {
+    let Some(path) = args.iter().find(|a| !a.starts_with('-')) else {
+        eprintln!("Usage: skylang-native emit-ts <file.lx|dir> [--project] [--outbox] [--terraform]");
+        return 2;
+    };
+    let resolve_project = args.iter().any(|a| a == "--project") || Path::new(path).is_dir();
+    let loaded = if resolve_project {
+        load_project_from_disk(Path::new(path)).map(|p| p.program)
+    } else {
+        load_single_file(path)
+    };
+    let mut prog = match loaded {
+        Ok(p) => p,
+        Err(perr) => {
+            eprintln!("{}:{}: {}", perr.code, path, perr.message);
+            return 2;
+        }
+    };
+    if let Err(e) = skylang_core::ergonomics::desugar_ergonomics(&mut prog) {
+        eprintln!("{}:{}: {}", e.code, path, e.message);
+        return 2;
+    }
+    if args.iter().any(|a| a == "--terraform") {
+        let mut out = String::new();
+        for sys in &prog.systems {
+            out.push_str(&skylang_core::emit::typescript::emit_terraform(sys));
+        }
+        print!("{out}");
+        return 0;
+    }
+    if args.iter().any(|a| a == "--outbox") {
+        for sys in &prog.systems {
+            let disp = skylang_core::emit::typescript::emit_outbox_dispatcher(sys);
+            if !disp.is_empty() {
+                print!("{disp}");
+                return 0;
+            }
+        }
+        return 0;
+    }
+    match skylang_core::emit::typescript::emit_typescript_program(&prog.systems) {
+        Ok(ts) => {
+            print!("{ts}");
+            0
+        }
+        Err(e) => {
+            eprintln!("emit-ts error: {e}");
+            2
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
-        eprintln!("Usage: skylang-native <verify-cert|check|parse|emit-sql|emit-openapi|emit-screens|lock|diff-schema|lsp|bench> ...");
+        eprintln!("Usage: skylang-native <verify-cert|check|parse|emit-sql|emit-openapi|emit-screens|emit-ts|lock|diff-schema|lsp|bench> ...");
         process::exit(2);
     }
     let code = match args[0].as_str() {
@@ -610,6 +662,7 @@ fn main() {
         "emit-sql" => cmd_emit_sql(&args[1..]),
         "emit-openapi" => cmd_emit_openapi(&args[1..]),
         "emit-screens" => cmd_emit_screens(&args[1..]),
+        "emit-ts" => cmd_emit_ts(&args[1..]),
         "lock" => cmd_lock(&args[1..]),
         "diff-schema" => cmd_diff_schema(&args[1..]),
         "lsp" => run_stdio_lsp(),
