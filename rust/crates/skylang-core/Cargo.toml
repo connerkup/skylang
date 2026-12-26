@@ -10,6 +10,10 @@ categories = ["compilers", "development-tools"]
 description = "Zero-dependency Rust Loom parser, constructive E3 prover, and JSON-RPC 2.0 LSP for SkyLang."
 
 [[bin]]
+name = "skylang"
+path = "src/bin/skylang.rs"
+
+[[bin]]
 name = "skylang-native"
 path = "src/bin/skylang-native.rs"
 
