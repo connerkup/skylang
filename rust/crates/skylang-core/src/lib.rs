@@ -2297,6 +2297,88 @@ system GoLedger {
         assert!(main_go.contains("go-pgx"));
         let manifest = &bundle.files["build_manifest.json"];
         assert!(manifest.contains("\"target\":\"go\""));
+        assert!(main_go.contains("/livez"));
+        assert!(main_go.contains("/readyz"));
+        assert!(main_go.contains("/metrics"));
+        assert!(main_go.contains("traceparent"));
+
+        // Expressiveness parity fixture for Go
+        let exp_src = r#"
+system GoFull {
+  principal Operator {
+    id: UUID
+    orgId: UUID
+    role: Enum(Member, Admin)
+  }
+  entity Account {
+    id: UUID
+    orgId: UUID
+    balance: Quantity
+    status: Enum(Open, Frozen)
+    transitions status {
+      Open -> Frozen
+    }
+    invariant nonneg: balance >= 0
+  }
+  store Db: Relational<Account>
+  stream Events: Event<String>
+  policy tenant on update Account: actor.orgId == row.orgId || actor.role == Admin
+  contract Debit(actor: Operator, id: UUID, amount: Quantity) {
+    guarantee: Atomic, ExactlyOnce
+    onExecute {
+      a = Db.get(Account, id) else reject("NO_ACCT")
+      ensure a.balance >= amount else reject("LOW_BAL")
+      a.balance = a.balance - amount
+      Db.save(a)
+      Events.emit("debited")
+    }
+  }
+  contract Refund(actor: Operator, id: UUID, amount: Quantity) {
+    guarantee: Atomic
+    onExecute {
+      a = Db.get(Account, id) else reject("NO_ACCT")
+      a.balance = a.balance + amount
+      Db.save(a)
+    }
+  }
+  contract Freeze(actor: Operator, id: UUID) {
+    guarantee: Atomic
+    onExecute {
+      a = Db.get(Account, id) else reject("NO_ACCT")
+      a.status = Frozen
+      Db.save(a)
+    }
+  }
+  query ListAccounts(orgId: UUID) -> Page<Account, 2> {
+    rows = Db.where(Account, a => a.orgId == orgId)
+    return rows
+  }
+  query CountAccounts(orgId: UUID) -> Quantity {
+    n = Db.count(Account, a => a.orgId == orgId)
+    return n
+  }
+  workflow SafeDebit(actor: Operator, fromId: UUID, toId: UUID, amount: Quantity) {
+    step1: invoke Debit(id: fromId, amount: amount) compensate Refund(id: fromId, amount: amount)
+    step2: invoke Debit(id: toId, amount: amount)
+  }
+}
+"#;
+        let exp_prog = parse_source(exp_src).expect("parse GoFull");
+        let exp_bundle = crate::emit::build::emit_build_bundle_for_target(
+            &exp_prog,
+            None,
+            crate::emit::build::BuildTarget::Go,
+        )
+        .expect("emit GoFull");
+        let exp_go = &exp_bundle.files["main.go"];
+        assert!(exp_go.contains("FORBIDDEN"));
+        assert!(exp_go.contains("INVALID_TRANSITION"));
+        assert!(exp_go.contains("lx_outbox"));
+        assert!(exp_go.contains("next_cursor"));
+        assert!(exp_go.contains("COUNT(*)::BIGINT"));
+        assert!(exp_go.contains("lx_workflow_runs"));
+        assert!(exp_go.contains("lx_workflow_steps"));
+        assert!(exp_go.contains("compensated"));
         let node_bundle = crate::emit::build::emit_build_bundle(&prog, Some(&cert))
             .expect("emit default node bundle");
         assert!(node_bundle.files.contains_key("server.ts"));
