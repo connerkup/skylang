@@ -52,15 +52,16 @@ pub struct System {
     pub policies: Vec<Policy>,
     pub relations: Vec<Relation>,
     pub defs: Vec<Def>,
-    /// Read-only `query` names (bodies are verified only by the Python compiler).
-    pub queries: Vec<String>,
+    /// Read-only `query` declarations (bodies are verified only by the Python compiler).
+    pub queries: Vec<QueryDecl>,
     pub stores: Vec<Store>,
     pub streams: Vec<Stream>,
     pub stitches: Vec<Stitch>,
     pub seams: Vec<Seam>,
     pub principals: Vec<Principal>,
     pub contracts: Vec<Contract>,
-    pub workflows: Vec<String>,
+    pub workflows: Vec<WorkflowDecl>,
+    pub screens: Vec<ScreenDecl>,
     pub views: Vec<String>,
     pub fabrics: Vec<(String, String, Span)>,
     pub forges: Vec<(String, String, Span)>,
@@ -120,6 +121,184 @@ pub struct CronDecl {
     pub action_kind: String,
     pub target: String,
     pub args: Vec<(String, Expr)>,
+    pub span: Span,
+}
+
+/// Read-only query declaration (`query Name(params) -> ReturnType [uses ...] [ensures ...] { ... }`).
+#[derive(Debug, Clone)]
+pub struct QueryDecl {
+    pub name: String,
+    pub params: Vec<Param>,
+    pub return_type: String,
+    pub guards: Vec<GuardCall>,
+    pub ensures: Vec<Expr>,
+    pub body: Vec<Stmt>,
+    pub span: Span,
+}
+
+/// Outcome route arm inside a workflow invoke step (`on outcome { Out => invoke C(...) }`).
+#[derive(Debug, Clone)]
+pub struct OutcomeRoute {
+    pub outcome: String,
+    pub contract: String,
+    pub args: Vec<(String, Expr)>,
+    pub span: Span,
+}
+
+/// Step inside a durable `workflow` declaration.
+#[derive(Debug, Clone)]
+pub enum WorkflowStep {
+    Invoke {
+        name: String,
+        contract: String,
+        args: Vec<(String, Expr)>,
+        compensate_contract: Option<String>,
+        compensate_args: Vec<(String, Expr)>,
+        outcome_routes: Vec<OutcomeRoute>,
+        span: Span,
+    },
+    Call {
+        name: String,
+        function: String,
+        args: Vec<(String, Expr)>,
+        result: Option<String>,
+        policy: Option<String>,
+        retries: i64,
+        retries_explicit: bool,
+        timeout_ms: Option<i64>,
+        compensate_contract: Option<String>,
+        compensate_args: Vec<(String, Expr)>,
+        span: Span,
+    },
+    If {
+        condition: Expr,
+        then_steps: Vec<WorkflowStep>,
+        else_steps: Vec<WorkflowStep>,
+        span: Span,
+    },
+}
+
+/// Durable saga workflow declaration (`workflow Name(params) { steps }`).
+#[derive(Debug, Clone)]
+pub struct WorkflowDecl {
+    pub name: String,
+    pub params: Vec<Param>,
+    pub steps: Vec<WorkflowStep>,
+    pub span: Span,
+}
+
+/// State or derived value inside a verified `screen` declaration.
+#[derive(Debug, Clone)]
+pub struct ScreenValue {
+    pub name: String,
+    pub type_name: String,
+    pub expression: Expr,
+    pub mirrors: Option<(String, String)>,
+    pub scoped: bool,
+    pub span: Span,
+}
+
+/// Scope declaration inside a verified `screen` (`scope field`).
+#[derive(Debug, Clone)]
+pub struct ScreenScope {
+    pub field: String,
+    pub span: Span,
+}
+
+/// Collection projection inside a verified `screen` (`collection name: ItemType`).
+#[derive(Debug, Clone)]
+pub struct ScreenCollection {
+    pub name: String,
+    pub item_type: String,
+    pub span: Span,
+}
+
+/// Route mapping inside a verified `screen` (`route field { Variant => "/path" }`).
+#[derive(Debug, Clone)]
+pub struct ScreenRoute {
+    pub field: String,
+    pub arms: Vec<(String, String)>,
+    pub span: Span,
+}
+
+/// Statement inside a verified `screen` handler or reject case.
+#[derive(Debug, Clone)]
+pub enum ScreenStmt {
+    Assign {
+        target: String,
+        op: String,
+        value: Expr,
+        span: Span,
+    },
+    Ensure {
+        condition: Expr,
+        reject: String,
+        reject_is_ident: bool,
+        span: Span,
+    },
+    If {
+        condition: Expr,
+        then_body: Vec<ScreenStmt>,
+        else_body: Vec<ScreenStmt>,
+        span: Span,
+    },
+    Send {
+        target: String,
+        args: Vec<(String, Expr)>,
+        span: Span,
+    },
+}
+
+/// Event/response handler inside a verified `screen` declaration.
+#[derive(Debug, Clone)]
+pub struct ScreenHandler {
+    pub kind: String, // "stitch" | "navigate" | "accept" | "reject"
+    pub name: String,
+    pub params: Vec<String>,
+    pub body: Vec<ScreenStmt>,
+    pub span: Span,
+}
+
+/// Exhaustive per-code reject handler (`on reject Target.Case { ... }`).
+#[derive(Debug, Clone)]
+pub struct ScreenRejectCase {
+    pub target: String,
+    pub code: String,
+    pub code_is_ident: bool,
+    pub body: Vec<ScreenStmt>,
+    pub span: Span,
+}
+
+/// Item nested inside a `screen` `when <cond> { ... }` block.
+#[derive(Debug, Clone)]
+pub enum ScreenWhenItem {
+    Handler(ScreenHandler),
+    RejectCase(ScreenRejectCase),
+    When(ScreenWhenBlock),
+}
+
+/// Guarded XState-style `when <cond> { ... }` block inside a `screen`.
+#[derive(Debug, Clone)]
+pub struct ScreenWhenBlock {
+    pub condition: Expr,
+    pub items: Vec<ScreenWhenItem>,
+    pub span: Span,
+}
+
+/// Verified UI state machine declaration (`screen Name via Stitch { ... }`).
+#[derive(Debug, Clone)]
+pub struct ScreenDecl {
+    pub name: String,
+    pub stitch: String,
+    pub state: Vec<ScreenValue>,
+    pub derives: Vec<ScreenValue>,
+    pub invariants: Vec<Invariant>,
+    pub routes: Vec<ScreenRoute>,
+    pub handlers: Vec<ScreenHandler>,
+    pub when_blocks: Vec<ScreenWhenBlock>,
+    pub reject_cases: Vec<ScreenRejectCase>,
+    pub scopes: Vec<ScreenScope>,
+    pub collections: Vec<ScreenCollection>,
     pub span: Span,
 }
 
@@ -372,6 +551,10 @@ pub enum Stmt {
         entity: String,
         row_var: String,
         predicate: Expr,
+        field: Option<String>,
+        group_by: Option<String>,
+        group_limit: Option<i128>,
+        group_count: bool,
         span: Span,
     },
     Return {

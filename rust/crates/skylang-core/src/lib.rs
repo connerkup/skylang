@@ -139,7 +139,7 @@ system WalletApp {
         ] {
             let program = parse_source(src).expect("should parse workflow call syntax");
             let system = &program.systems[0];
-            assert_eq!(system.workflows, vec!["Fulfil".to_string()]);
+            assert_eq!(system.workflows.iter().map(|w| w.name.as_str()).collect::<Vec<_>>(), vec!["Fulfil"]);
             assert_eq!(system.entities.len(), 1);
         }
     }
@@ -162,7 +162,7 @@ system Shop:
     | Halt
 
   workflow Fulfil(orderId: UUID):
-    step reserve: Noop(orderId)
+    reserve: invoke Noop(orderId: orderId)
 
   entity Order:
     id: UUID
@@ -177,7 +177,7 @@ system Shop:
         assert_eq!(sys.stores.len(), 1);
         assert_eq!(sys.stitches.len(), 1);
         assert_eq!(sys.seams.len(), 1);
-        assert_eq!(sys.workflows, vec!["Fulfil".to_string()]);
+        assert_eq!(sys.workflows.iter().map(|w| w.name.as_str()).collect::<Vec<_>>(), vec!["Fulfil"]);
         let kinds: Vec<&str> = prog.unsupported.iter().map(|u| u.construct.as_str()).collect();
         assert_eq!(
             kinds,
@@ -415,7 +415,7 @@ transition V1toV2(from: Shop, to: Shop):
         );
         assert_eq!(sys.policies[0].field.as_deref(), Some("status"));
         assert_eq!(sys.relations[0].bindings, vec![("id".to_string(), "Order".to_string())]);
-        assert_eq!(sys.queries, vec!["Open", "Count", "Amounts"]);
+        assert_eq!(sys.queries.iter().map(|q| q.name.as_str()).collect::<Vec<_>>(), vec!["Open", "Count", "Amounts"]);
         assert_eq!(prog.transitions, vec!["V1toV2".to_string()]);
 
         let kinds: Vec<&str> = prog.unsupported.iter().map(|u| u.construct.as_str()).collect();
@@ -996,6 +996,257 @@ system ModSys {
         assert!(summary_json.contains(r#""abstract_contracts":["Template"]"#), "{summary_json}");
         let rep = verify_program_constructive(&prog);
         assert!(rep.halted && rep.diagnostics.iter().any(|d| d.code == "LXE303"));
+    }
+
+    #[test]
+    fn r1b_query_workflow_and_screen_full_ast_and_desugar() {
+        let src = r#"
+system FullApp {
+  default principal User
+  error NF = "NOT_FOUND"
+  error LOW = "LOW_FUNDS"
+  retry_policy Fast { retries 3 timeout 4000 }
+
+  principal User {
+    id: UUID
+    orgId: UUID
+  }
+  entity Account {
+    id: UUID
+    orgId: UUID
+    balance: Quantity
+    invariant nonneg: balance >= 0
+  }
+  store Db: Relational<Account>
+
+  guard OrgMember(aid: UUID) {
+    a = Db.get(Account, aid) else reject(NF)
+    ensure a.orgId == caller.orgId else reject("FORBIDDEN")
+  }
+
+  contract Debit(id: UUID, amt: Quantity) uses OrgMember(id) {
+    guarantee: Atomic
+    onExecute {
+      ensure amt >= 1 else reject(LOW)
+      a = Db.get(Account, id) else reject(NF)
+      ensure a.balance >= amt else reject(LOW)
+      a.balance -= amt
+      Db.save(a)
+    }
+  }
+  contract Refund(id: UUID, amt: Quantity) {
+    guarantee: Atomic
+    onExecute {
+      a = Db.get(Account, id) else reject(NF)
+      a.balance += amt
+      Db.save(a)
+    }
+  }
+
+  query ListAccounts(limit: Int) -> Page<Account, 100> uses OrgMember(caller.id) ensures true {
+    rows = Db.where(Account, r => r.orgId == caller.orgId, limit: 100, order_by: [balance desc])
+    return rows
+  }
+
+  workflow Transfer(id: UUID, amt: Quantity, paid: Bool) {
+    if paid {
+      debit: invoke Debit(id: id, amt: amt)
+        compensate Refund(id: id, amt: amt)
+        on outcome {
+          settled => invoke Refund(id: id, amt: amt)
+        }
+      notify: call Mail.send(to: id) -> receipt policy Fast
+    } else {
+      fallback: invoke Refund(id: id, amt: amt)
+    }
+  }
+
+  stitch DeskEvents {
+    Submit(paid: Bool)
+    Reset()
+  }
+
+  screen DeskScreen via DeskEvents {
+    scope orgId
+    state status: Enum(Idle, Busy, Done) = Idle
+    state amt: Int = 10
+    scoped state note: String = "" mirrors Account.id
+    collection rows: Account
+    derive ready: Bool = status == Idle && amt >= 1
+    invariant safe: amt >= 1
+    route status {
+      Idle => "/"
+      Busy => "/busy"
+      Done => "/done"
+    }
+
+    when status == Idle {
+      when amt >= 1 {
+        on Submit(paid) {
+          status = Busy
+          send Transfer(id: "a1", amt: amt, paid: paid)
+        }
+      }
+    }
+    on Submit(p) {
+      status = Idle
+    }
+    on Reset() {
+      send = true
+      status = Idle
+    }
+    on accept Transfer() {
+      status = Done
+    }
+    on reject Transfer.LOW {
+      status = Idle
+    }
+    on reject Transfer(code) {
+      status = Idle
+    }
+  }
+}
+"#;
+        let mut prog = parse_source(src).expect("parse R1-B full AST");
+        let sys = &prog.systems[0];
+        assert_eq!(sys.queries.len(), 1);
+        assert_eq!(sys.queries[0].return_type, "Page<Account, 100>");
+        assert_eq!(sys.queries[0].guards.len(), 1);
+        assert_eq!(sys.queries[0].ensures.len(), 1);
+        assert_eq!(sys.workflows.len(), 1);
+        assert_eq!(sys.screens.len(), 1);
+        let sc = &sys.screens[0];
+        assert_eq!(sc.scopes.len(), 1);
+        assert_eq!(sc.collections.len(), 1);
+        assert_eq!(sc.routes.len(), 1);
+        assert_eq!(sc.when_blocks.len(), 1);
+        assert_eq!(sc.reject_cases.len(), 1);
+        assert!(sc.state.iter().any(|s| s.scoped && s.mirrors.as_ref().map(|(e, f)| (e.as_str(), f.as_str())) == Some(("Account", "id"))));
+
+        crate::ergonomics::desugar_ergonomics(&mut prog).expect("desugar R1-B");
+        let sys = &prog.systems[0];
+        // Query guard expanded and caller injected.
+        assert!(sys.queries[0].guards.is_empty());
+        assert!(sys.queries[0].params.iter().any(|p| p.name == "caller" && p.type_name == "User"));
+        // Workflow retry_policy expanded and caller injected + propagated to Debit.
+        assert!(sys.workflows[0].params.iter().any(|p| p.name == "caller" && p.type_name == "User"));
+        if let crate::ast::WorkflowStep::If { then_steps, .. } = &sys.workflows[0].steps[0] {
+            if let crate::ast::WorkflowStep::Invoke { args, .. } = &then_steps[0] {
+                assert!(args.iter().any(|(k, _)| k == "caller"), "caller propagated to Debit");
+            } else {
+                panic!("expected invoke");
+            }
+            if let crate::ast::WorkflowStep::Call { policy, retries, timeout_ms, .. } = &then_steps[1] {
+                assert!(policy.is_none());
+                assert_eq!(*retries, 3);
+                assert_eq!(*timeout_ms, Some(4000));
+            } else {
+                panic!("expected call");
+            }
+        } else {
+            panic!("expected workflow if");
+        }
+        // Screen when_blocks and reject_cases desugared into handlers.
+        assert!(sys.screens[0].when_blocks.is_empty());
+        assert!(sys.screens[0].reject_cases.is_empty());
+        assert!(sys.screens[0].handlers.iter().any(|h| h.kind == "reject" && h.name == "Transfer" && matches!(h.body.first(), Some(crate::ast::ScreenStmt::If { .. }))));
+        assert!(sys.screens[0].handlers.iter().any(|h| h.kind == "stitch" && h.name == "Reset" && matches!(h.body.first(), Some(crate::ast::ScreenStmt::Assign { target, .. }) if target == "send")));
+    }
+
+    #[test]
+    fn r1b_screen_and_cron_workflow_diagnostics() {
+        // LXU101: mismatched param count across when blocks
+        let lxu101 = r#"
+system S {
+  stitch E { Go(a: Int) }
+  screen Sc via E {
+    state ok: Bool = true
+    when ok { on Go(a) { ok = false } }
+    on Go() { ok = true }
+  }
+}
+"#;
+        let rep = verify_program_constructive(&parse_source(lxu101).expect("parse"));
+        assert!(rep.halted && rep.diagnostics.iter().any(|d| d.code == "LXU101"), "{:?}", rep.diagnostics);
+
+        // LXU103: unknown reject target
+        let lxu103 = r#"
+system S {
+  stitch E { Go() }
+  screen Sc via E {
+    state ok: Bool = true
+    on reject NoSuch."ERR" { ok = false }
+  }
+}
+"#;
+        let rep = verify_program_constructive(&parse_source(lxu103).expect("parse"));
+        assert!(rep.halted && rep.diagnostics.iter().any(|d| d.code == "LXU103"), "{:?}", rep.diagnostics);
+
+        // LXU109: unknown reject code
+        let lxu109 = r#"
+system S {
+  contract C() { guarantee: Atomic onExecute { ensure false else reject("REAL") } }
+  stitch E { Go() }
+  screen Sc via E {
+    state ok: Bool = true
+    on reject C."FAKE" { ok = false }
+  }
+}
+"#;
+        let rep = verify_program_constructive(&parse_source(lxu109).expect("parse"));
+        assert!(rep.halted && rep.diagnostics.iter().any(|d| d.code == "LXU109"), "{:?}", rep.diagnostics);
+
+        // LXU110: non-exhaustive reject cases
+        let lxu110 = r#"
+system S {
+  contract C(x: Int) {
+    guarantee: Atomic
+    onExecute {
+      ensure x >= 1 else reject("A")
+      ensure x <= 2 else reject("B")
+    }
+  }
+  stitch E { Go() }
+  screen Sc via E {
+    state ok: Bool = true
+    on reject C."A" { ok = false }
+  }
+}
+"#;
+        let rep = verify_program_constructive(&parse_source(lxu110).expect("parse"));
+        assert!(rep.halted && rep.diagnostics.iter().any(|d| d.code == "LXU110"), "{:?}", rep.diagnostics);
+
+        // LXR008: principal-gated workflow cron
+        let cron_wf = r#"
+system S {
+  principal Admin { id: UUID }
+  contract Ping() { guarantee: Atomic onExecute { ensure true else reject("OK") } }
+  workflow W(a: Admin) { s1: invoke Ping() }
+  cron Job "0 * * * *" { workflow W(a: "x") }
+}
+"#;
+        let rep = verify_program_constructive(&parse_source(cron_wf).expect("parse"));
+        assert!(rep.halted && rep.diagnostics.iter().any(|d| d.code == "LXR008"), "{:?}", rep.diagnostics);
+
+        // LXR008: workflow cron arg mismatch
+        let cron_args = r#"
+system S {
+  contract Ping() { guarantee: Atomic onExecute { ensure true else reject("OK") } }
+  workflow W(n: Int) { s1: invoke Ping() }
+  cron Job "0 * * * *" { workflow W(wrong: 1) }
+}
+"#;
+        let rep = verify_program_constructive(&parse_source(cron_args).expect("parse"));
+        assert!(rep.halted && rep.diagnostics.iter().any(|d| d.code == "LXR008"), "{:?}", rep.diagnostics);
+
+        // LXR002: undeclared retry_policy in workflow call
+        let bad_pol = r#"
+system S {
+  workflow W() { s1: call Ext.run(x: 1) policy Missing }
+}
+"#;
+        let rep = verify_program_constructive(&parse_source(bad_pol).expect("parse"));
+        assert!(rep.halted && rep.diagnostics.iter().any(|d| d.code == "LXR002"), "{:?}", rep.diagnostics);
     }
 }
 
