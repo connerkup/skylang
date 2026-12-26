@@ -2722,6 +2722,7 @@ impl Cursor {
         }
         self.skip_newlines();
         let (stitch, _) = self.expect_ident()?;
+        self.skip_newlines();
         let brace = self.parse_block_start()?;
         let mut screen = ScreenDecl {
             name: name.clone(),
