@@ -1393,7 +1393,7 @@ fn cmd_build(args: &[String]) -> i32 {
         }
     };
     let (Some(path), Some(dest_str)) = (target, out_dir) else {
-        eprintln!("Usage: skylang build <file.lx|dir> --out <dir> [--target node|rust] [--project] [--json] [--z3] [--skip-verify]");
+        eprintln!("Usage: skylang build <file.lx|dir> --out <dir> [--target node|rust|go] [--project] [--json] [--z3] [--skip-verify]");
         return 2;
     };
     let prog = match load_target(&path, resolve_project) {

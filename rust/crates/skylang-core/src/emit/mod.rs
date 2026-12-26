@@ -5,6 +5,7 @@
 //! `wasm32-unknown-unknown`.
 
 pub mod build;
+pub mod go_pgx;
 pub mod migrate;
 pub mod openapi;
 pub mod rust_axum;
