@@ -40,20 +40,44 @@ needs_skylang = pytest.mark.skipif(
 )
 
 
-def _zero_python_env() -> dict[str, str]:
-    env: dict[str, str] = {"PATH": ""}
-    for key in ("SystemRoot", "WINDIR"):
-        if key in os.environ:
-            env[key] = os.environ[key]
+def _zero_python_env(*, include_toolchains: bool = False) -> dict[str, str]:
+    if not include_toolchains:
+        env: dict[str, str] = {"PATH": ""}
+        for key in ("SystemRoot", "WINDIR"):
+            if key in os.environ:
+                env[key] = os.environ[key]
+        return env
+    env = dict(os.environ)
+    py_exe = "python.exe" if os.name == "nt" else "python3"
+    kept: list[str] = []
+    for d in env.get("PATH", "").split(os.pathsep):
+        if not d:
+            continue
+        low = d.lower()
+        if "python" in low or ".venv" in low:
+            continue
+        try:
+            if (Path(d) / py_exe).is_file():
+                continue
+        except OSError:
+            pass
+        kept.append(d)
+    env["PATH"] = os.pathsep.join(kept)
     return env
 
 
-def _run_skylang(args: list[str], *, expect_rc: int = 0) -> subprocess.CompletedProcess[bytes]:
+def _run_skylang(
+    args: list[str],
+    *,
+    expect_rc: int = 0,
+    include_toolchains: bool = False,
+    timeout_s: int = TIMEOUT_S,
+) -> subprocess.CompletedProcess[bytes]:
     proc = subprocess.run(
         [str(SKYLANG_BIN), *args],
         capture_output=True,
-        timeout=TIMEOUT_S,
-        env=_zero_python_env(),
+        timeout=timeout_s,
+        env=_zero_python_env(include_toolchains=include_toolchains),
     )
     assert proc.returncode == expect_rc, (
         f"rc={proc.returncode} expected={expect_rc}\n"
@@ -150,7 +174,7 @@ def _run_registry_conformance(base: str, db_url: str, schema_name: str, secret: 
     st, err = _http_json("POST", f"{base}/api/publishrelease", {"id": r1}, h1)
     assert st == 409 and err["error"] == "INVALID_TRANSITION"
 
-    # Durable workflow success: Draft -> Verified -> Attestation Recorded -> Published + outbox emit
+    # Durable workflow success: Draft -> Verified -> CertVerifier digest -> Attestation Recorded -> Published + outbox emit
     st, wf_ok = _http_json(
         "POST",
         f"{base}/api/workflows/verifyAndPublish",
@@ -158,8 +182,11 @@ def _run_registry_conformance(base: str, db_url: str, schema_name: str, secret: 
         h1,
     )
     assert st == 200 and wf_ok["ok"] is True and wf_ok["status"] == "completed"
+    assert "cert_step" in wf_ok["completedSteps"]
+    st, wf_ok_state = _http_json("GET", f"{base}/api/workflows/{wf_ok['runId']}")
+    assert st == 200 and wf_ok_state["run"]["step_results"]["cert_step"] == 162
 
-    # Durable workflow failure in step 2 (0 obligations) compensates step 1 via YankRelease
+    # Durable workflow failure in CertVerifier fabric step (0 obligations) compensates step 1 via YankRelease
     st, wf_bad = _http_json(
         "POST",
         f"{base}/api/workflows/verifyAndPublish",
@@ -167,6 +194,7 @@ def _run_registry_conformance(base: str, db_url: str, schema_name: str, secret: 
         h1,
     )
     assert st == 200 and wf_bad["ok"] is False and wf_bad["status"] == "compensated"
+    assert wf_bad["error"] == "ZERO_OBLIGATIONS"
     st, wf_state = _http_json("GET", f"{base}/api/workflows/{wf_bad['runId']}")
     assert st == 200 and wf_state["run"]["status"] == "compensated"
     assert [s["status"] for s in wf_state["steps"]] == ["compensated", "failed"]
@@ -227,14 +255,27 @@ def test_r10_registry_core_e3_cert_and_multi_target_build(tmp_path: Path) -> Non
         )
         assert cert["ok"] is True
 
-    # Build full Registry control plane for all 3 targets
+    # Build full Registry control plane for all 3 targets (compiling CertVerifier with zero Python)
+    fab_bin_name = "fabric.exe" if os.name == "nt" else "fabric"
     node_dist = tmp_path / "full_node"
-    _run_skylang(["build", str(FULL_LX), "--target", "node", "--skip-verify", "--out", str(node_dist), "--json"])
+    _run_skylang(
+        ["build", str(FULL_LX), "--target", "node", "--skip-verify", "--out", str(node_dist), "--json"],
+        include_toolchains=True,
+        timeout_s=180,
+    )
     assert (node_dist / "server.ts").is_file() and (node_dist / "openapi.json").is_file()
+    assert (node_dist / "fabrics" / "CertVerifier" / fab_bin_name).is_file()
+    node_manifest = json.loads((node_dist / "build_manifest.json").read_text(encoding="utf-8"))
+    assert any(f["name"] == "CertVerifier" and f.get("compiled_bin") for f in node_manifest["fabrics"])
 
     rust_dist = tmp_path / "full_rust"
-    _run_skylang(["build", str(FULL_LX), "--target", "rust", "--skip-verify", "--out", str(rust_dist), "--json"])
+    _run_skylang(
+        ["build", str(FULL_LX), "--target", "rust", "--skip-verify", "--out", str(rust_dist), "--json"],
+        include_toolchains=True,
+        timeout_s=180,
+    )
     assert 'name = "sky-lang-registry-axum"' in (rust_dist / "Cargo.toml").read_text(encoding="utf-8")
+    assert (rust_dist / "fabrics" / "CertVerifier" / fab_bin_name).is_file()
     cargo = shutil.which("cargo")
     if cargo is not None:
         cargo_env = dict(os.environ)
@@ -244,7 +285,12 @@ def test_r10_registry_core_e3_cert_and_multi_target_build(tmp_path: Path) -> Non
         assert rc.returncode == 0, f"cargo check failed:\n{rc.stdout}\n{rc.stderr}"
 
     go_dist = tmp_path / "full_go"
-    _run_skylang(["build", str(FULL_LX), "--target", "go", "--skip-verify", "--out", str(go_dist), "--json"])
+    _run_skylang(
+        ["build", str(FULL_LX), "--target", "go", "--skip-verify", "--out", str(go_dist), "--json"],
+        include_toolchains=True,
+        timeout_s=180,
+    )
+    assert (go_dist / "fabrics" / "CertVerifier" / fab_bin_name).is_file()
     go_bin = shutil.which("go")
     if go_bin is not None:
         _build_go(go_bin, go_dist)
@@ -260,9 +306,13 @@ def test_r10_registry_live_postgres_rust_and_go(tmp_path: Path) -> None:
     go_bin = shutil.which("go")
     assert cargo is not None and go_bin is not None
 
-    # 1. Rust Axum live conformance
+    # 1. Rust Axum live conformance (with compiled CertVerifier fabric)
     rs_dist = tmp_path / "reg_rust"
-    _run_skylang(["build", str(FULL_LX), "--target", "rust", "--skip-verify", "--out", str(rs_dist), "--json"])
+    _run_skylang(
+        ["build", str(FULL_LX), "--target", "rust", "--skip-verify", "--out", str(rs_dist), "--json"],
+        include_toolchains=True,
+        timeout_s=180,
+    )
     rs_schema = f"lx_r10r_{uuid.uuid4().hex[:10]}"
     mig_sql = (rs_dist / "migrations" / "0001_initial.sql").read_text(encoding="utf-8")
     with psycopg.connect(db_url, autocommit=True) as conn:
@@ -281,7 +331,7 @@ def test_r10_registry_live_postgres_rust_and_go(tmp_path: Path) -> None:
     rs_env["DATABASE_URL"] = f"{db_url}{sep}options=-csearch_path%3D{rs_schema}"
     rs_env["JWT_SECRET"] = "reg-secret-rust"
     rs_env["PORT"] = str(rs_port)
-    rs_srv = subprocess.Popen([str(rs_bin)], env=rs_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    rs_srv = subprocess.Popen([str(rs_bin)], cwd=rs_dist, env=rs_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
         _run_registry_conformance(f"http://127.0.0.1:{rs_port}", db_url, rs_schema, "reg-secret-rust", "rust-axum")
     finally:
@@ -290,9 +340,13 @@ def test_r10_registry_live_postgres_rust_and_go(tmp_path: Path) -> None:
         with psycopg.connect(db_url, autocommit=True) as conn:
             conn.execute(f'DROP SCHEMA IF EXISTS "{rs_schema}" CASCADE')
 
-    # 2. Go pgx/v5 live conformance
+    # 2. Go pgx/v5 live conformance (with compiled CertVerifier fabric)
     go_dist = tmp_path / "reg_go"
-    _run_skylang(["build", str(FULL_LX), "--target", "go", "--skip-verify", "--out", str(go_dist), "--json"])
+    _run_skylang(
+        ["build", str(FULL_LX), "--target", "go", "--skip-verify", "--out", str(go_dist), "--json"],
+        include_toolchains=True,
+        timeout_s=180,
+    )
     go_schema = f"lx_r10g_{uuid.uuid4().hex[:10]}"
     with psycopg.connect(db_url, autocommit=True) as conn:
         conn.execute(f'CREATE SCHEMA "{go_schema}"')
@@ -304,7 +358,7 @@ def test_r10_registry_live_postgres_rust_and_go(tmp_path: Path) -> None:
     go_env["DATABASE_URL"] = f"{db_url}{sep}search_path={go_schema}"
     go_env["JWT_SECRET"] = "reg-secret-go"
     go_env["PORT"] = str(go_port)
-    go_srv = subprocess.Popen([str(go_srv_bin)], env=go_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    go_srv = subprocess.Popen([str(go_srv_bin)], cwd=go_dist, env=go_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
         _run_registry_conformance(f"http://127.0.0.1:{go_port}", db_url, go_schema, "reg-secret-go", "go-pgx")
     finally:
