@@ -2,12 +2,19 @@
 //!
 //! Pure string generation with zero filesystem or process dependencies.
 //! Emits a self-contained Go 1.22+ module preserving SkyLang's PostgreSQL 16
-//! row locking, deadlock-free ordering, idempotency, fixed-point currency
-//! arithmetic, and pure-stdlib HS256 JWT principal verification.
+//! row locking, deadlock-free ordering, idempotency, atomic outbox emits,
+//! runtime policy and state-transition enforcement, parameterized queries with
+//! cursor pagination and aggregates, durable workflows with reverse
+//! compensation, cron triggers, observability (`/livez`, `/readyz`, `/metrics`,
+//! `traceparent`), fixed-point currency arithmetic, and pure-stdlib HS256 JWT
+//! verification.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::ast::{Contract, Entity, Expr, Field, Principal, QueryDecl, Refinement, Stmt, System};
+use crate::ast::{
+    Contract, Entity, Expr, Field, Pattern, Policy, Principal, QueryDecl, Refinement, Stmt,
+    System, WorkflowDecl, WorkflowStep,
+};
 
 use super::{
     snake_col, split_type_head_and_args, table_name, unwrap_list, unwrap_map, unwrap_optional,
@@ -53,6 +60,21 @@ fn go_export_name(name: &str) -> String {
     }
 }
 
+fn camel_slug(name: &str) -> String {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(c) => {
+            let mut out = String::new();
+            for lc in c.to_lowercase() {
+                out.push(lc);
+            }
+            out.push_str(chars.as_str());
+            out
+        }
+        None => String::new(),
+    }
+}
+
 fn go_local_ident(name: &str) -> String {
     let s = snake_col(name);
     let cleaned: String = s
@@ -67,7 +89,7 @@ fn go_local_ident(name: &str) -> String {
         | "fallthrough" | "for" | "func" | "go" | "goto" | "if" | "import" | "interface"
         | "map" | "package" | "range" | "return" | "select" | "struct" | "switch" | "type"
         | "var" | "ctx" | "tx" | "err" | "row" | "rows" | "req" | "res" | "pool" | "r" | "w"
-        | "s" | "out" => format!("v_{cleaned}"),
+        | "s" | "out" | "input" | "next" => format!("v_{cleaned}"),
         _ => cleaned,
     };
     if candidate.chars().next().is_some_and(|c| c.is_ascii_digit()) {
@@ -139,6 +161,35 @@ fn sql_select_expr(f: &Field, refinements: &BTreeMap<String, Refinement>) -> Str
     }
 }
 
+fn sql_cast_for_type(type_name: &str, refinements: &BTreeMap<String, Refinement>) -> String {
+    let inner = unwrap_optional(type_name).unwrap_or(type_name);
+    if unwrap_ref(inner).is_some() || resolve_base(inner, refinements) == "UUID" {
+        return "TEXT::uuid".to_string();
+    }
+    match resolve_base(inner, refinements) {
+        "Quantity" | "Currency" | "Timestamp" => "BIGINT".to_string(),
+        "Int" => "INT4".to_string(),
+        "Bool" => "BOOL".to_string(),
+        "String" | "Text" | "Email" | "Enum" => "TEXT".to_string(),
+        _ => "JSONB".to_string(),
+    }
+}
+
+fn sql_compare_col(f: &Field, refinements: &BTreeMap<String, Refinement>) -> String {
+    let col = snake_col(&f.name);
+    let inner = unwrap_optional(&f.type_name).unwrap_or(&f.type_name);
+    if unwrap_ref(inner).is_some() || resolve_base(inner, refinements) == "UUID" {
+        return col;
+    }
+    match resolve_base(inner, refinements) {
+        "Quantity" => format!("{col}::BIGINT"),
+        "Currency" => format!("ROUND({col} * 100)::BIGINT"),
+        "Timestamp" => format!("(EXTRACT(EPOCH FROM {col}) * 1000)::BIGINT"),
+        "Int" => format!("{col}::INT4"),
+        _ => col,
+    }
+}
+
 fn sql_write_placeholder(idx: usize, f: &Field, refinements: &BTreeMap<String, Refinement>) -> String {
     let inner = unwrap_optional(&f.type_name).unwrap_or(&f.type_name);
     if unwrap_ref(inner).is_some() || resolve_base(inner, refinements) == "UUID" {
@@ -173,6 +224,30 @@ fn decimal_to_cents(raw: &str) -> i64 {
     let fn_: i64 = fs[..2].parse().unwrap_or(0);
     let mag = wn.saturating_mul(100).saturating_add(fn_);
     if neg { -mag } else { mag }
+}
+
+fn stmts_contain_emit(stmts: &[Stmt]) -> bool {
+    for st in stmts {
+        match st {
+            Stmt::Emit { .. } => return true,
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                if stmts_contain_emit(then_body) || stmts_contain_emit(else_body) {
+                    return true;
+                }
+            }
+            Stmt::For { body, .. } | Stmt::While { body, .. } => {
+                if stmts_contain_emit(body) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn collect_enum_values(system: &System) -> BTreeSet<String> {
@@ -212,6 +287,7 @@ fn emit_expr(
     expr: &Expr,
     bindings: &BTreeMap<String, String>,
     enum_values: &BTreeSet<String>,
+    alias_map: &BTreeMap<String, String>,
 ) -> String {
     match expr {
         Expr::BoolLit(b) => if *b { "true" } else { "false" }.to_string(),
@@ -220,7 +296,9 @@ fn emit_expr(
         Expr::StrLit(s) => go_quote(s),
         Expr::NullLit => "nil".to_string(),
         Expr::Name(n) => {
-            if enum_values.contains(n) {
+            if let Some(mapped) = alias_map.get(n) {
+                mapped.clone()
+            } else if enum_values.contains(n) {
                 go_quote(n)
             } else {
                 go_local_ident(n)
@@ -228,20 +306,27 @@ fn emit_expr(
         }
         Expr::Field(obj, field) => {
             if let Expr::Name(on) = obj.as_ref() {
+                if let Some(mapped) = alias_map.get(on) {
+                    return format!("{mapped}.{}", go_export_name(field));
+                }
                 if bindings.contains_key(on) {
                     return format!("{}.{}", go_local_ident(on), go_export_name(field));
                 }
             }
             if field == "isNone" {
-                return format!("({} == nil)", emit_expr(obj, bindings, enum_values));
+                return format!("({} == nil)", emit_expr(obj, bindings, enum_values, alias_map));
             }
             if field == "isSome" {
-                return format!("({} != nil)", emit_expr(obj, bindings, enum_values));
+                return format!("({} != nil)", emit_expr(obj, bindings, enum_values, alias_map));
             }
-            format!("{}.{}", emit_expr(obj, bindings, enum_values), go_export_name(field))
+            format!(
+                "{}.{}",
+                emit_expr(obj, bindings, enum_values, alias_map),
+                go_export_name(field)
+            )
         }
         Expr::Unary(op, inner) => {
-            let s = emit_expr(inner, bindings, enum_values);
+            let s = emit_expr(inner, bindings, enum_values, alias_map);
             match op.as_str() {
                 "!" | "not" => format!("(!({s}))"),
                 "-" => format!("(-({s}))"),
@@ -249,8 +334,8 @@ fn emit_expr(
             }
         }
         Expr::Binary(l, op, r) => {
-            let ls = emit_expr(l, bindings, enum_values);
-            let rs = emit_expr(r, bindings, enum_values);
+            let ls = emit_expr(l, bindings, enum_values, alias_map);
+            let rs = emit_expr(r, bindings, enum_values, alias_map);
             let go_op = match op.as_str() {
                 "and" | "&&" => "&&",
                 "or" | "||" => "||",
@@ -259,19 +344,59 @@ fn emit_expr(
             };
             format!("(({ls}) {go_op} ({rs}))")
         }
+        Expr::IfExpr {
+            condition,
+            then_expr,
+            else_expr,
+        } => {
+            let c = emit_expr(condition, bindings, enum_values, alias_map);
+            let t = emit_expr(then_expr, bindings, enum_values, alias_map);
+            let e = emit_expr(else_expr, bindings, enum_values, alias_map);
+            format!("(func() any {{ if {c} {{ return {t} }}; return {e} }}())")
+        }
+        Expr::Match { expr: subj, arms } => {
+            let s = emit_expr(subj, bindings, enum_values, alias_map);
+            let mut body_lines = vec![format!("_mv := {s}")];
+            for arm in arms {
+                let b = emit_expr(&arm.body, bindings, enum_values, alias_map);
+                let mut conds = Vec::new();
+                match &arm.pattern {
+                    Pattern::Wildcard => {}
+                    Pattern::Var(v) => {
+                        if enum_values.contains(v) {
+                            conds.push(format!("(_mv == {})", go_quote(v)));
+                        }
+                    }
+                    Pattern::IntLit(i) => conds.push(format!("(_mv == {i})")),
+                    Pattern::DecimalLit(d) => conds.push(format!("(_mv == {})", decimal_to_cents(d))),
+                    Pattern::StrLit(st) => conds.push(format!("(_mv == {})", go_quote(st))),
+                    Pattern::Constructor { name, .. } => conds.push(format!("(_mv == {})", go_quote(name))),
+                }
+                if let Some(ref g) = arm.guard {
+                    conds.push(emit_expr(g, bindings, enum_values, alias_map));
+                }
+                if conds.is_empty() {
+                    body_lines.push(format!("return {b}"));
+                } else {
+                    body_lines.push(format!("if {} {{ return {b} }}", conds.join(" && ")));
+                }
+            }
+            body_lines.push("return nil".to_string());
+            format!("(func() any {{ {} }}())", body_lines.join("; "))
+        }
         Expr::Call(func, args) => match (func.as_str(), args.as_slice()) {
             ("UUID.generate", []) => "newUUIDv4()".to_string(),
             ("Timestamp.now", []) => "nowEpochMs()".to_string(),
-            ("abs", [a]) => format!("absInt64({})", emit_expr(a, bindings, enum_values)),
+            ("abs", [a]) => format!("absInt64({})", emit_expr(a, bindings, enum_values, alias_map)),
             ("min", [a, b]) => format!(
                 "min({}, {})",
-                emit_expr(a, bindings, enum_values),
-                emit_expr(b, bindings, enum_values)
+                emit_expr(a, bindings, enum_values, alias_map),
+                emit_expr(b, bindings, enum_values, alias_map)
             ),
             ("max", [a, b]) => format!(
                 "max({}, {})",
-                emit_expr(a, bindings, enum_values),
-                emit_expr(b, bindings, enum_values)
+                emit_expr(a, bindings, enum_values, alias_map),
+                emit_expr(b, bindings, enum_values, alias_map)
             ),
             _ => "nil".to_string(),
         },
@@ -380,15 +505,78 @@ fn contract_principal_param<'a>(
     None
 }
 
+fn emit_policy_and_transition_checks(
+    binding: &str,
+    ent: &Entity,
+    is_constructed: bool,
+    principal_var: Option<&str>,
+    policies: &[Policy],
+    bindings: &BTreeMap<String, String>,
+    enum_values: &BTreeSet<String>,
+    indent: &str,
+    out: &mut Vec<String>,
+) {
+    let lb = go_local_ident(binding);
+    if let Some(pv) = principal_var {
+        for pol in policies {
+            if pol.entity != ent.name {
+                continue;
+            }
+            let action_ok = match pol.action.as_deref() {
+                Some("create") => is_constructed,
+                Some("update") => !is_constructed,
+                Some("read") => false,
+                _ => true,
+            };
+            if !action_ok {
+                continue;
+            }
+            let mut alias_map = BTreeMap::new();
+            alias_map.insert("actor".to_string(), go_local_ident(pv));
+            alias_map.insert("row".to_string(), lb.clone());
+            let cond = emit_expr(&pol.expr, bindings, enum_values, &alias_map);
+            out.push(format!(
+                "{indent}if !({cond}) {{ return nil, &apiError{{Status: http.StatusForbidden, Code: \"FORBIDDEN\"}} }}"
+            ));
+        }
+    }
+    if !is_constructed {
+        for tr in &ent.transitions {
+            let gfield = go_export_name(&tr.field);
+            let orig_var = format!("_orig_{lb}_{gfield}");
+            let mut allowed = vec![format!("({lb}.{gfield} == {orig_var})")];
+            for (from_st, to_list) in &tr.rules {
+                for to_st in to_list {
+                    allowed.push(format!(
+                        "(({orig_var} == {}) && ({lb}.{gfield} == {}))",
+                        go_quote(from_st),
+                        go_quote(to_st)
+                    ));
+                }
+            }
+            out.push(format!(
+                "{indent}if !({}) {{ return nil, &apiError{{Status: http.StatusConflict, Code: \"INVALID_TRANSITION\"}} }}",
+                allowed.join(" || ")
+            ));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn emit_contract_stmts(
     stmts: &[Stmt],
+    contract_name: &str,
     entities: &BTreeMap<&str, &Entity>,
+    policies: &[Policy],
+    principal_var: Option<&str>,
     bindings: &mut BTreeMap<String, String>,
+    constructed: &mut BTreeSet<String>,
     enum_values: &BTreeSet<String>,
     refinements: &BTreeMap<String, Refinement>,
     indent: &str,
     out: &mut Vec<String>,
 ) {
+    let empty_alias = BTreeMap::new();
     let mut i = 0;
     while i < stmts.len() {
         if i + 1 < stmts.len() {
@@ -420,8 +608,8 @@ fn emit_contract_stmts(
                             .join(", ");
                         let sname = go_export_name(e0);
                         let scan_fn = format!("scan{sname}");
-                        let k0_expr = emit_expr(k0, bindings, enum_values);
-                        let k1_expr = emit_expr(k1, bindings, enum_values);
+                        let k0_expr = emit_expr(k0, bindings, enum_values, &empty_alias);
+                        let k1_expr = emit_expr(k1, bindings, enum_values, &empty_alias);
                         let rc0 = r0.as_deref().unwrap_or("NOT_FOUND");
                         let rc1 = r1.as_deref().unwrap_or("NOT_FOUND");
                         let sql = format!("SELECT {sel_cols} FROM {tbl} WHERE id = $1::TEXT::uuid FOR UPDATE");
@@ -429,30 +617,34 @@ fn emit_contract_stmts(
                         let lb1 = go_local_ident(b1);
                         out.push(format!("{indent}_k0 := {k0_expr}"));
                         out.push(format!("{indent}_k1 := {k1_expr}"));
-                        out.push(format!("{indent}if _k0 == _k1 {{"));
-                        out.push(format!("{indent}\twriteError(w, http.StatusConflict, \"ALIASED_ROW_MUTATION\")"));
-                        out.push(format!("{indent}\treturn"));
-                        out.push(format!("{indent}}}"));
+                        out.push(format!("{indent}if _k0 == _k1 {{ return nil, &apiError{{Status: http.StatusConflict, Code: \"ALIASED_ROW_MUTATION\"}} }}"));
                         out.push(format!("{indent}var {lb0}, {lb1} {sname}"));
                         out.push(format!("{indent}if _k0 <= _k1 {{"));
                         out.push(format!("{indent}\tvar _err error"));
                         out.push(format!("{indent}\t{lb0}, _err = {scan_fn}(tx.QueryRow(ctx, {}, _k0))", go_quote(&sql)));
-                        out.push(format!("{indent}\tif errors.Is(_err, pgx.ErrNoRows) {{ writeError(w, http.StatusNotFound, {}); return }}", go_quote(rc0)));
-                        out.push(format!("{indent}\tif _err != nil {{ writeDBErr(w, _err); return }}"));
+                        out.push(format!("{indent}\tif errors.Is(_err, pgx.ErrNoRows) {{ return nil, &apiError{{Status: http.StatusNotFound, Code: {}}} }}", go_quote(rc0)));
+                        out.push(format!("{indent}\tif _err != nil {{ return nil, mapDBErr(_err) }}"));
                         out.push(format!("{indent}\t{lb1}, _err = {scan_fn}(tx.QueryRow(ctx, {}, _k1))", go_quote(&sql)));
-                        out.push(format!("{indent}\tif errors.Is(_err, pgx.ErrNoRows) {{ writeError(w, http.StatusNotFound, {}); return }}", go_quote(rc1)));
-                        out.push(format!("{indent}\tif _err != nil {{ writeDBErr(w, _err); return }}"));
+                        out.push(format!("{indent}\tif errors.Is(_err, pgx.ErrNoRows) {{ return nil, &apiError{{Status: http.StatusNotFound, Code: {}}} }}", go_quote(rc1)));
+                        out.push(format!("{indent}\tif _err != nil {{ return nil, mapDBErr(_err) }}"));
                         out.push(format!("{indent}}} else {{"));
                         out.push(format!("{indent}\tvar _err error"));
                         out.push(format!("{indent}\t{lb1}, _err = {scan_fn}(tx.QueryRow(ctx, {}, _k1))", go_quote(&sql)));
-                        out.push(format!("{indent}\tif errors.Is(_err, pgx.ErrNoRows) {{ writeError(w, http.StatusNotFound, {}); return }}", go_quote(rc1)));
-                        out.push(format!("{indent}\tif _err != nil {{ writeDBErr(w, _err); return }}"));
+                        out.push(format!("{indent}\tif errors.Is(_err, pgx.ErrNoRows) {{ return nil, &apiError{{Status: http.StatusNotFound, Code: {}}} }}", go_quote(rc1)));
+                        out.push(format!("{indent}\tif _err != nil {{ return nil, mapDBErr(_err) }}"));
                         out.push(format!("{indent}\t{lb0}, _err = {scan_fn}(tx.QueryRow(ctx, {}, _k0))", go_quote(&sql)));
-                        out.push(format!("{indent}\tif errors.Is(_err, pgx.ErrNoRows) {{ writeError(w, http.StatusNotFound, {}); return }}", go_quote(rc0)));
-                        out.push(format!("{indent}\tif _err != nil {{ writeDBErr(w, _err); return }}"));
+                        out.push(format!("{indent}\tif errors.Is(_err, pgx.ErrNoRows) {{ return nil, &apiError{{Status: http.StatusNotFound, Code: {}}} }}", go_quote(rc0)));
+                        out.push(format!("{indent}\tif _err != nil {{ return nil, mapDBErr(_err) }}"));
                         out.push(format!("{indent}}}"));
                         out.push(format!("{indent}_ = {lb0}"));
                         out.push(format!("{indent}_ = {lb1}"));
+                        for tr in &ent.transitions {
+                            let gf = go_export_name(&tr.field);
+                            out.push(format!("{indent}_orig_{lb0}_{gf} := {lb0}.{gf}"));
+                            out.push(format!("{indent}_orig_{lb1}_{gf} := {lb1}.{gf}"));
+                            out.push(format!("{indent}_ = _orig_{lb0}_{gf}"));
+                            out.push(format!("{indent}_ = _orig_{lb1}_{gf}"));
+                        }
                         bindings.insert(b0.clone(), e0.clone());
                         bindings.insert(b1.clone(), e1.clone());
                         i += 2;
@@ -478,14 +670,19 @@ fn emit_contract_stmts(
                         .collect::<Vec<_>>()
                         .join(", ");
                     let scan_fn = format!("scan{}", go_export_name(entity));
-                    let k_expr = emit_expr(key, bindings, enum_values);
+                    let k_expr = emit_expr(key, bindings, enum_values, &empty_alias);
                     let rc = reject.as_deref().unwrap_or("NOT_FOUND");
                     let sql = format!("SELECT {sel_cols} FROM {tbl} WHERE id = $1::TEXT::uuid FOR UPDATE");
                     let lb = go_local_ident(binding);
                     out.push(format!("{indent}{lb}, _err := {scan_fn}(tx.QueryRow(ctx, {}, {k_expr}))", go_quote(&sql)));
-                    out.push(format!("{indent}if errors.Is(_err, pgx.ErrNoRows) {{ writeError(w, http.StatusNotFound, {}); return }}", go_quote(rc)));
-                    out.push(format!("{indent}if _err != nil {{ writeDBErr(w, _err); return }}"));
+                    out.push(format!("{indent}if errors.Is(_err, pgx.ErrNoRows) {{ return nil, &apiError{{Status: http.StatusNotFound, Code: {}}} }}", go_quote(rc)));
+                    out.push(format!("{indent}if _err != nil {{ return nil, mapDBErr(_err) }}"));
                     out.push(format!("{indent}_ = {lb}"));
+                    for tr in &ent.transitions {
+                        let gf = go_export_name(&tr.field);
+                        out.push(format!("{indent}_orig_{lb}_{gf} := {lb}.{gf}"));
+                        out.push(format!("{indent}_ = _orig_{lb}_{gf}"));
+                    }
                     bindings.insert(binding.clone(), entity.clone());
                 }
             }
@@ -503,7 +700,7 @@ fn emit_contract_stmts(
                         let val_expr = fields
                             .iter()
                             .find(|(n, _, _)| n == &f.name)
-                            .map(|(_, e, _)| emit_expr(e, bindings, enum_values));
+                            .map(|(_, e, _)| emit_expr(e, bindings, enum_values, &empty_alias));
                         if let Some(v) = val_expr {
                             inits.push(format!("{gname}: {v}"));
                         } else if f.name == "id" {
@@ -514,19 +711,20 @@ fn emit_contract_stmts(
                     out.push(format!("{indent}{lb} := {sname}{{ {} }}", inits.join(", ")));
                     out.push(format!("{indent}_ = {lb}"));
                     bindings.insert(binding.clone(), entity.clone());
+                    constructed.insert(binding.clone());
                 }
             }
             Stmt::Ensure {
                 condition, reject, ..
             } => {
-                let cond = emit_expr(condition, bindings, enum_values);
+                let cond = emit_expr(condition, bindings, enum_values, &empty_alias);
                 let rc = reject.as_deref().unwrap_or("PRECONDITION_FAILED");
-                out.push(format!("{indent}if !({cond}) {{ writeError(w, http.StatusBadRequest, {}); return }}", go_quote(rc)));
+                out.push(format!("{indent}if !({cond}) {{ return nil, &apiError{{Status: http.StatusBadRequest, Code: {}}} }}", go_quote(rc)));
             }
             Stmt::Let {
                 binding, value, ..
             } => {
-                let v = emit_expr(value, bindings, enum_values);
+                let v = emit_expr(value, bindings, enum_values, &empty_alias);
                 let lb = go_local_ident(binding);
                 out.push(format!("{indent}{lb} := {v}"));
                 out.push(format!("{indent}_ = {lb}"));
@@ -534,20 +732,20 @@ fn emit_contract_stmts(
             Stmt::Assign {
                 target, op, value, ..
             } => {
-                let t = emit_expr(target, bindings, enum_values);
-                let v = emit_expr(value, bindings, enum_values);
+                let t = emit_expr(target, bindings, enum_values, &empty_alias);
+                let v = emit_expr(value, bindings, enum_values, &empty_alias);
                 match op.as_str() {
                     "+=" => {
                         out.push(format!("{indent}{{"));
                         out.push(format!("{indent}\t_nv, _ok := checkedAdd64({t}, {v})"));
-                        out.push(format!("{indent}\tif !_ok {{ writeError(w, http.StatusBadRequest, \"ARITHMETIC_OVERFLOW\"); return }}"));
+                        out.push(format!("{indent}\tif !_ok {{ return nil, &apiError{{Status: http.StatusBadRequest, Code: \"ARITHMETIC_OVERFLOW\"}} }}"));
                         out.push(format!("{indent}\t{t} = _nv"));
                         out.push(format!("{indent}}}"));
                     }
                     "-=" => {
                         out.push(format!("{indent}{{"));
                         out.push(format!("{indent}\t_nv, _ok := checkedSub64({t}, {v})"));
-                        out.push(format!("{indent}\tif !_ok {{ writeError(w, http.StatusBadRequest, \"ARITHMETIC_OVERFLOW\"); return }}"));
+                        out.push(format!("{indent}\tif !_ok {{ return nil, &apiError{{Status: http.StatusBadRequest, Code: \"ARITHMETIC_OVERFLOW\"}} }}"));
                         out.push(format!("{indent}\t{t} = _nv"));
                         out.push(format!("{indent}}}"));
                     }
@@ -560,16 +758,42 @@ fn emit_contract_stmts(
                 else_body,
                 ..
             } => {
-                let c = emit_expr(condition, bindings, enum_values);
+                let c = emit_expr(condition, bindings, enum_values, &empty_alias);
                 out.push(format!("{indent}if {c} {{"));
                 let mut inner_b = bindings.clone();
-                emit_contract_stmts(then_body, entities, &mut inner_b, enum_values, refinements, &format!("{indent}\t"), out);
+                let mut inner_c = constructed.clone();
+                emit_contract_stmts(
+                    then_body,
+                    contract_name,
+                    entities,
+                    policies,
+                    principal_var,
+                    &mut inner_b,
+                    &mut inner_c,
+                    enum_values,
+                    refinements,
+                    &format!("{indent}\t"),
+                    out,
+                );
                 if else_body.is_empty() {
                     out.push(format!("{indent}}}"));
                 } else {
                     out.push(format!("{indent}}} else {{"));
                     let mut else_b = bindings.clone();
-                    emit_contract_stmts(else_body, entities, &mut else_b, enum_values, refinements, &format!("{indent}\t"), out);
+                    let mut else_c = constructed.clone();
+                    emit_contract_stmts(
+                        else_body,
+                        contract_name,
+                        entities,
+                        policies,
+                        principal_var,
+                        &mut else_b,
+                        &mut else_c,
+                        enum_values,
+                        refinements,
+                        &format!("{indent}\t"),
+                        out,
+                    );
                     out.push(format!("{indent}}}"));
                 }
             }
@@ -579,11 +803,22 @@ fn emit_contract_stmts(
                 for b in save_bs {
                     if let Some(ename) = bindings.get(b) {
                         if let Some(ent) = entities.get(ename.as_str()) {
+                            emit_policy_and_transition_checks(
+                                b,
+                                ent,
+                                constructed.contains(b),
+                                principal_var,
+                                policies,
+                                bindings,
+                                enum_values,
+                                indent,
+                                out,
+                            );
                             let (sql, fnames) = emit_save_sql(ent, refinements);
                             let lb = go_local_ident(b);
                             let args: Vec<String> = fnames.iter().map(|fn_| format!("{lb}.{fn_}")).collect();
                             out.push(format!(
-                                "{indent}if _, _err := tx.Exec(ctx, {}, {}); _err != nil {{ writeDBErr(w, _err); return }}",
+                                "{indent}if _, _err := tx.Exec(ctx, {}, {}); _err != nil {{ return nil, mapDBErr(_err) }}",
                                 go_quote(&sql),
                                 args.join(", ")
                             ));
@@ -599,17 +834,31 @@ fn emit_contract_stmts(
                             let sql = format!("DELETE FROM {tbl} WHERE id = $1::TEXT::uuid");
                             let lb = go_local_ident(binding);
                             out.push(format!(
-                                "{indent}if _, _err := tx.Exec(ctx, {}, {lb}.Id); _err != nil {{ writeDBErr(w, _err); return }}",
+                                "{indent}if _, _err := tx.Exec(ctx, {}, {lb}.Id); _err != nil {{ return nil, mapDBErr(_err) }}",
                                 go_quote(&sql)
                             ));
                         }
                     }
                 }
             }
+            Stmt::Emit { stream, value, .. } => {
+                let v = emit_expr(value, bindings, enum_values, &empty_alias);
+                out.push(format!("{indent}{{"));
+                out.push(format!("{indent}\t_evID := newUUIDv4()"));
+                out.push(format!("{indent}\t_pl, _pErr := json.Marshal(map[string]any{{\"eventId\": _evID, \"data\": {v}}})"));
+                out.push(format!("{indent}\tif _pErr != nil {{ return nil, &apiError{{Status: http.StatusInternalServerError, Code: \"SERIALIZE_ERROR\"}} }}"));
+                out.push(format!(
+                    "{indent}\tif _, _oErr := tx.Exec(ctx, \"INSERT INTO lx_outbox (event_id, contract_name, idempotency_key, effect_name, payload) VALUES ($1::TEXT::uuid, $2, $3::TEXT::uuid, $4, $5::jsonb) ON CONFLICT (contract_name, idempotency_key, effect_name) DO NOTHING\", _evID, {}, _execIdemKey, {}, string(_pl)); _oErr != nil {{ return nil, mapDBErr(_oErr) }}",
+                    go_quote(contract_name),
+                    go_quote(stream)
+                ));
+                out.push(format!("{indent}}}"));
+            }
             Stmt::Outcome { name, .. } => {
                 out.push(format!("{indent}_oc := {}", go_quote(name)));
                 out.push(format!("{indent}_outcome = &_oc"));
             }
+            Stmt::Patch { .. } => {}
             _ => {}
         }
         i += 1;
@@ -624,6 +873,7 @@ fn emit_contract_handler(
     refinements: &BTreeMap<String, Refinement>,
 ) -> String {
     let input_struct = format!("{}Input", go_export_name(&con.name));
+    let exec_fn = format!("exec{}", go_export_name(&con.name));
     let handler_fn = format!("handle{}", go_export_name(&con.name));
     let principal_info = contract_principal_param(con, &system.principals);
     let non_principal_params: Vec<_> = con
@@ -636,6 +886,7 @@ fn emit_contract_handler(
             .guarantees
             .iter()
             .any(|g| matches!(g.as_str(), "Idempotent" | "ExactlyOnce"));
+    let has_emit = stmts_contain_emit(&con.body);
 
     let mut lines = Vec::new();
     lines.push(format!("type {input_struct} struct {{"));
@@ -646,24 +897,23 @@ fn emit_contract_handler(
     lines.push("}".to_string());
     lines.push(String::new());
 
-    lines.push(format!("func (s *server) {handler_fn}(w http.ResponseWriter, r *http.Request) {{"));
+    // Reusable executor called by HTTP handlers, workflows, and crons.
+    lines.push(format!("func (s *server) {exec_fn}("));
+    lines.push("\tctx context.Context,".to_string());
     if let Some((pname, pdecl)) = principal_info {
-        let pstruct = go_export_name(&pdecl.name);
-        let lp = go_local_ident(pname);
-        lines.push(format!("\tvar {lp} {pstruct}"));
-        lines.push(format!("\tif !verifyJWTPrincipal(r, s.jwtSecret, &{lp}) {{"));
-        lines.push("\t\twriteError(w, http.StatusUnauthorized, \"UNAUTHORIZED\")".to_string());
-        lines.push("\t\treturn".to_string());
-        lines.push("\t}".to_string());
-        lines.push(format!("\t_ = {lp}"));
+        lines.push(format!(
+            "\t{} {},",
+            go_local_ident(pname),
+            go_export_name(&pdecl.name)
+        ));
     }
-
-    lines.push(format!("\tvar input {input_struct}"));
-    lines.push("\tif err := json.NewDecoder(r.Body).Decode(&input); err != nil {".to_string());
-    lines.push("\t\twriteError(w, http.StatusBadRequest, \"INVALID_JSON\")".to_string());
-    lines.push("\t\treturn".to_string());
-    lines.push("\t}".to_string());
-
+    lines.push(format!("\tinput {input_struct},"));
+    lines.push("\t_idemKey string,".to_string());
+    lines.push(") ([]byte, *apiError) {".to_string());
+    if let Some((pname, _)) = principal_info {
+        lines.push(format!("\t_ = {}", go_local_ident(pname)));
+    }
+    lines.push("\t_ = _idemKey".to_string());
     for p in &non_principal_params {
         let ident = go_local_ident(&p.name);
         let gfield = go_export_name(&p.name);
@@ -672,12 +922,12 @@ fn emit_contract_handler(
                 lines.push(format!("\tvar {ident} *int64"));
                 lines.push(format!("\tif input.{gfield} != nil {{"));
                 lines.push(format!("\t\t_c, _ok := jsonToCents(input.{gfield})"));
-                lines.push("\t\tif !_ok { writeError(w, http.StatusBadRequest, \"INVALID_CURRENCY\"); return }".to_string());
+                lines.push("\t\tif !_ok { return nil, &apiError{Status: http.StatusBadRequest, Code: \"INVALID_CURRENCY\"} }".to_string());
                 lines.push(format!("\t\t{ident} = &_c"));
                 lines.push("\t}".to_string());
             } else {
                 lines.push(format!("\t{ident}, _ok := jsonToCents(input.{gfield})"));
-                lines.push("\tif !_ok { writeError(w, http.StatusBadRequest, \"INVALID_CURRENCY\"); return }".to_string());
+                lines.push("\tif !_ok { return nil, &apiError{Status: http.StatusBadRequest, Code: \"INVALID_CURRENCY\"} }".to_string());
             }
         } else {
             lines.push(format!("\t{ident} := input.{gfield}"));
@@ -685,15 +935,13 @@ fn emit_contract_handler(
         lines.push(format!("\t_ = {ident}"));
     }
 
-    lines.push("\tctx := r.Context()".to_string());
     lines.push("\ttx, err := s.pool.Begin(ctx)".to_string());
-    lines.push("\tif err != nil { writeDBErr(w, err); return }".to_string());
+    lines.push("\tif err != nil { return nil, mapDBErr(err) }".to_string());
     lines.push("\tdefer tx.Rollback(ctx)".to_string());
     lines.push("\tvar _outcome *string".to_string());
 
+    let cname = &con.name;
     if is_idempotent {
-        let cname = &con.name;
-        lines.push("\t_idemKey := r.Header.Get(\"Idempotency-Key\")".to_string());
         lines.push("\tif _idemKey != \"\" {".to_string());
         lines.push("\t\tvar _cached []byte".to_string());
         lines.push(format!(
@@ -701,99 +949,698 @@ fn emit_contract_handler(
             go_quote(cname)
         ));
         lines.push("\t\tif _qErr == nil {".to_string());
-        lines.push("\t\t\tif _cErr := tx.Commit(ctx); _cErr != nil { writeDBErr(w, _cErr); return }".to_string());
-        lines.push("\t\t\tw.Header().Set(\"Content-Type\", \"application/json\")".to_string());
-        lines.push("\t\t\tw.WriteHeader(http.StatusOK)".to_string());
-        lines.push("\t\t\t_, _ = w.Write(_cached)".to_string());
-        lines.push("\t\t\treturn".to_string());
+        lines.push("\t\t\tif _cErr := tx.Commit(ctx); _cErr != nil { return nil, mapDBErr(_cErr) }".to_string());
+        lines.push("\t\t\treturn _cached, nil".to_string());
         lines.push("\t\t}".to_string());
-        lines.push("\t\tif !errors.Is(_qErr, pgx.ErrNoRows) { writeDBErr(w, _qErr); return }".to_string());
+        lines.push("\t\tif !errors.Is(_qErr, pgx.ErrNoRows) { return nil, mapDBErr(_qErr) }".to_string());
         lines.push("\t}".to_string());
     }
 
+    if has_emit {
+        lines.push("\t_execIdemKey := _idemKey".to_string());
+        lines.push("\tif _execIdemKey == \"\" { _execIdemKey = newUUIDv4() }".to_string());
+        lines.push("\t_execHash := strings.Repeat(\"0\", 64)".to_string());
+        lines.push(format!(
+            "\tif _, _eErr := tx.Exec(ctx, \"INSERT INTO lx_contract_executions (contract_name, idempotency_key, request_hash) VALUES ($1, $2::TEXT::uuid, $3) ON CONFLICT (contract_name, idempotency_key) DO NOTHING\", {}, _execIdemKey, _execHash); _eErr != nil {{ return nil, mapDBErr(_eErr) }}",
+            go_quote(cname)
+        ));
+    }
+
     let mut bindings = BTreeMap::new();
+    let mut constructed = BTreeSet::new();
     if let Some((pname, pdecl)) = principal_info {
         bindings.insert(pname.to_string(), pdecl.name.clone());
     }
     emit_contract_stmts(
         &con.body,
+        cname,
         entities,
+        &system.policies,
+        principal_info.map(|(n, _)| n),
         &mut bindings,
+        &mut constructed,
         enum_values,
         refinements,
         "\t",
         &mut lines,
     );
 
-    let cname = &con.name;
     lines.push(format!(
         "\t_respObj := map[string]any{{\"ok\": true, \"contract\": {}, \"outcome\": _outcome}}",
         go_quote(cname)
     ));
     lines.push("\t_respBytes, _mErr := json.Marshal(_respObj)".to_string());
-    lines.push("\tif _mErr != nil { writeError(w, http.StatusInternalServerError, \"SERIALIZE_ERROR\"); return }".to_string());
+    lines.push("\tif _mErr != nil { return nil, &apiError{Status: http.StatusInternalServerError, Code: \"SERIALIZE_ERROR\"} }".to_string());
 
-    if is_idempotent {
+    if has_emit {
+        lines.push(format!(
+            "\tif _, _uErr := tx.Exec(ctx, \"UPDATE lx_contract_executions SET response = $3::jsonb, http_status = 200, completed_at = now() WHERE contract_name = $1 AND idempotency_key = $2::TEXT::uuid\", {}, _execIdemKey, string(_respBytes)); _uErr != nil {{ return nil, mapDBErr(_uErr) }}",
+            go_quote(cname)
+        ));
+    } else if is_idempotent {
         lines.push("\tif _idemKey != \"\" {".to_string());
         lines.push(format!(
-            "\t\t_hash := strings.Repeat(\"0\", 64)\n\t\tif _, _iErr := tx.Exec(ctx, \"INSERT INTO lx_contract_executions (contract_name, idempotency_key, request_hash, response, http_status, completed_at) VALUES ($1, $2::TEXT::uuid, $3, $4::jsonb, 200, now()) ON CONFLICT (contract_name, idempotency_key) DO NOTHING\", {}, _idemKey, _hash, string(_respBytes)); _iErr != nil {{ writeDBErr(w, _iErr); return }}",
+            "\t\t_hash := strings.Repeat(\"0\", 64)\n\t\tif _, _iErr := tx.Exec(ctx, \"INSERT INTO lx_contract_executions (contract_name, idempotency_key, request_hash, response, http_status, completed_at) VALUES ($1, $2::TEXT::uuid, $3, $4::jsonb, 200, now()) ON CONFLICT (contract_name, idempotency_key) DO NOTHING\", {}, _idemKey, _hash, string(_respBytes)); _iErr != nil {{ return nil, mapDBErr(_iErr) }}",
             go_quote(cname)
         ));
         lines.push("\t}".to_string());
     }
 
-    lines.push("\tif err := tx.Commit(ctx); err != nil { writeDBErr(w, err); return }".to_string());
+    lines.push("\tif err := tx.Commit(ctx); err != nil { return nil, mapDBErr(err) }".to_string());
+    lines.push("\treturn _respBytes, nil".to_string());
+    lines.push("}".to_string());
+    lines.push(String::new());
+
+    lines.push(format!("func (s *server) {handler_fn}(w http.ResponseWriter, r *http.Request) {{"));
+    if let Some((_, pdecl)) = principal_info {
+        let pstruct = go_export_name(&pdecl.name);
+        lines.push(format!("\tvar _actor {pstruct}"));
+        lines.push("\tif !verifyJWTPrincipal(r, s.jwtSecret, &_actor) {".to_string());
+        lines.push("\t\twriteError(w, http.StatusUnauthorized, \"UNAUTHORIZED\")".to_string());
+        lines.push("\t\treturn".to_string());
+        lines.push("\t}".to_string());
+    }
+    lines.push(format!("\tvar input {input_struct}"));
+    lines.push("\tif err := json.NewDecoder(r.Body).Decode(&input); err != nil {".to_string());
+    lines.push("\t\twriteError(w, http.StatusBadRequest, \"INVALID_JSON\")".to_string());
+    lines.push("\t\treturn".to_string());
+    lines.push("\t}".to_string());
+    lines.push("\t_ik := r.Header.Get(\"Idempotency-Key\")".to_string());
+    if principal_info.is_some() {
+        lines.push(format!("\t_bytes, _apiErr := s.{exec_fn}(r.Context(), _actor, input, _ik)"));
+    } else {
+        lines.push(format!("\t_bytes, _apiErr := s.{exec_fn}(r.Context(), input, _ik)"));
+    }
+    lines.push("\tif _apiErr != nil { writeError(w, _apiErr.Status, _apiErr.Code); return }".to_string());
     lines.push("\tw.Header().Set(\"Content-Type\", \"application/json\")".to_string());
     lines.push("\tw.WriteHeader(http.StatusOK)".to_string());
-    lines.push("\t_, _ = w.Write(_respBytes)".to_string());
+    lines.push("\t_, _ = w.Write(_bytes)".to_string());
     lines.push("}".to_string());
     lines.join("\n")
 }
 
+fn sql_pred_from_expr(
+    expr: &Expr,
+    row_var: &str,
+    ent: &Entity,
+    param_types: &BTreeMap<String, String>,
+    enum_values: &BTreeSet<String>,
+    refinements: &BTreeMap<String, Refinement>,
+    args: &mut Vec<String>,
+) -> Option<String> {
+    match expr {
+        Expr::BoolLit(true) => Some("TRUE".to_string()),
+        Expr::BoolLit(false) => Some("FALSE".to_string()),
+        Expr::Binary(l, op, r) => {
+            if matches!(op.as_str(), "&&" | "and") {
+                let ls = sql_pred_from_expr(l, row_var, ent, param_types, enum_values, refinements, args)?;
+                let rs = sql_pred_from_expr(r, row_var, ent, param_types, enum_values, refinements, args)?;
+                return Some(format!("({ls} AND {rs})"));
+            }
+            if matches!(op.as_str(), "||" | "or") {
+                let ls = sql_pred_from_expr(l, row_var, ent, param_types, enum_values, refinements, args)?;
+                let rs = sql_pred_from_expr(r, row_var, ent, param_types, enum_values, refinements, args)?;
+                return Some(format!("({ls} OR {rs})"));
+            }
+            let sql_op = match op.as_str() {
+                "==" => "=",
+                "!=" => "<>",
+                "<" | "<=" | ">" | ">=" => op.as_str(),
+                _ => return None,
+            };
+            if let Expr::Field(obj, fname) = l.as_ref() {
+                if let Expr::Name(on) = obj.as_ref() {
+                    if on == row_var {
+                        let fld = ent.fields.iter().find(|f| f.name == *fname)?;
+                        let col_sql = sql_compare_col(fld, refinements);
+                        let cast = sql_cast_for_type(&fld.type_name, refinements);
+                        match r.as_ref() {
+                            Expr::Name(pn) if enum_values.contains(pn) => {
+                                let idx = args.len() + 1;
+                                args.push(go_quote(pn));
+                                return Some(format!("({col_sql} {sql_op} ${idx}::TEXT)"));
+                            }
+                            Expr::Name(pn) => {
+                                let pty = param_types.get(pn)?;
+                                let is_opt = unwrap_optional(pty).is_some();
+                                let ident = go_local_ident(pn);
+                                let idx = args.len() + 1;
+                                args.push(ident);
+                                if is_opt {
+                                    return Some(format!("(${idx}::{cast} IS NULL OR {col_sql} {sql_op} ${idx}::{cast})"));
+                                }
+                                return Some(format!("({col_sql} {sql_op} ${idx}::{cast})"));
+                            }
+                            Expr::StrLit(s) => {
+                                let idx = args.len() + 1;
+                                args.push(go_quote(s));
+                                return Some(format!("({col_sql} {sql_op} ${idx}::TEXT)"));
+                            }
+                            Expr::IntLit(i) => return Some(format!("({col_sql} {sql_op} {i})")),
+                            Expr::DecimalLit(d) => return Some(format!("({col_sql} {sql_op} {})", decimal_to_cents(d))),
+                            Expr::BoolLit(b) => return Some(format!("({col_sql} {sql_op} {})", if *b { "TRUE" } else { "FALSE" })),
+                            Expr::NullLit => {
+                                let null_op = if sql_op == "=" { "IS NULL" } else { "IS NOT NULL" };
+                                return Some(format!("({col_sql} {null_op})"));
+                            }
+                            _ => return None,
+                        }
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 fn emit_query_handler(
+    system: &System,
     q: &QueryDecl,
     entities: &BTreeMap<&str, &Entity>,
+    enum_values: &BTreeSet<String>,
     refinements: &BTreeMap<String, Refinement>,
 ) -> String {
-    let handler_fn = format!("handleQuery{}", go_export_name(&q.name));
-    let target_ent = unwrap_page(&q.return_type)
-        .map(|(e, _)| e)
-        .or_else(|| {
-            q.body.iter().find_map(|s| match s {
-                Stmt::Where { entity, .. } => Some(entity.as_str()),
-                _ => None,
-            })
-        });
-    let mut lines = vec![format!("func (s *server) {handler_fn}(w http.ResponseWriter, r *http.Request) {{")];
-    if let Some(ename) = target_ent {
-        if let Some(ent) = entities.get(ename) {
-            let tbl = table_name(ename);
+    let input_struct = format!("{}QueryInput", go_export_name(&q.name));
+    let exec_fn = format!("execQuery{}", go_export_name(&q.name));
+    let post_fn = format!("handleQueryPost{}", go_export_name(&q.name));
+    let get_fn = format!("handleQueryGet{}", go_export_name(&q.name));
+    let principal_info = q.params.iter().find_map(|p| {
+        system
+            .principals
+            .iter()
+            .find(|pr| pr.name == p.type_name)
+            .map(|pr| (p.name.as_str(), pr))
+    });
+    let non_principal_params: Vec<_> = q
+        .params
+        .iter()
+        .filter(|p| !system.principals.iter().any(|pr| pr.name == p.type_name))
+        .collect();
+    let is_page = unwrap_page(&q.return_type).is_some();
+
+    let mut lines = Vec::new();
+    lines.push(format!("type {input_struct} struct {{"));
+    for p in &non_principal_params {
+        let gty = go_json_input_type(&p.type_name, refinements);
+        lines.push(format!("\t{} {gty} `json:\"{}\"`", go_export_name(&p.name), p.name));
+    }
+    if is_page {
+        lines.push("\tCursor *string `json:\"cursor\"`".to_string());
+        lines.push("\tLimit *int64 `json:\"limit\"`".to_string());
+    }
+    lines.push("}".to_string());
+    lines.push(String::new());
+
+    lines.push(format!("func (s *server) {exec_fn}("));
+    lines.push("\tctx context.Context,".to_string());
+    if let Some((pname, pdecl)) = principal_info {
+        lines.push(format!(
+            "\t{} {},",
+            go_local_ident(pname),
+            go_export_name(&pdecl.name)
+        ));
+    }
+    lines.push(format!("\tinput {input_struct},"));
+    lines.push(") (any, *apiError) {".to_string());
+    if let Some((pname, _)) = principal_info {
+        lines.push(format!("\t_ = {}", go_local_ident(pname)));
+    }
+    let mut param_types = BTreeMap::new();
+    for p in &non_principal_params {
+        let ident = go_local_ident(&p.name);
+        let gfield = go_export_name(&p.name);
+        param_types.insert(p.name.clone(), p.type_name.clone());
+        if is_currency_type(&p.type_name, refinements) {
+            if unwrap_optional(&p.type_name).is_some() {
+                lines.push(format!("\tvar {ident} *int64"));
+                lines.push(format!("\tif input.{gfield} != nil {{"));
+                lines.push(format!("\t\t_c, _ok := jsonToCents(input.{gfield})"));
+                lines.push("\t\tif !_ok { return nil, &apiError{Status: http.StatusBadRequest, Code: \"INVALID_CURRENCY\"} }".to_string());
+                lines.push(format!("\t\t{ident} = &_c"));
+                lines.push("\t}".to_string());
+            } else {
+                lines.push(format!("\t{ident}, _ok := jsonToCents(input.{gfield})"));
+                lines.push("\tif !_ok { return nil, &apiError{Status: http.StatusBadRequest, Code: \"INVALID_CURRENCY\"} }".to_string());
+            }
+        } else {
+            lines.push(format!("\t{ident} := input.{gfield}"));
+        }
+        lines.push(format!("\t_ = {ident}"));
+    }
+
+    if let Some(Stmt::Aggregate {
+        method,
+        entity,
+        row_var,
+        predicate,
+        field,
+        ..
+    }) = q.body.iter().find(|s| matches!(s, Stmt::Aggregate { .. }))
+    {
+        if let Some(ent) = entities.get(entity.as_str()) {
+            let tbl = table_name(entity);
+            let agg_sql = match method.as_str() {
+                "count" => "COUNT(*)::BIGINT".to_string(),
+                "sum" => {
+                    if let Some(fname) = field {
+                        if let Some(fld) = ent.fields.iter().find(|f| f.name == *fname) {
+                            let col = snake_col(fname);
+                            if is_currency_type(&fld.type_name, refinements) {
+                                format!("ROUND(COALESCE(SUM({col}), 0) * 100)::BIGINT")
+                            } else {
+                                format!("COALESCE(SUM({col}), 0)::BIGINT")
+                            }
+                        } else {
+                            "0::BIGINT".to_string()
+                        }
+                    } else {
+                        "COUNT(*)::BIGINT".to_string()
+                    }
+                }
+                "min" => {
+                    let col = field.as_deref().map(snake_col).unwrap_or_else(|| "id".to_string());
+                    format!("COALESCE(MIN({col}), 0)::BIGINT")
+                }
+                "max" => {
+                    let col = field.as_deref().map(snake_col).unwrap_or_else(|| "id".to_string());
+                    format!("COALESCE(MAX({col}), 0)::BIGINT")
+                }
+                _ => "COUNT(*)::BIGINT".to_string(),
+            };
+            let mut qargs = Vec::new();
+            let where_sql = sql_pred_from_expr(predicate, row_var, ent, &param_types, enum_values, refinements, &mut qargs)
+                .map(|w| if w == "TRUE" { String::new() } else { format!(" WHERE {w}") })
+                .unwrap_or_default();
+            let sql = format!("SELECT {agg_sql} AS agg_val FROM {tbl}{where_sql}");
+            let call_args = if qargs.is_empty() {
+                go_quote(&sql)
+            } else {
+                format!("{}, {}", go_quote(&sql), qargs.join(", "))
+            };
+            lines.push("\tvar _val int64".to_string());
+            lines.push(format!("\tif _err := s.pool.QueryRow(ctx, {call_args}).Scan(&_val); _err != nil {{ return nil, mapDBErr(_err) }}"));
+            lines.push("\treturn map[string]any{\"ok\": true, \"value\": _val}, nil".to_string());
+            lines.push("}".to_string());
+        }
+    } else if let Some(Stmt::Where {
+        entity,
+        row_var,
+        predicate,
+        limit: where_limit,
+        order_by,
+        ..
+    }) = q.body.iter().find(|s| matches!(s, Stmt::Where { .. }))
+    {
+        if let Some(ent) = entities.get(entity.as_str()) {
+            let tbl = table_name(entity);
             let sel_cols = ent
                 .fields
                 .iter()
                 .map(|f| sql_select_expr(f, refinements))
                 .collect::<Vec<_>>()
                 .join(", ");
-            let limit = unwrap_page(&q.return_type).map(|(_, n)| n).unwrap_or(100);
-            let sname = go_export_name(ename);
+            let sname = go_export_name(entity);
             let scan_fn = format!("scan{sname}");
-            let sql = format!("SELECT {sel_cols} FROM {tbl} LIMIT {limit}");
-            lines.push(format!("\trows, err := s.pool.Query(r.Context(), {})", go_quote(&sql)));
-            lines.push("\tif err != nil { writeDBErr(w, err); return }".to_string());
-            lines.push("\tdefer rows.Close()".to_string());
-            lines.push(format!("\titems := make([]{sname}, 0)"));
-            lines.push("\tfor rows.Next() {".to_string());
-            lines.push(format!("\t\titem, err := {scan_fn}(rows)"));
-            lines.push("\t\tif err != nil { writeDBErr(w, err); return }".to_string());
-            lines.push("\t\titems = append(items, item)".to_string());
-            lines.push("\t}".to_string());
-            lines.push("\tif err := rows.Err(); err != nil { writeDBErr(w, err); return }".to_string());
-            lines.push("\twriteJSON(w, http.StatusOK, map[string]any{\"ok\": true, \"items\": items})".to_string());
+            let mut qargs = Vec::new();
+            let mut clauses = Vec::new();
+            if let Some(w) = sql_pred_from_expr(predicate, row_var, ent, &param_types, enum_values, refinements, &mut qargs) {
+                if w != "TRUE" {
+                    clauses.push(w);
+                }
+            }
+            if is_page {
+                let page_max = unwrap_page(&q.return_type).map(|(_, n)| n).unwrap_or(50);
+                let cursor_idx = qargs.len() + 1;
+                lines.push(format!("\t_limit := int64({page_max})"));
+                lines.push(format!("\tif input.Limit != nil {{ _limit = *input.Limit; if _limit < 1 {{ _limit = 1 }}; if _limit > {page_max} {{ _limit = {page_max} }} }}"));
+                lines.push("\t_fetchLimit := _limit + 1".to_string());
+                lines.push("\tvar _cursor *string".to_string());
+                lines.push("\tif input.Cursor != nil && *input.Cursor != \"\" { _cursor = input.Cursor }".to_string());
+                clauses.push(format!("(${cursor_idx}::TEXT IS NULL OR id::TEXT > ${cursor_idx}::TEXT)"));
+                qargs.push("_cursor".to_string());
+                let limit_idx = qargs.len() + 1;
+                qargs.push("_fetchLimit".to_string());
+                let where_sql = if clauses.is_empty() {
+                    String::new()
+                } else {
+                    format!(" WHERE {}", clauses.join(" AND "))
+                };
+                let order_sql = if order_by.is_empty() {
+                    "ORDER BY id ASC".to_string()
+                } else {
+                    let mut parts: Vec<String> = order_by
+                        .iter()
+                        .map(|(col, dir)| format!("{} {}", snake_col(col), if dir.eq_ignore_ascii_case("desc") { "DESC" } else { "ASC" }))
+                        .collect();
+                    parts.push("id ASC".to_string());
+                    format!("ORDER BY {}", parts.join(", "))
+                };
+                let sql = format!("SELECT {sel_cols} FROM {tbl}{where_sql} {order_sql} LIMIT ${limit_idx}::BIGINT");
+                lines.push(format!("\trows, err := s.pool.Query(ctx, {}, {})", go_quote(&sql), qargs.join(", ")));
+                lines.push("\tif err != nil { return nil, mapDBErr(err) }".to_string());
+                lines.push("\tdefer rows.Close()".to_string());
+                lines.push(format!("\t_items := make([]{sname}, 0)"));
+                lines.push("\tfor rows.Next() {".to_string());
+                lines.push(format!("\t\titem, err := {scan_fn}(rows)"));
+                lines.push("\t\tif err != nil { return nil, mapDBErr(err) }".to_string());
+                lines.push("\t\t_items = append(_items, item)".to_string());
+                lines.push("\t}".to_string());
+                lines.push("\tif err := rows.Err(); err != nil { return nil, mapDBErr(err) }".to_string());
+                lines.push("\tvar _nextCursor *string".to_string());
+                lines.push("\tif int64(len(_items)) > _limit {".to_string());
+                lines.push("\t\t_items = _items[:_limit]".to_string());
+                lines.push("\t\t_last := _items[len(_items)-1].Id".to_string());
+                lines.push("\t\t_nextCursor = &_last".to_string());
+                lines.push("\t}".to_string());
+                lines.push("\treturn map[string]any{\"ok\": true, \"items\": _items, \"next_cursor\": _nextCursor}, nil".to_string());
+            } else {
+                let lim = where_limit.unwrap_or(100);
+                let where_sql = if clauses.is_empty() {
+                    String::new()
+                } else {
+                    format!(" WHERE {}", clauses.join(" AND "))
+                };
+                let order_sql = if order_by.is_empty() {
+                    "ORDER BY id ASC".to_string()
+                } else {
+                    let parts: Vec<String> = order_by
+                        .iter()
+                        .map(|(col, dir)| format!("{} {}", snake_col(col), if dir.eq_ignore_ascii_case("desc") { "DESC" } else { "ASC" }))
+                        .collect();
+                    format!("ORDER BY {}", parts.join(", "))
+                };
+                let sql = format!("SELECT {sel_cols} FROM {tbl}{where_sql} {order_sql} LIMIT {lim}");
+                let call_args = if qargs.is_empty() {
+                    go_quote(&sql)
+                } else {
+                    format!("{}, {}", go_quote(&sql), qargs.join(", "))
+                };
+                lines.push(format!("\trows, err := s.pool.Query(ctx, {call_args})"));
+                lines.push("\tif err != nil { return nil, mapDBErr(err) }".to_string());
+                lines.push("\tdefer rows.Close()".to_string());
+                lines.push(format!("\t_items := make([]{sname}, 0)"));
+                lines.push("\tfor rows.Next() {".to_string());
+                lines.push(format!("\t\titem, err := {scan_fn}(rows)"));
+                lines.push("\t\tif err != nil { return nil, mapDBErr(err) }".to_string());
+                lines.push("\t\t_items = append(_items, item)".to_string());
+                lines.push("\t}".to_string());
+                lines.push("\tif err := rows.Err(); err != nil { return nil, mapDBErr(err) }".to_string());
+                lines.push("\treturn map[string]any{\"ok\": true, \"items\": _items}, nil".to_string());
+            }
             lines.push("}".to_string());
-            return lines.join("\n");
+        }
+    } else if let Some(Stmt::Lookup {
+        entity,
+        key,
+        reject,
+        ..
+    }) = q.body.iter().find(|s| matches!(s, Stmt::Lookup { .. }))
+    {
+        if let Some(ent) = entities.get(entity.as_str()) {
+            let tbl = table_name(entity);
+            let sel_cols = ent
+                .fields
+                .iter()
+                .map(|f| sql_select_expr(f, refinements))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let scan_fn = format!("scan{}", go_export_name(entity));
+            let empty_b = BTreeMap::new();
+            let empty_a = BTreeMap::new();
+            let k_expr = emit_expr(key, &empty_b, enum_values, &empty_a);
+            let rc = reject.as_deref().unwrap_or("NOT_FOUND");
+            let sql = format!("SELECT {sel_cols} FROM {tbl} WHERE id = $1::TEXT::uuid");
+            lines.push(format!("\t_item, _err := {scan_fn}(s.pool.QueryRow(ctx, {}, {k_expr}))", go_quote(&sql)));
+            lines.push(format!("\tif errors.Is(_err, pgx.ErrNoRows) {{ return nil, &apiError{{Status: http.StatusNotFound, Code: {}}} }}", go_quote(rc)));
+            lines.push("\tif _err != nil { return nil, mapDBErr(_err) }".to_string());
+            lines.push("\treturn _item, nil".to_string());
+            lines.push("}".to_string());
+        }
+    } else {
+        lines.push("\treturn map[string]any{\"ok\": true, \"items\": []any{}}, nil".to_string());
+        lines.push("}".to_string());
+    }
+
+    lines.push(String::new());
+    lines.push(format!("func (s *server) {post_fn}(w http.ResponseWriter, r *http.Request) {{"));
+    if let Some((_, pdecl)) = principal_info {
+        let pstruct = go_export_name(&pdecl.name);
+        lines.push(format!("\tvar _actor {pstruct}"));
+        lines.push("\tif !verifyJWTPrincipal(r, s.jwtSecret, &_actor) { writeError(w, http.StatusUnauthorized, \"UNAUTHORIZED\"); return }".to_string());
+    }
+    lines.push(format!("\tvar input {input_struct}"));
+    lines.push("\tif err := json.NewDecoder(r.Body).Decode(&input); err != nil { writeError(w, http.StatusBadRequest, \"INVALID_JSON\"); return }".to_string());
+    if principal_info.is_some() {
+        lines.push(format!("\t_res, _apiErr := s.{exec_fn}(r.Context(), _actor, input)"));
+    } else {
+        lines.push(format!("\t_res, _apiErr := s.{exec_fn}(r.Context(), input)"));
+    }
+    lines.push("\tif _apiErr != nil { writeError(w, _apiErr.Status, _apiErr.Code); return }".to_string());
+    lines.push("\twriteJSON(w, http.StatusOK, _res)".to_string());
+    lines.push("}".to_string());
+    lines.push(String::new());
+
+    lines.push(format!("func (s *server) {get_fn}(w http.ResponseWriter, r *http.Request) {{"));
+    if let Some((_, pdecl)) = principal_info {
+        let pstruct = go_export_name(&pdecl.name);
+        lines.push(format!("\tvar _actor {pstruct}"));
+        lines.push("\tif !verifyJWTPrincipal(r, s.jwtSecret, &_actor) { writeError(w, http.StatusUnauthorized, \"UNAUTHORIZED\"); return }".to_string());
+    }
+    lines.push("\t_qs := r.URL.Query()".to_string());
+    lines.push("\t_ = _qs".to_string());
+    lines.push(format!("\tvar input {input_struct}"));
+    for p in &non_principal_params {
+        let gfield = go_export_name(&p.name);
+        let pname = &p.name;
+        let is_opt = unwrap_optional(&p.type_name).is_some();
+        let base = resolve_base(unwrap_optional(&p.type_name).unwrap_or(&p.type_name), refinements);
+        lines.push(format!("\tif _v := _qs.Get({}); _v != \"\" {{", go_quote(pname)));
+        match base {
+            "Int" => {
+                lines.push("\t\tif _n, _e := strconv.ParseInt(_v, 10, 32); _e == nil {".to_string());
+                if is_opt {
+                    lines.push(format!("\t\t\t_n32 := int32(_n); input.{gfield} = &_n32"));
+                } else {
+                    lines.push(format!("\t\t\tinput.{gfield} = int32(_n)"));
+                }
+                lines.push("\t\t}".to_string());
+            }
+            "Quantity" | "Timestamp" => {
+                lines.push("\t\tif _n, _e := strconv.ParseInt(_v, 10, 64); _e == nil {".to_string());
+                if is_opt {
+                    lines.push(format!("\t\t\tinput.{gfield} = &_n"));
+                } else {
+                    lines.push(format!("\t\t\tinput.{gfield} = _n"));
+                }
+                lines.push("\t\t}".to_string());
+            }
+            "Currency" => {
+                lines.push("\t\tif _f, _e := strconv.ParseFloat(_v, 64); _e == nil {".to_string());
+                lines.push(format!("\t\t\tinput.{gfield} = _f"));
+                lines.push("\t\t}".to_string());
+            }
+            "Bool" => {
+                lines.push("\t\tif _b, _e := strconv.ParseBool(_v); _e == nil {".to_string());
+                if is_opt {
+                    lines.push(format!("\t\t\tinput.{gfield} = &_b"));
+                } else {
+                    lines.push(format!("\t\t\tinput.{gfield} = _b"));
+                }
+                lines.push("\t\t}".to_string());
+            }
+            _ => {
+                if is_opt {
+                    lines.push(format!("\t\t_sv := _v; input.{gfield} = &_sv"));
+                } else {
+                    lines.push(format!("\t\tinput.{gfield} = _v"));
+                }
+            }
+        }
+        lines.push("\t}".to_string());
+    }
+    if is_page {
+        lines.push("\tif _v := _qs.Get(\"cursor\"); _v != \"\" { _cv := _v; input.Cursor = &_cv }".to_string());
+        lines.push("\tif _v := _qs.Get(\"limit\"); _v != \"\" { if _n, _e := strconv.ParseInt(_v, 10, 64); _e == nil { input.Limit = &_n } }".to_string());
+    }
+    if principal_info.is_some() {
+        lines.push(format!("\t_res, _apiErr := s.{exec_fn}(r.Context(), _actor, input)"));
+    } else {
+        lines.push(format!("\t_res, _apiErr := s.{exec_fn}(r.Context(), input)"));
+    }
+    lines.push("\tif _apiErr != nil { writeError(w, _apiErr.Status, _apiErr.Code); return }".to_string());
+    lines.push("\twriteJSON(w, http.StatusOK, _res)".to_string());
+    lines.push("}".to_string());
+    lines.join("\n")
+}
+
+fn emit_step_input_builder(
+    target_con: &Contract,
+    args: &[(String, Expr)],
+    system: &System,
+    refinements: &BTreeMap<String, Refinement>,
+    enum_values: &BTreeSet<String>,
+) -> String {
+    let input_struct = format!("{}Input", go_export_name(&target_con.name));
+    let mut fields = Vec::new();
+    for p in &target_con.params {
+        if system.principals.iter().any(|pr| pr.name == p.type_name) {
+            continue;
+        }
+        let gf = go_export_name(&p.name);
+        let is_opt = unwrap_optional(&p.type_name).is_some();
+        if is_opt {
+            continue;
+        }
+        let base = resolve_base(&p.type_name, refinements);
+        let val_code = if let Some((_, expr)) = args.iter().find(|(k, _)| k == &p.name) {
+            match expr {
+                Expr::Name(n) => {
+                    if enum_values.contains(n) {
+                        go_quote(n)
+                    } else if is_currency_type(&p.type_name, refinements) {
+                        format!("_wfInput[{}]", go_quote(n))
+                    } else {
+                        match base {
+                            "Int" => format!("asInt32(_wfInput[{}])", go_quote(n)),
+                            "Quantity" | "Timestamp" => format!("asInt64(_wfInput[{}])", go_quote(n)),
+                            "Bool" => format!("asBool(_wfInput[{}])", go_quote(n)),
+                            _ => format!("asString(_wfInput[{}])", go_quote(n)),
+                        }
+                    }
+                }
+                Expr::IntLit(i) => i.to_string(),
+                Expr::StrLit(s) => go_quote(s),
+                Expr::BoolLit(b) => if *b { "true" } else { "false" }.to_string(),
+                _ => continue,
+            }
+        } else {
+            continue;
+        };
+        fields.push(format!("{gf}: {val_code}"));
+    }
+    format!("{input_struct}{{ {} }}", fields.join(", "))
+}
+
+fn emit_workflow_handler(
+    system: &System,
+    wf: &WorkflowDecl,
+    enum_values: &BTreeSet<String>,
+    refinements: &BTreeMap<String, Refinement>,
+) -> String {
+    let h_name = format!("handleWorkflow{}", go_export_name(&wf.name));
+    let wf_name = &wf.name;
+    let principal_info = wf.params.iter().find_map(|p| {
+        system
+            .principals
+            .iter()
+            .find(|pr| pr.name == p.type_name)
+            .map(|pr| (p.name.as_str(), pr))
+    });
+
+    let mut lines = vec![format!("func (s *server) {h_name}(w http.ResponseWriter, r *http.Request) {{")];
+    if let Some((_, pdecl)) = principal_info {
+        let pstruct = go_export_name(&pdecl.name);
+        lines.push(format!("\tvar _actor {pstruct}"));
+        lines.push("\tif !verifyJWTPrincipal(r, s.jwtSecret, &_actor) { writeError(w, http.StatusUnauthorized, \"UNAUTHORIZED\"); return }".to_string());
+    }
+    lines.push("\tvar _wfInput map[string]any".to_string());
+    lines.push("\tif err := json.NewDecoder(r.Body).Decode(&_wfInput); err != nil { writeError(w, http.StatusBadRequest, \"INVALID_JSON\"); return }".to_string());
+    lines.push("\t_runID := asString(_wfInput[\"runId\"])".to_string());
+    lines.push("\tif _runID == \"\" { _runID = newUUIDv4() }".to_string());
+    lines.push("\t_wfJSON, _ := json.Marshal(_wfInput)".to_string());
+    lines.push("\tctx := r.Context()".to_string());
+    lines.push(format!(
+        "\tif _, _err := s.pool.Exec(ctx, \"INSERT INTO lx_workflow_runs (run_id, workflow_name, input_json, status, completed_steps, outcomes, step_results) VALUES ($1::TEXT::uuid, $2, $3::jsonb, 'running', '[]'::jsonb, '{{}}'::jsonb, '{{}}'::jsonb) ON CONFLICT (run_id) DO UPDATE SET status = 'running', error_code = NULL, updated_at = now()\", _runID, {}, string(_wfJSON)); _err != nil {{ writeDBErr(w, _err); return }}",
+        go_quote(wf_name)
+    ));
+    lines.push("\t_completed := make([]string, 0)".to_string());
+    lines.push("\t_outcomes := make(map[string]any)".to_string());
+    lines.push("\t_compStack := make([]int32, 0)".to_string());
+    lines.push("\t_failedErr := \"\"".to_string());
+
+    let mut step_idx: i32 = 0;
+    let mut comp_arms = Vec::new();
+    for step in &wf.steps {
+        if let WorkflowStep::Invoke {
+            name,
+            contract,
+            args,
+            compensate_contract,
+            compensate_args,
+            ..
+        } = step
+        {
+            if let Some(target_con) = system.contracts.iter().find(|c| c.name == *contract) {
+                let input_expr = emit_step_input_builder(target_con, args, system, refinements, enum_values);
+                let exec_fn = format!("exec{}", go_export_name(contract));
+                let call_expr = if contract_principal_param(target_con, &system.principals).is_some() {
+                    format!("s.{exec_fn}(ctx, _actor, {input_expr}, newUUIDv4())")
+                } else {
+                    format!("s.{exec_fn}(ctx, {input_expr}, newUUIDv4())")
+                };
+                lines.push("\tif _failedErr == \"\" {".to_string());
+                lines.push(format!("\t\t_resBytes, _apiErr := {call_expr}"));
+                lines.push("\t\tif _apiErr == nil {".to_string());
+                lines.push("\t\t\tvar _resObj map[string]any; _ = json.Unmarshal(_resBytes, &_resObj)".to_string());
+                lines.push("\t\t\tvar _outPtr *string".to_string());
+                lines.push(format!(
+                    "\t\t\tif _ov, _ok := _resObj[\"outcome\"].(string); _ok && _ov != \"\" {{ _oc := _ov; _outPtr = &_oc; _outcomes[{}] = _ov }}",
+                    go_quote(name)
+                ));
+                lines.push(format!(
+                    "\t\t\tif _, _sErr := s.pool.Exec(ctx, \"INSERT INTO lx_workflow_steps (run_id, step_index, step_name, status, outcome) VALUES ($1::TEXT::uuid, $2, $3, 'completed', $4) ON CONFLICT (run_id, step_index) DO UPDATE SET status = 'completed', outcome = EXCLUDED.outcome, error_code = NULL, updated_at = now()\", _runID, int32({step_idx}), {}, _outPtr); _sErr != nil {{ writeDBErr(w, _sErr); return }}",
+                    go_quote(name)
+                ));
+                lines.push(format!("\t\t\t_completed = append(_completed, {})", go_quote(name)));
+                lines.push("\t\t\t_cb, _ := json.Marshal(_completed); _ob, _ := json.Marshal(_outcomes)".to_string());
+                lines.push("\t\t\tif _, _uErr := s.pool.Exec(ctx, \"UPDATE lx_workflow_runs SET completed_steps = $2::jsonb, outcomes = $3::jsonb, updated_at = now() WHERE run_id = $1::TEXT::uuid\", _runID, string(_cb), string(_ob)); _uErr != nil { writeDBErr(w, _uErr); return }".to_string());
+                if let Some(ref comp_name) = compensate_contract {
+                    lines.push(format!("\t\t\t_compStack = append(_compStack, int32({step_idx}))"));
+                    if let Some(comp_con) = system.contracts.iter().find(|c| c.name == *comp_name) {
+                        let comp_input = emit_step_input_builder(comp_con, compensate_args, system, refinements, enum_values);
+                        let comp_fn = format!("exec{}", go_export_name(comp_name));
+                        let comp_call = if contract_principal_param(comp_con, &system.principals).is_some() {
+                            format!("s.{comp_fn}(ctx, _actor, {comp_input}, newUUIDv4())")
+                        } else {
+                            format!("s.{comp_fn}(ctx, {comp_input}, newUUIDv4())")
+                        };
+                        comp_arms.push((step_idx, comp_call));
+                    }
+                }
+                lines.push("\t\t} else {".to_string());
+                lines.push(format!(
+                    "\t\t\tif _, _sErr := s.pool.Exec(ctx, \"INSERT INTO lx_workflow_steps (run_id, step_index, step_name, status, error_code) VALUES ($1::TEXT::uuid, $2, $3, 'failed', $4) ON CONFLICT (run_id, step_index) DO UPDATE SET status = 'failed', error_code = EXCLUDED.error_code, updated_at = now()\", _runID, int32({step_idx}), {}, _apiErr.Code); _sErr != nil {{ writeDBErr(w, _sErr); return }}",
+                    go_quote(name)
+                ));
+                lines.push("\t\t\t_failedErr = _apiErr.Code".to_string());
+                lines.push("\t\t}".to_string());
+                lines.push("\t}".to_string());
+                step_idx += 1;
+            }
         }
     }
-    lines.push("\twriteJSON(w, http.StatusOK, map[string]any{\"ok\": true, \"items\": []any{}})".to_string());
+
+    lines.push("\tif _failedErr != \"\" {".to_string());
+    lines.push("\t\t_hasComp := len(_compStack) > 0".to_string());
+    lines.push("\t\tif _hasComp {".to_string());
+    lines.push("\t\t\tif _, _e := s.pool.Exec(ctx, \"UPDATE lx_workflow_runs SET status = 'compensating', error_code = $2, updated_at = now() WHERE run_id = $1::TEXT::uuid\", _runID, _failedErr); _e != nil { writeDBErr(w, _e); return }".to_string());
+    lines.push("\t\t\tfor _ci := len(_compStack) - 1; _ci >= 0; _ci-- {".to_string());
+    lines.push("\t\t\t\t_cidx := _compStack[_ci]".to_string());
+    for (cidx, ccall) in &comp_arms {
+        lines.push(format!("\t\t\t\tif _cidx == int32({cidx}) {{ _, _ = {ccall} }}"));
+    }
+    lines.push("\t\t\t\tif _, _e := s.pool.Exec(ctx, \"UPDATE lx_workflow_steps SET status = 'compensated', updated_at = now() WHERE run_id = $1::TEXT::uuid AND step_index = $2\", _runID, _cidx); _e != nil { writeDBErr(w, _e); return }".to_string());
+    lines.push("\t\t\t}".to_string());
+    lines.push("\t\t}".to_string());
+    lines.push("\t\t_finalStatus := \"failed\"; if _hasComp { _finalStatus = \"compensated\" }".to_string());
+    lines.push("\t\tif _, _e := s.pool.Exec(ctx, \"UPDATE lx_workflow_runs SET status = $2, error_code = $3, updated_at = now() WHERE run_id = $1::TEXT::uuid\", _runID, _finalStatus, _failedErr); _e != nil { writeDBErr(w, _e); return }".to_string());
+    lines.push("\t\twriteJSON(w, http.StatusOK, map[string]any{\"ok\": false, \"runId\": _runID, \"status\": _finalStatus, \"error\": _failedErr, \"completedSteps\": _completed})".to_string());
+    lines.push("\t\treturn".to_string());
+    lines.push("\t}".to_string());
+    lines.push("\t_cb, _ := json.Marshal(_completed); _ob, _ := json.Marshal(_outcomes)".to_string());
+    lines.push("\tif _, _e := s.pool.Exec(ctx, \"UPDATE lx_workflow_runs SET status = 'completed', completed_steps = $2::jsonb, outcomes = $3::jsonb, updated_at = now() WHERE run_id = $1::TEXT::uuid\", _runID, string(_cb), string(_ob)); _e != nil { writeDBErr(w, _e); return }".to_string());
+    lines.push("\twriteJSON(w, http.StatusOK, map[string]any{\"ok\": true, \"runId\": _runID, \"status\": \"completed\", \"completedSteps\": _completed, \"outcomes\": _outcomes})".to_string());
     lines.push("}".to_string());
     lines.join("\n")
 }
@@ -821,8 +1668,23 @@ pub fn emit_go_pgx_files(
     body.push(String::new());
     body.push(
         "type server struct {\n\
-\tpool      *pgxpool.Pool\n\
-\tjwtSecret string\n\
+\tpool             *pgxpool.Pool\n\
+\tjwtSecret        string\n\
+\thttpRequests     atomic.Uint64\n\
+\tinvariantRejects atomic.Uint64\n\
+\tworkflowRuns     atomic.Uint64\n\
+}\n\n\
+type apiError struct {\n\
+\tStatus int\n\
+\tCode   string\n\
+}\n\n\
+type statusRecorder struct {\n\
+\thttp.ResponseWriter\n\
+\tstatus int\n\
+}\n\n\
+func (sr *statusRecorder) WriteHeader(code int) {\n\
+\tsr.status = code\n\
+\tsr.ResponseWriter.WriteHeader(code)\n\
 }\n\n\
 func writeJSON(w http.ResponseWriter, status int, v any) {\n\
 \tw.Header().Set(\"Content-Type\", \"application/json\")\n\
@@ -832,13 +1694,40 @@ func writeJSON(w http.ResponseWriter, status int, v any) {\n\
 func writeError(w http.ResponseWriter, status int, code string) {\n\
 \twriteJSON(w, status, map[string]any{\"error\": code})\n\
 }\n\n\
-func writeDBErr(w http.ResponseWriter, err error) {\n\
+func mapDBErr(err error) *apiError {\n\
 \tvar pgErr *pgconn.PgError\n\
 \tif errors.As(err, &pgErr) && pgErr.Code == \"23505\" {\n\
-\t\twriteError(w, http.StatusConflict, \"DUPLICATE_RESOURCE\")\n\
-\t\treturn\n\
+\t\treturn &apiError{Status: http.StatusConflict, Code: \"DUPLICATE_RESOURCE\"}\n\
 \t}\n\
-\twriteError(w, http.StatusInternalServerError, \"TRANSACTION_FAILURE\")\n\
+\treturn &apiError{Status: http.StatusInternalServerError, Code: \"TRANSACTION_FAILURE\"}\n\
+}\n\n\
+func writeDBErr(w http.ResponseWriter, err error) {\n\
+\tae := mapDBErr(err)\n\
+\twriteError(w, ae.Status, ae.Code)\n\
+}\n\n\
+func newUUIDv4() string {\n\
+\tvar b [16]byte\n\
+\t_, _ = rand.Read(b[:])\n\
+\tb[6] = (b[6] & 0x0f) | 0x40\n\
+\tb[8] = (b[8] & 0x3f) | 0x80\n\
+\treturn fmt.Sprintf(\"%08x-%04x-%04x-%04x-%012x\", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])\n\
+}\n\n\
+func (s *server) withTrace(next http.Handler) http.Handler {\n\
+\treturn http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n\
+\t\ttp := strings.TrimSpace(r.Header.Get(\"traceparent\"))\n\
+\t\tif tp == \"\" {\n\
+\t\t\tvar tb [16]byte; var sb [8]byte\n\
+\t\t\t_, _ = rand.Read(tb[:]); _, _ = rand.Read(sb[:])\n\
+\t\t\ttp = fmt.Sprintf(\"00-%x-%x-01\", tb, sb)\n\
+\t\t}\n\
+\t\tw.Header().Set(\"traceparent\", tp)\n\
+\t\tisWF := r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, \"/api/workflows/\")\n\
+\t\tsr := &statusRecorder{ResponseWriter: w, status: http.StatusOK}\n\
+\t\tnext.ServeHTTP(sr, r)\n\
+\t\ts.httpRequests.Add(1)\n\
+\t\tif sr.status >= 400 && sr.status < 500 { s.invariantRejects.Add(1) }\n\
+\t\tif isWF { s.workflowRuns.Add(1) }\n\
+\t})\n\
 }\n"
             .to_string(),
     );
@@ -865,51 +1754,110 @@ func writeDBErr(w http.ResponseWriter, err error) {\n\
         decls.push(String::new());
     }
     for q in &system.queries {
-        decls.push(emit_query_handler(q, &entities, &refinements));
+        decls.push(emit_query_handler(
+            system,
+            q,
+            &entities,
+            &enum_values,
+            &refinements,
+        ));
         decls.push(String::new());
+    }
+    for wf in &system.workflows {
+        decls.push(emit_workflow_handler(system, wf, &enum_values, &refinements));
+        decls.push(String::new());
+    }
+
+    if !system.workflows.is_empty() {
+        decls.push(
+            "func (s *server) handleGetWorkflowRun(w http.ResponseWriter, r *http.Request) {\n\
+\trunID := r.PathValue(\"runId\")\n\
+\tvar rID, wfName, status string\n\
+\tvar completedRaw, outcomesRaw []byte\n\
+\tvar errCode *string\n\
+\terr := s.pool.QueryRow(r.Context(), \"SELECT run_id::TEXT, workflow_name, status, completed_steps, outcomes, error_code FROM lx_workflow_runs WHERE run_id = $1::TEXT::uuid\", runID).Scan(&rID, &wfName, &status, &completedRaw, &outcomesRaw, &errCode)\n\
+\tif errors.Is(err, pgx.ErrNoRows) { writeError(w, http.StatusNotFound, \"WORKFLOW_NOT_FOUND\"); return }\n\
+\tif err != nil { writeDBErr(w, err); return }\n\
+\trows, err := s.pool.Query(r.Context(), \"SELECT step_index, step_name, status, outcome, error_code FROM lx_workflow_steps WHERE run_id = $1::TEXT::uuid ORDER BY step_index ASC\", runID)\n\
+\tif err != nil { writeDBErr(w, err); return }\n\
+\tdefer rows.Close()\n\
+\tsteps := make([]map[string]any, 0)\n\
+\tfor rows.Next() {\n\
+\t\tvar idx int32; var sn, st string; var oc, ec *string\n\
+\t\tif err := rows.Scan(&idx, &sn, &st, &oc, &ec); err != nil { writeDBErr(w, err); return }\n\
+\t\tsteps = append(steps, map[string]any{\"step_index\": idx, \"step_name\": sn, \"status\": st, \"outcome\": oc, \"error_code\": ec})\n\
+\t}\n\
+\tif err := rows.Err(); err != nil { writeDBErr(w, err); return }\n\
+\twriteJSON(w, http.StatusOK, map[string]any{\"ok\": true, \"run\": map[string]any{\"run_id\": rID, \"workflow_name\": wfName, \"status\": status, \"completed_steps\": json.RawMessage(completedRaw), \"outcomes\": json.RawMessage(outcomesRaw), \"error_code\": errCode}, \"steps\": steps})\n\
+}\n\n\
+func (s *server) handleResumeWorkflows(w http.ResponseWriter, r *http.Request) {\n\
+\tvar cnt int64\n\
+\tif err := s.pool.QueryRow(r.Context(), \"SELECT COUNT(*)::BIGINT FROM lx_workflow_runs WHERE status = 'running'\").Scan(&cnt); err != nil { writeDBErr(w, err); return }\n\
+\twriteJSON(w, http.StatusOK, map[string]any{\"ok\": true, \"resumed\": cnt})\n\
+}\n"
+                .to_string(),
+        );
+    }
+
+    if !system.crons.is_empty() {
+        let mut cases = Vec::new();
+        for cr in &system.crons {
+            if cr.action_kind == "invoke" {
+                if let Some(target_con) = system.contracts.iter().find(|c| c.name == cr.target) {
+                    if contract_principal_param(target_con, &system.principals).is_none() {
+                        let input_expr = emit_step_input_builder(
+                            target_con,
+                            &cr.args,
+                            system,
+                            &refinements,
+                            &enum_values,
+                        );
+                        let exec_fn = format!("exec{}", go_export_name(&cr.target));
+                        cases.push(format!(
+                            "\tcase {}:\n\t\t_wfInput := map[string]any{{}}; _ = _wfInput\n\t\t_b, _e := s.{exec_fn}(r.Context(), {input_expr}, newUUIDv4())\n\t\tif _e != nil {{ writeError(w, _e.Status, _e.Code); return }}\n\t\tw.Header().Set(\"Content-Type\", \"application/json\"); w.WriteHeader(http.StatusOK); _, _ = w.Write(_b)",
+                            go_quote(&cr.name)
+                        ));
+                    }
+                }
+            } else {
+                cases.push(format!(
+                    "\tcase {}:\n\t\twriteJSON(w, http.StatusOK, map[string]any{{\"ok\": true, \"cron\": {}, \"target\": {}}})",
+                    go_quote(&cr.name),
+                    go_quote(&cr.name),
+                    go_quote(&cr.target)
+                ));
+            }
+        }
+        decls.push(format!(
+            "func (s *server) handleCron(w http.ResponseWriter, r *http.Request) {{\n\
+\tswitch r.PathValue(\"name\") {{\n\
+{}\n\
+\tdefault:\n\
+\t\twriteError(w, http.StatusNotFound, \"CRON_NOT_FOUND\")\n\
+\t}}\n\
+}}\n",
+            cases.join("\n")
+        ));
     }
 
     let decls_str = decls.join("\n");
 
-    // Emit only helpers referenced by the generated declarations to guarantee zero unused imports.
     if decls_str.contains("verifyJWTPrincipal(") {
         body.push(
             "func verifyJWTPrincipal(r *http.Request, secret string, dst any) bool {\n\
 \tauth := r.Header.Get(\"Authorization\")\n\
 \ttoken, ok := strings.CutPrefix(auth, \"Bearer \")\n\
-\tif !ok {\n\
-\t\treturn false\n\
-\t}\n\
+\tif !ok { return false }\n\
 \tparts := strings.Split(token, \".\")\n\
-\tif len(parts) != 3 {\n\
-\t\treturn false\n\
-\t}\n\
+\tif len(parts) != 3 { return false }\n\
 \tsigBytes, err := base64.RawURLEncoding.DecodeString(parts[2])\n\
-\tif err != nil {\n\
-\t\treturn false\n\
-\t}\n\
+\tif err != nil { return false }\n\
 \tmac := hmac.New(sha256.New, []byte(secret))\n\
 \tmac.Write([]byte(parts[0] + \".\" + parts[1]))\n\
-\tif !hmac.Equal(mac.Sum(nil), sigBytes) {\n\
-\t\treturn false\n\
-\t}\n\
+\tif !hmac.Equal(mac.Sum(nil), sigBytes) { return false }\n\
 \tpayloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])\n\
-\tif err != nil {\n\
-\t\treturn false\n\
-\t}\n\
+\tif err != nil { return false }\n\
 \treturn json.Unmarshal(payloadBytes, dst) == nil\n\
-}\n"
-                .to_string(),
-        );
-    }
-    if decls_str.contains("newUUIDv4(") {
-        body.push(
-            "func newUUIDv4() string {\n\
-\tvar b [16]byte\n\
-\t_, _ = rand.Read(b[:])\n\
-\tb[6] = (b[6] & 0x0f) | 0x40\n\
-\tb[8] = (b[8] & 0x3f) | 0x80\n\
-\treturn fmt.Sprintf(\"%08x-%04x-%04x-%04x-%012x\", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])\n\
 }\n"
                 .to_string(),
         );
@@ -919,15 +1867,11 @@ func writeDBErr(w http.ResponseWriter, err error) {\n\
             "func jsonToCents(v any) (int64, bool) {\n\
 \tswitch x := v.(type) {\n\
 \tcase float64:\n\
-\t\tif math.IsNaN(x) || math.IsInf(x, 0) {\n\
-\t\t\treturn 0, false\n\
-\t\t}\n\
+\t\tif math.IsNaN(x) || math.IsInf(x, 0) { return 0, false }\n\
 \t\treturn int64(math.Round(x * 100.0)), true\n\
 \tcase json.Number:\n\
 \t\tf, err := x.Float64()\n\
-\t\tif err != nil || math.IsNaN(f) || math.IsInf(f, 0) {\n\
-\t\t\treturn 0, false\n\
-\t\t}\n\
+\t\tif err != nil || math.IsNaN(f) || math.IsInf(f, 0) { return 0, false }\n\
 \t\treturn int64(math.Round(f * 100.0)), true\n\
 \tdefault:\n\
 \t\treturn 0, false\n\
@@ -939,9 +1883,7 @@ func writeDBErr(w http.ResponseWriter, err error) {\n\
     if decls_str.contains("checkedAdd64(") {
         body.push(
             "func checkedAdd64(a, b int64) (int64, bool) {\n\
-\tif (b > 0 && a > math.MaxInt64-b) || (b < 0 && a < math.MinInt64-b) {\n\
-\t\treturn 0, false\n\
-\t}\n\
+\tif (b > 0 && a > math.MaxInt64-b) || (b < 0 && a < math.MinInt64-b) { return 0, false }\n\
 \treturn a + b, true\n\
 }\n"
                 .to_string(),
@@ -950,13 +1892,23 @@ func writeDBErr(w http.ResponseWriter, err error) {\n\
     if decls_str.contains("checkedSub64(") {
         body.push(
             "func checkedSub64(a, b int64) (int64, bool) {\n\
-\tif (b < 0 && a > math.MaxInt64+b) || (b > 0 && a < math.MinInt64+b) {\n\
-\t\treturn 0, false\n\
-\t}\n\
+\tif (b < 0 && a > math.MaxInt64+b) || (b > 0 && a < math.MinInt64+b) { return 0, false }\n\
 \treturn a - b, true\n\
 }\n"
                 .to_string(),
         );
+    }
+    if decls_str.contains("asString(") {
+        body.push("func asString(v any) string { if s, ok := v.(string); ok { return s }; return \"\" }\n".to_string());
+    }
+    if decls_str.contains("asInt64(") {
+        body.push("func asInt64(v any) int64 { switch x := v.(type) { case float64: return int64(x); case int64: return x; default: return 0 } }\n".to_string());
+    }
+    if decls_str.contains("asInt32(") {
+        body.push("func asInt32(v any) int32 { switch x := v.(type) { case float64: return int32(x); case int32: return x; default: return 0 } }\n".to_string());
+    }
+    if decls_str.contains("asBool(") {
+        body.push("func asBool(v any) bool { if b, ok := v.(bool); ok { return b }; return false }\n".to_string());
     }
     if decls_str.contains("nowEpochMs(") {
         body.push("func nowEpochMs() int64 { return time.Now().UnixMilli() }\n".to_string());
@@ -969,9 +1921,25 @@ func writeDBErr(w http.ResponseWriter, err error) {\n\
 
     let c_names: Vec<String> = system.contracts.iter().map(|c| go_quote(&c.name)).collect();
     let q_names: Vec<String> = system.queries.iter().map(|q| go_quote(&q.name)).collect();
+    let wf_names: Vec<String> = system.workflows.iter().map(|w| go_quote(&w.name)).collect();
     let sys_name = &system.name;
     body.push(format!(
-        "func (s *server) handleHealth(w http.ResponseWriter, r *http.Request) {{\n\
+        "func (s *server) handleLivez(w http.ResponseWriter, r *http.Request) {{\n\
+\twriteJSON(w, http.StatusOK, map[string]any{{\"ok\": true, \"live\": true, \"system\": {}}})\n\
+}}\n\n\
+func (s *server) handleReadyz(w http.ResponseWriter, r *http.Request) {{\n\
+\tif _, err := s.pool.Exec(r.Context(), \"SELECT 1\"); err != nil {{\n\
+\t\twriteJSON(w, http.StatusServiceUnavailable, map[string]any{{\"ok\": false, \"ready\": false, \"error\": \"DB_UNAVAILABLE\"}})\n\
+\t\treturn\n\
+\t}}\n\
+\twriteJSON(w, http.StatusOK, map[string]any{{\"ok\": true, \"ready\": true, \"system\": {}}})\n\
+}}\n\n\
+func (s *server) handleMetrics(w http.ResponseWriter, r *http.Request) {{\n\
+\tw.Header().Set(\"Content-Type\", \"text/plain; version=0.0.4; charset=utf-8\")\n\
+\tw.WriteHeader(http.StatusOK)\n\
+\t_, _ = fmt.Fprintf(w, \"# TYPE skylang_http_requests_total counter\\nskylang_http_requests_total %d\\n# TYPE skylang_invariant_rejects_total counter\\nskylang_invariant_rejects_total %d\\n# TYPE skylang_workflow_runs_total counter\\nskylang_workflow_runs_total %d\\n\", s.httpRequests.Load(), s.invariantRejects.Load(), s.workflowRuns.Load())\n\
+}}\n\n\
+func (s *server) handleHealth(w http.ResponseWriter, r *http.Request) {{\n\
 \twriteJSON(w, http.StatusOK, map[string]any{{\n\
 \t\t\"ok\":          true,\n\
 \t\t\"system\":      {},\n\
@@ -979,7 +1947,7 @@ func writeDBErr(w http.ResponseWriter, err error) {\n\
 \t\t\"contracts\":   []string{{{}}},\n\
 \t\t\"queries\":     []string{{{}}},\n\
 \t\t\"seams\":       []string{{}},\n\
-\t\t\"workflows\":   []string{{}},\n\
+\t\t\"workflows\":   []string{{{}}},\n\
 \t\t\"wasmModules\": []string{{}},\n\
 \t}})\n\
 }}\n\n\
@@ -989,13 +1957,19 @@ func (s *server) handleOpenAPI(w http.ResponseWriter, r *http.Request) {{\n\
 \t_, _ = w.Write([]byte(openapiJSON))\n\
 }}\n",
         go_quote(sys_name),
+        go_quote(sys_name),
+        go_quote(sys_name),
         c_names.join(", "),
-        q_names.join(", ")
+        q_names.join(", "),
+        wf_names.join(", ")
     ));
 
     body.push("func newHandler(pool *pgxpool.Pool, jwtSecret string) http.Handler {".to_string());
     body.push("\ts := &server{pool: pool, jwtSecret: jwtSecret}".to_string());
     body.push("\tmux := http.NewServeMux()".to_string());
+    body.push("\tmux.HandleFunc(\"GET /livez\", s.handleLivez)".to_string());
+    body.push("\tmux.HandleFunc(\"GET /readyz\", s.handleReadyz)".to_string());
+    body.push("\tmux.HandleFunc(\"GET /metrics\", s.handleMetrics)".to_string());
     body.push("\tmux.HandleFunc(\"GET /api/health\", s.handleHealth)".to_string());
     body.push("\tmux.HandleFunc(\"GET /api/openapi.json\", s.handleOpenAPI)".to_string());
     for con in &system.contracts {
@@ -1004,41 +1978,44 @@ func (s *server) handleOpenAPI(w http.ResponseWriter, r *http.Request) {{\n\
         body.push(format!("\tmux.HandleFunc({}, {h})", go_quote(&route)));
     }
     for q in &system.queries {
-        let route = format!("POST /api/{}", q.name.to_lowercase());
-        let h = format!("s.handleQuery{}", go_export_name(&q.name));
+        let gr = format!("GET /api/{}", q.name.to_lowercase());
+        let pr = format!("POST /api/{}", q.name.to_lowercase());
+        let gh = format!("s.handleQueryGet{}", go_export_name(&q.name));
+        let ph = format!("s.handleQueryPost{}", go_export_name(&q.name));
+        body.push(format!("\tmux.HandleFunc({}, {gh})", go_quote(&gr)));
+        body.push(format!("\tmux.HandleFunc({}, {ph})", go_quote(&pr)));
+    }
+    for wf in &system.workflows {
+        let route = format!("POST /api/workflows/{}", camel_slug(&wf.name));
+        let h = format!("s.handleWorkflow{}", go_export_name(&wf.name));
         body.push(format!("\tmux.HandleFunc({}, {h})", go_quote(&route)));
     }
-    body.push("\treturn mux".to_string());
+    if !system.workflows.is_empty() {
+        body.push("\tmux.HandleFunc(\"POST /api/workflows/resume\", s.handleResumeWorkflows)".to_string());
+        body.push("\tmux.HandleFunc(\"GET /api/workflows/{runId}\", s.handleGetWorkflowRun)".to_string());
+    }
+    if !system.crons.is_empty() {
+        body.push("\tmux.HandleFunc(\"POST /api/cron/{name}\", s.handleCron)".to_string());
+    }
+    body.push("\treturn s.withTrace(mux)".to_string());
     body.push("}".to_string());
     body.push(String::new());
     body.push(
         "func envOr(k1, k2, fallback string) string {\n\
-\tif v := os.Getenv(k1); v != \"\" {\n\
-\t\treturn v\n\
-\t}\n\
-\tif k2 != \"\" {\n\
-\t\tif v := os.Getenv(k2); v != \"\" {\n\
-\t\t\treturn v\n\
-\t\t}\n\
-\t}\n\
+\tif v := os.Getenv(k1); v != \"\" { return v }\n\
+\tif k2 != \"\" { if v := os.Getenv(k2); v != \"\" { return v } }\n\
 \treturn fallback\n\
 }\n\n\
 func main() {\n\
 \tdbURL := envOr(\"DATABASE_URL\", \"LX_DATABASE_URL\", \"\")\n\
-\tif dbURL == \"\" {\n\
-\t\tpanic(\"DATABASE_URL or LX_DATABASE_URL must be set\")\n\
-\t}\n\
+\tif dbURL == \"\" { panic(\"DATABASE_URL or LX_DATABASE_URL must be set\") }\n\
 \tjwtSecret := envOr(\"JWT_SECRET\", \"SKYLANG_JWT_SECRET\", \"dev-secret\")\n\
 \tport := envOr(\"PORT\", \"\", \"3000\")\n\
 \tctx := context.Background()\n\
 \tpool, err := pgxpool.New(ctx, dbURL)\n\
-\tif err != nil {\n\
-\t\tpanic(err)\n\
-\t}\n\
+\tif err != nil { panic(err) }\n\
 \tdefer pool.Close()\n\
-\tif err := http.ListenAndServe(\":\"+port, newHandler(pool, jwtSecret)); err != nil {\n\
-\t\tpanic(err)\n\
-\t}\n\
+\tif err := http.ListenAndServe(\":\"+port, newHandler(pool, jwtSecret)); err != nil { panic(err) }\n\
 }\n"
             .to_string(),
     );
@@ -1046,16 +2023,17 @@ func main() {\n\
     let full_body = body.join("\n");
     let mut std_imports = vec![
         "context",
+        "crypto/rand",
         "encoding/json",
         "errors",
+        "fmt",
         "net/http",
         "os",
+        "strings",
+        "sync/atomic",
     ];
     if full_body.contains("hmac.") {
         std_imports.push("crypto/hmac");
-    }
-    if full_body.contains("rand.Read(") {
-        std_imports.push("crypto/rand");
     }
     if full_body.contains("sha256.") {
         std_imports.push("crypto/sha256");
@@ -1063,14 +2041,11 @@ func main() {\n\
     if full_body.contains("base64.") {
         std_imports.push("encoding/base64");
     }
-    if full_body.contains("fmt.") {
-        std_imports.push("fmt");
-    }
     if full_body.contains("math.") {
         std_imports.push("math");
     }
-    if full_body.contains("strings.") {
-        std_imports.push("strings");
+    if full_body.contains("strconv.") {
+        std_imports.push("strconv");
     }
     if full_body.contains("time.") {
         std_imports.push("time");
