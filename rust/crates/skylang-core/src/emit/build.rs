@@ -670,10 +670,43 @@ pub fn emit_client_ts(system: &System) -> String {
     )
 }
 
+/// Deployment runtime target for `skylang build`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuildTarget {
+    Node,
+    Rust,
+}
+
+impl BuildTarget {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "node" | "express" | "ts" | "typescript" => Ok(Self::Node),
+            "rust" | "axum" => Ok(Self::Rust),
+            other => Err(format!("unknown build target '{other}' (expected node or rust)")),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Node => "node",
+            Self::Rust => "rust",
+        }
+    }
+}
+
 /// Assemble the full deployable Node/Express + PG16 service bundle in memory.
 pub fn emit_build_bundle(
     program: &Program,
     proof_cert_pretty: Option<&str>,
+) -> Result<BuildBundle, BuildError> {
+    emit_build_bundle_for_target(program, proof_cert_pretty, BuildTarget::Node)
+}
+
+/// Assemble a deployable PG16 service bundle for the requested target (`node` or `rust`).
+pub fn emit_build_bundle_for_target(
+    program: &Program,
+    proof_cert_pretty: Option<&str>,
+    target: BuildTarget,
 ) -> Result<BuildBundle, BuildError> {
     let mut prog = program.clone();
     desugar_ergonomics(&mut prog).map_err(|e| BuildError::new(e.code, e.message))?;
@@ -730,20 +763,6 @@ pub fn emit_build_bundle(
 
     let openapi_str = emit_openapi_program(&prog.systems).map_err(|e| BuildError::new("LXE401", e))?;
     files.insert("openapi.json".to_string(), openapi_str.clone());
-
-    let routers_ts = emit_typescript_program(&prog.systems).map_err(|e| BuildError::new("LXE401", e))?;
-    files.insert("infrastructure.ts".to_string(), INFRASTRUCTURE_TS.to_string());
-    files.insert("routers.ts".to_string(), routers_ts);
-    files.insert("auth.ts".to_string(), AUTH_TS.to_string());
-    files.insert("migrate.ts".to_string(), MIGRATE_TS.to_string());
-    files.insert("outbox_worker.ts".to_string(), OUTBOX_WORKER_TS.to_string());
-    if !system.workflows.is_empty() {
-        files.insert("workflow_worker.ts".to_string(), WORKFLOW_WORKER_TS.to_string());
-    }
-    files.insert(
-        "server.ts".to_string(),
-        emit_server_ts(system, &openapi_str, &[]),
-    );
     files.insert("client.ts".to_string(), emit_client_ts(system));
 
     if !system.screens.is_empty() {
@@ -752,10 +771,33 @@ pub fn emit_build_bundle(
         files.extend(screen_files);
     }
 
-    files.insert("package.json".to_string(), emit_package_json(&system.name, false, &[]));
-    files.insert("tsconfig.json".to_string(), emit_tsconfig_json(false, None));
-    files.insert("Dockerfile".to_string(), emit_dockerfile(!system.views.is_empty(), false, &[]));
-    files.insert("docker-compose.yml".to_string(), emit_docker_compose(!system.workflows.is_empty()));
+    match target {
+        BuildTarget::Node => {
+            let routers_ts =
+                emit_typescript_program(&prog.systems).map_err(|e| BuildError::new("LXE401", e))?;
+            files.insert("infrastructure.ts".to_string(), INFRASTRUCTURE_TS.to_string());
+            files.insert("routers.ts".to_string(), routers_ts);
+            files.insert("auth.ts".to_string(), AUTH_TS.to_string());
+            files.insert("migrate.ts".to_string(), MIGRATE_TS.to_string());
+            files.insert("outbox_worker.ts".to_string(), OUTBOX_WORKER_TS.to_string());
+            if !system.workflows.is_empty() {
+                files.insert("workflow_worker.ts".to_string(), WORKFLOW_WORKER_TS.to_string());
+            }
+            files.insert(
+                "server.ts".to_string(),
+                emit_server_ts(system, &openapi_str, &[]),
+            );
+            files.insert("package.json".to_string(), emit_package_json(&system.name, false, &[]));
+            files.insert("tsconfig.json".to_string(), emit_tsconfig_json(false, None));
+            files.insert("Dockerfile".to_string(), emit_dockerfile(!system.views.is_empty(), false, &[]));
+            files.insert("docker-compose.yml".to_string(), emit_docker_compose(!system.workflows.is_empty()));
+        }
+        BuildTarget::Rust => {
+            let rust_files = super::rust_axum::emit_rust_axum_files(system, &openapi_str)
+                .map_err(|e| BuildError::new("LXE401", e))?;
+            files.extend(rust_files);
+        }
+    }
 
     if let Some(cert) = proof_cert_pretty {
         files.insert("proof_cert.json".to_string(), format!("{}\n", cert.trim_end()));
@@ -767,6 +809,9 @@ pub fn emit_build_bundle(
 
     let mut manifest = BTreeMap::new();
     manifest.insert("system".to_string(), JsonValue::Str(system.name.clone()));
+    if target != BuildTarget::Node {
+        manifest.insert("target".to_string(), JsonValue::Str(target.as_str().to_string()));
+    }
     manifest.insert(
         "refines".to_string(),
         match &system.refines {

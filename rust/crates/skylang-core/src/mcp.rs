@@ -16,7 +16,6 @@ use crate::ast::Refinement;
 use crate::collapse::{build_collapse_plan, build_repair_payload, collapse_program};
 use crate::constructive::verify_program_constructive;
 use crate::contract_ir::try_contract_ir;
-use crate::emit::build::emit_build_bundle;
 use crate::emit::migrate::diff_systems_for_migration_with_entailment;
 use crate::ergonomics::desugar_ergonomics;
 use crate::parser::parse_source;
@@ -195,6 +194,7 @@ fn tools_list() -> JsonValue {
             vec![
                 ("target", prop("string", "Path to .lx file or project directory.")),
                 ("out_dir", prop("string", "Output directory for emitted artifacts.")),
+                ("build_target", prop("string", "Deployment target: node (default) or rust.")),
                 ("z3", prop("boolean", "Allow optional external Z3 fallback for LXE301 obligations.")),
             ],
             vec!["target", "out_dir"],
@@ -459,7 +459,12 @@ fn call_build(args: &JsonValue, workspace_root: Option<&Path>) -> JsonValue {
         return tool_ok(JsonValue::Object(out));
     };
 
-    let bundle = match emit_build_bundle(&prog, cert_json.as_deref()) {
+    let target_raw = args.get("build_target").and_then(JsonValue::as_str).unwrap_or("node");
+    let build_target = match crate::emit::build::BuildTarget::parse(target_raw) {
+        Ok(t) => t,
+        Err(e) => return tool_err(e),
+    };
+    let bundle = match crate::emit::build::emit_build_bundle_for_target(&prog, cert_json.as_deref(), build_target) {
         Ok(b) => b,
         Err(err) => {
             let mut dm = BTreeMap::new();

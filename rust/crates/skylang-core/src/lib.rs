@@ -2077,5 +2077,72 @@ model Article {
         assert!(proj_rep.source_lx.contains("contract UpdateArticle"));
         assert!(proj_rep.source_lx.contains("contract DeleteArticle"));
     }
+
+    #[test]
+    fn r6_emit_rust_axum_target_bundle() {
+        let src = r#"
+system AxumLedger {
+  principal Operator {
+    id: UUID
+    orgId: UUID
+    role: Enum(Member, Admin)
+  }
+  entity Account {
+    id: UUID
+    orgId: UUID
+    balance: Quantity
+    status: Enum(Open, Frozen)
+    invariant nonneg: balance >= 0
+  }
+  store Db: Relational<Account>
+  contract CreateAccount(actor: Operator, id: UUID, orgId: UUID, balance: Quantity) {
+    guarantee: Atomic
+    onExecute {
+      ensure balance >= 0 else reject("BAD_BAL")
+      a = Account(id: id, orgId: orgId, balance: balance, status: Open)
+      Db.save(a)
+    }
+  }
+  contract Transfer(actor: Operator, fromId: UUID, toId: UUID, amount: Quantity) {
+    guarantee: Atomic, Idempotent
+    onExecute {
+      ensure amount >= 1 && amount <= 100000 else reject("BAD_AMT")
+      src = Db.get(Account, fromId) else reject("NO_SRC")
+      dst = Db.get(Account, toId) else reject("NO_DST")
+      ensure src.balance >= amount else reject("INSUFFICIENT_FUNDS")
+      ensure dst.balance <= 1000000 else reject("BAL_CAP")
+      src.balance = src.balance - amount
+      dst.balance = dst.balance + amount
+      Db.save(src)
+      Db.save(dst)
+    }
+  }
+}
+"#;
+        let prog = parse_source(src).expect("parse AxumLedger");
+        let rep = verify_program_constructive(&prog);
+        assert!(rep.passed, "{:?}", rep.diagnostics);
+        let cert = skylang_e3::json::to_canonical_json(&rep.proof_certificate.unwrap());
+        let bundle = crate::emit::build::emit_build_bundle_for_target(
+            &prog,
+            Some(&cert),
+            crate::emit::build::BuildTarget::Rust,
+        )
+        .expect("emit rust axum bundle");
+        assert!(bundle.files.contains_key("Cargo.toml"));
+        assert!(bundle.files.contains_key("src/lib.rs"));
+        assert!(bundle.files.contains_key("src/main.rs"));
+        assert!(bundle.files.contains_key("migrations/0001_initial.sql"));
+        assert!(bundle.files.contains_key("openapi.json"));
+        assert!(bundle.files.contains_key("client.ts"));
+        assert!(bundle.files.contains_key("proof_cert.json"));
+        let lib_rs = &bundle.files["src/lib.rs"];
+        assert!(lib_rs.contains("ALIASED_ROW_MUTATION"));
+        assert!(lib_rs.contains("verify_jwt_principal"));
+        assert!(lib_rs.contains("lx_contract_executions"));
+        assert!(lib_rs.contains("FOR UPDATE"));
+        let manifest = &bundle.files["build_manifest.json"];
+        assert!(manifest.contains("\"target\":\"rust\""));
+    }
 }
 
