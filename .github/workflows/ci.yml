@@ -79,57 +79,57 @@ jobs:
 
       - name: Run full CLI lifecycle inside Alpine 3.20 with zero Python
         run: |
-          docker run --rm -v "$PWD/rust/target/x86_64-unknown-linux-musl/release/skylang:/usr/local/bin/skylang:ro" alpine:3.20 sh -eu -c '
-            ! command -v python
-            ! command -v python3
-            skylang --version
-            skylang doctor --json | grep -q "\"ok\":true"
-            skylang init /tmp/demo --name DemoLedger --template e3
-            skylang check /tmp/demo --no-z3 --json | grep -q "\"passed\":true"
-            skylang build /tmp/demo --out /tmp/demo/dist --json | grep -q "\"halted\":false"
-            test -f /tmp/demo/dist/migrations/0001_initial.sql
-            test -f /tmp/demo/dist/server.ts
-            test -f /tmp/demo/dist/client.ts
-            test -f /tmp/demo/dist/openapi.json
-            test -f /tmp/demo/dist/proof_cert.json
-            skylang verify-cert /tmp/demo/dist/proof_cert.json --strict-no-oracle --source /tmp/demo --json | grep -q "\"ok\":true"
-            cp /tmp/demo/main.lx /tmp/demo/main.lx.orig
-            sed "s/10000/9999/" /tmp/demo/main.lx.orig > /tmp/demo/main.lx
-            if skylang verify-cert /tmp/demo/dist/proof_cert.json --strict-no-oracle --source /tmp/demo --json >/dev/null 2>&1; then
-              echo "tamper check unexpectedly passed"
-              exit 1
-            fi
-            cp /tmp/demo/main.lx.orig /tmp/demo/main.lx
-            skylang lock /tmp/demo
-            awk '{print} /balance: Quantity/{print "    memo: Optional<String>"}' /tmp/demo/main.lx > /tmp/demo/main.lx.new
-            mv /tmp/demo/main.lx.new /tmp/demo/main.lx
-            skylang migrate /tmp/demo --apply --json | grep -q "\"migration_safe\":true"
-            test -f /tmp/demo/migrations/0002_schema_evolution.sql
-            printf '%s\n' \
-              'system OpenSpec {' \
-              '  dof: open' \
-              '  entity Item {' \
-              '    id: UUID' \
-              '    qty: Quantity' \
-              '    invariant pos: qty >= 0' \
-              '  }' \
-              '  store Db: Relational<Item>' \
-              '  abstract contract Add(itemId: UUID, delta: Quantity) {' \
-              '    requires delta >= 1 && delta <= 10' \
-              '  }' \
-              '}' > /tmp/open.lx
-            skylang collapse /tmp/open.lx --defaults --out /tmp/collapsed.lx --json | grep -q "\"ok\":true"
-            skylang check /tmp/collapsed.lx --no-z3 --json | grep -q "\"passed\":true"
-            printf "%s\n%s\n%s\n" \
-              "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}" \
-              "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}" \
-              "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"skylang_check\",\"arguments\":{\"target\":\"/tmp/demo\",\"no_z3\":true}}}" \
-              | skylang mcp --root /tmp > /tmp/mcp_out.txt
-            grep -q "skylang.repair.v1" /tmp/mcp_out.txt
-            MSG="{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}"
-            LEN=$(printf "%s" "$MSG" | wc -c | tr -d " ")
-            printf "Content-Length: %s\r\n\r\n%s" "$LEN" "$MSG" | skylang lsp | grep -q "capabilities"
-          '
+          docker run --rm -i -v "$PWD/rust/target/x86_64-unknown-linux-musl/release/skylang:/usr/local/bin/skylang:ro" alpine:3.20 sh -eu <<'ALPINE_SCRIPT'
+          ! command -v python
+          ! command -v python3
+          skylang --version
+          skylang doctor --json | grep -q '"ok":true'
+          skylang init /tmp/demo --name DemoLedger --template e3
+          skylang check /tmp/demo --no-z3 --json | grep -q '"passed":true'
+          skylang build /tmp/demo --out /tmp/demo/dist --json | grep -q '"halted":false'
+          test -f /tmp/demo/dist/migrations/0001_initial.sql
+          test -f /tmp/demo/dist/server.ts
+          test -f /tmp/demo/dist/client.ts
+          test -f /tmp/demo/dist/openapi.json
+          test -f /tmp/demo/dist/proof_cert.json
+          skylang verify-cert /tmp/demo/dist/proof_cert.json --strict-no-oracle --source /tmp/demo --json | grep -q '"ok":true'
+          cp /tmp/demo/main.lx /tmp/demo/main.lx.orig
+          sed "s/10000/9999/" /tmp/demo/main.lx.orig > /tmp/demo/main.lx
+          if skylang verify-cert /tmp/demo/dist/proof_cert.json --strict-no-oracle --source /tmp/demo --json >/dev/null 2>&1; then
+            echo "tamper check unexpectedly passed"
+            exit 1
+          fi
+          cp /tmp/demo/main.lx.orig /tmp/demo/main.lx
+          skylang lock /tmp/demo
+          awk '{print} /balance: Quantity/{print "    memo: Optional<String>"}' /tmp/demo/main.lx > /tmp/demo/main.lx.new
+          mv /tmp/demo/main.lx.new /tmp/demo/main.lx
+          skylang migrate /tmp/demo --apply --json | grep -q '"migration_safe":true'
+          test -f /tmp/demo/migrations/0002_schema_evolution.sql
+          printf '%s\n' \
+            'system OpenSpec {' \
+            '  dof: open' \
+            '  entity Item {' \
+            '    id: UUID' \
+            '    qty: Quantity' \
+            '    invariant pos: qty >= 0' \
+            '  }' \
+            '  store Db: Relational<Item>' \
+            '  abstract contract Add(itemId: UUID, delta: Quantity) {' \
+            '    requires delta >= 1 && delta <= 10' \
+            '  }' \
+            '}' > /tmp/open.lx
+          skylang collapse /tmp/open.lx --defaults --out /tmp/collapsed.lx --json | grep -q '"ok":true'
+          skylang check /tmp/collapsed.lx --no-z3 --json | grep -q '"passed":true'
+          printf '%s\n%s\n%s\n' \
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}' \
+            '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+            '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"skylang_check","arguments":{"target":"/tmp/demo","no_z3":true}}}' \
+            | skylang mcp --root /tmp > /tmp/mcp_out.txt
+          grep -q 'skylang.repair.v1' /tmp/mcp_out.txt
+          MSG='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}'
+          LEN=$(printf '%s' "$MSG" | wc -c | tr -d ' ')
+          printf 'Content-Length: %s\r\n\r\n%s' "$LEN" "$MSG" | skylang lsp | grep -q 'capabilities'
+          ALPINE_SCRIPT
 
   loom-and-compiler:
     name: Loom Compiler, Z3 Proofs, WorldDiff & Showcase
