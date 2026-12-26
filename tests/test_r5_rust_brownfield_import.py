@@ -305,3 +305,104 @@ def test_r5_mcp_skylang_import_and_path_confinement(tmp_path: Path) -> None:
     assert by_id[3]["result"]["structuredContent"]["verified_e3"] is True
     assert by_id[4]["result"]["structuredContent"]["verified_e3"] is True
     assert by_id[5]["result"]["isError"] is True
+
+
+@needs_skylang
+def test_r5_import_project_recursive_and_hardened_patterns(tmp_path: Path) -> None:
+    proj = tmp_path / "full_app"
+    (proj / "prisma").mkdir(parents=True)
+    (proj / "src" / "routes" / "articles").mkdir(parents=True)
+    (proj / "src" / "migrations").mkdir(parents=True)
+
+    (proj / "prisma" / "schema.prisma").write_text(
+        """model Article {
+  id    String   @id @default(uuid())
+  title String
+  tags  String[]
+}
+model Tag {
+  orgId  String
+  slug   String
+  @@id([orgId, slug])
+}
+""",
+        encoding="utf-8",
+        newline="\n",
+    )
+    (proj / "src" / "routes" / "articles" / "index.ts").write_text(
+        """router.route('/articles/:slug')
+  .get(auth.optional, articleController.getOne)
+  .patch(auth.required, (req, res) => {
+    const { title } = req.body;
+    return res.json({ slug: req.params.slug, title });
+  })
+  .delete(auth.required, articleController.remove);
+""",
+        encoding="utf-8",
+        newline="\n",
+    )
+
+    out_lx = tmp_path / "full.lx"
+    rep = json.loads(
+        _run(["import", "project", str(proj), "--name", "FullApp", "--out", str(out_lx), "--json"]).stdout.decode("utf-8")
+    )
+    assert rep["kind"] == "project"
+    assert rep["verified_e3"] is True, rep["check_diagnostics"]
+    assert rep["entities_imported"] == 2
+    assert rep["contracts_imported"] >= 2
+    lx = out_lx.read_text(encoding="utf-8")
+    assert "entity Article" in lx
+    assert "tags: Text" in lx
+    assert "unique(orgId, slug)" in lx
+    assert "contract UpdateArticle" in lx
+    assert "contract DeleteArticle" in lx
+
+    # Verify MCP kind="project" also works under root confinement.
+    req = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "skylang_import", "arguments": {"kind": "project", "path": "full_app"}},
+    }
+    out = _run(["mcp", "--root", str(tmp_path), "--no-z3"], stdin_bytes=(json.dumps(req) + "\n").encode("utf-8"))
+    msg = json.loads(out.stdout.decode("utf-8").strip())
+    assert msg["result"]["structuredContent"]["verified_e3"] is True
+    assert msg["result"]["structuredContent"]["entities_imported"] == 2
+
+
+@needs_skylang
+def test_r5_import_sql_dollar_quotes_alter_and_unnamed_index(tmp_path: Path) -> None:
+    sql_path = tmp_path / "migrations.sql"
+    sql_path.write_text(
+        """CREATE FUNCTION gen_id() RETURNS TEXT AS $$
+BEGIN
+  RETURN 'id';
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TABLE wallets (
+  id UUID PRIMARY KEY,
+  balance BIGINT NOT NULL CHECK (balance >= 0),
+  score INTEGER NOT NULL CHECK (score BETWEEN 0 AND 100)
+);
+CREATE TABLE ledger_entries (
+  id UUID PRIMARY KEY,
+  wallet_id UUID NOT NULL,
+  FOREIGN KEY (wallet_id) REFERENCES wallets(id)
+);
+CREATE INDEX ON ledger_entries (wallet_id);
+CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS uq_wallet_score ON wallets USING btree (id, score);
+ALTER TABLE wallets ADD COLUMN memo TEXT;
+""",
+        encoding="utf-8",
+        newline="\n",
+    )
+    rep = json.loads(_run(["import", "sql", str(sql_path), "--name", "PgHard", "--json"]).stdout.decode("utf-8"))
+    assert rep["verified_e3"] is True, rep["check_diagnostics"]
+    lx = rep["source_lx"]
+    assert "Ref<Wallet>" in lx
+    assert "score >= 0 && score <= 100" in lx
+    assert "memo: Optional<Text>" in lx
+    assert "index(walletId)" in lx
+    assert "unique(id, score)" in lx
+
