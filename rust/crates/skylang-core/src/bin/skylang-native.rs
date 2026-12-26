@@ -155,7 +155,7 @@ fn cmd_check(args: &[String]) -> i32 {
 /// single-file parity harnesses (`tooling/frontend_parity.py`) keep inspecting raw `imports`.
 fn cmd_parse(args: &[String]) -> i32 {
     let Some(path) = args.iter().find(|a| !a.starts_with('-')) else {
-        eprintln!("Usage: skylang-native parse <file.lx|dir> [--project] --json [--ir | --detail [--desugar]]");
+        eprintln!("Usage: skylang-native parse <file.lx|dir> [--project] --json [--ir | --detail | --full] [--desugar]");
         return 2;
     };
     let resolve_project = args.iter().any(|a| a == "--project") || Path::new(path).is_dir();
@@ -180,7 +180,7 @@ fn cmd_parse(args: &[String]) -> i32 {
                         return 2;
                     }
                 }
-            } else if args.iter().any(|a| a == "--detail") {
+            } else if args.iter().any(|a| a == "--detail" || a == "--full") {
                 if args.iter().any(|a| a == "--desugar") {
                     if let Err(e) = skylang_core::ergonomics::desugar_ergonomics(&mut prog) {
                         let perr = ProjectError::new(e.code, e.message, Some(path.clone()), e.span);
@@ -190,7 +190,12 @@ fn cmd_parse(args: &[String]) -> i32 {
                         return 2;
                     }
                 }
-                println!("{}", to_canonical_json(&skylang_core::summary::r1_detail_summary(&prog)));
+                let json = if args.iter().any(|a| a == "--full") {
+                    skylang_core::summary::r1_full_summary(&prog)
+                } else {
+                    skylang_core::summary::r1_detail_summary(&prog)
+                };
+                println!("{}", to_canonical_json(&json));
             } else {
                 println!("{}", to_canonical_json(&frontend_summary(&prog)));
             }

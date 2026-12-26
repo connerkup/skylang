@@ -512,6 +512,8 @@ fn eval_expr(
         Expr::Index(_, _) => Err(RtErr::new("unsupported", "array indexing is outside the browser live runtime subset")),
         Expr::Quantifier { kind, .. } => Err(RtErr::new("unsupported", format!("quantifier `{kind}` is outside the browser live runtime subset"))),
         Expr::Comprehension { kind, .. } => Err(RtErr::new("unsupported", format!("comprehension `{kind}` is outside the browser live runtime subset"))),
+        Expr::Match { .. } => Err(RtErr::new("unsupported", "match expression is outside the browser live runtime subset")),
+        Expr::Patch { .. } => Err(RtErr::new("unsupported", "patch expression is outside the browser live runtime subset")),
     }
 }
 
@@ -1228,7 +1230,7 @@ impl<'a> ExecEnv<'a> {
                         ));
                     }
                 }
-                Stmt::Let { binding, type_ref, value, source, span } => {
+                Stmt::Let { binding, type_ref, value, source, span, .. } => {
                     let in_curr = type_ref
                         .as_deref()
                         .is_some_and(|t| is_currency(t, &self.ctx.refs));
@@ -1358,6 +1360,13 @@ impl<'a> ExecEnv<'a> {
                 }
                 Stmt::Outcome { span } => {
                     self.log(span.line, "outcome", "outcome", "recorded".to_string(), "ok");
+                }
+                Stmt::Patch { binding, span, .. } => {
+                    self.log(span.line, "unsupported", binding, "patch statement outside browser runtime subset".to_string(), "error");
+                    return Err(RtErr::new(
+                        "unsupported",
+                        "PatchStatement is outside the browser live runtime subset",
+                    ));
                 }
                 Stmt::Other { kind, span } => {
                     self.log(span.line, "unsupported", kind, "statement outside browser runtime subset".to_string(), "error");
@@ -1573,12 +1582,15 @@ impl<'a> ExecEnv<'a> {
                 continue;
             };
             for uniq in &ent.uniques {
+                if uniq.where_expr.is_some() {
+                    continue;
+                }
                 for i in 0..rows.len() {
                     for j in (i + 1)..rows.len() {
-                        if uniq.iter().all(|col| rows[i].get(col) == rows[j].get(col)) {
+                        if uniq.fields.iter().all(|col| rows[i].get(col) == rows[j].get(col)) {
                             return Err(RtErr::new(
                                 "unique",
-                                format!("Unique constraint ({}) violated on {}", uniq.join(", "), ent.name),
+                                format!("Unique constraint ({}) violated on {}", uniq.fields.join(", "), ent.name),
                             ));
                         }
                     }

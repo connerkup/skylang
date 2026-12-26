@@ -19,14 +19,20 @@ impl Span {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DofSpec {
+    Bound(i64),
+    Open,
+}
+
 #[derive(Debug, Clone)]
 pub struct Program {
     pub fabrics: Vec<String>,
     pub imports: Vec<(String, Span)>,
     pub systems: Vec<System>,
-    /// Top-level `transition Name(from: A, to: B)` migrations (structure only; their
-    /// proof obligations are checked by the Python compiler, so each is also `unsupported`).
-    pub transitions: Vec<String>,
+    /// Top-level `transition Name(from: A, to: B)` migrations (proof obligations are
+    /// checked by the Python compiler, so each is also recorded as `unsupported`).
+    pub transitions: Vec<TransitionDecl>,
     /// Declarations the native subset recognised as present but does not model.
     /// The constructive prover refuses to pass a program with any of these (`LXE303`).
     pub unsupported: Vec<Unsupported>,
@@ -45,6 +51,7 @@ pub struct System {
     pub name: String,
     pub refines: Option<String>,
     pub dof: Option<i64>,
+    pub dof_open: bool,
     pub entities: Vec<Entity>,
     pub records: Vec<Record>,
     pub adts: Vec<Adt>,
@@ -62,9 +69,10 @@ pub struct System {
     pub contracts: Vec<Contract>,
     pub workflows: Vec<WorkflowDecl>,
     pub screens: Vec<ScreenDecl>,
-    pub views: Vec<String>,
-    pub fabrics: Vec<(String, String, Span)>,
-    pub forges: Vec<(String, String, Span)>,
+    pub views: Vec<ViewDecl>,
+    pub surfaces: Vec<SurfaceDecl>,
+    pub fabrics: Vec<FabricDecl>,
+    pub forges: Vec<ForgeJointDecl>,
     /// `fn` signatures declared in `forge` / `fabric` blocks, named `Module.fn`.
     pub functions: Vec<FnSig>,
     pub errors: Vec<ErrorDecl>,
@@ -72,7 +80,8 @@ pub struct System {
     pub caller_principal: Option<String>,
     pub retry_policies: Vec<RetryPolicyDecl>,
     pub crons: Vec<CronDecl>,
-    pub abstract_contracts: Vec<String>,
+    pub abstract_contracts: Vec<AbstractContractDecl>,
+    pub import_patches: Vec<ImportPatchDecl>,
     pub collapses: Vec<(String, String, Span)>,
     pub span: Span,
 }
@@ -310,6 +319,137 @@ pub struct FnSig {
     pub return_type: String,
     pub requires: Vec<Expr>,
     pub ensures: Vec<Expr>,
+    pub is_unbounded: bool,
+    pub is_effect: bool,
+}
+
+/// Foreign fabric declaration with runtime hardening options and signatures.
+#[derive(Debug, Clone)]
+pub struct FabricDecl {
+    pub name: String,
+    pub lang: String,
+    pub path: String,
+    pub timeout_ms: Option<i64>,
+    pub manifest_path: Option<String>,
+    pub pool_size: Option<i64>,
+    pub memory_mb: Option<i64>,
+    pub max_payload_kb: Option<i64>,
+    pub breaker_failures: Option<i64>,
+    pub breaker_cooldown_ms: Option<i64>,
+    pub functions: Vec<FnSig>,
+    pub span: Span,
+}
+
+/// Verified Forge joint declaration (`forge Name from "path" { ... }`).
+#[derive(Debug, Clone)]
+pub struct ForgeJointDecl {
+    pub name: String,
+    pub path: String,
+    pub functions: Vec<FnSig>,
+    pub span: Span,
+}
+
+/// Abstract contract specification template.
+#[derive(Debug, Clone)]
+pub struct AbstractContractDecl {
+    pub name: String,
+    pub params: Vec<Param>,
+    pub requires: Vec<Expr>,
+    pub ensures: Vec<Expr>,
+    pub dof_spec: Option<DofSpec>,
+    pub outcomes: Vec<String>,
+    pub span: Span,
+}
+
+/// Single fabric implementation inside a `patch { ... }` or `import patch` block.
+#[derive(Debug, Clone)]
+pub struct PatchFabric {
+    pub fabric: String,
+    pub code: Option<String>,
+    pub path: Option<String>,
+    pub span: Span,
+}
+
+/// Top-level-in-system `import patch Name { ... }` binding.
+#[derive(Debug, Clone)]
+pub struct ImportPatchDecl {
+    pub name: String,
+    pub patches: Vec<PatchFabric>,
+    pub span: Span,
+}
+
+/// Named property block inside a `view` (`input`, `action`, `onError`, `onOutcome`).
+#[derive(Debug, Clone)]
+pub struct ViewBlock {
+    pub name: String,
+    pub props: Vec<(String, Expr)>,
+    pub span: Span,
+}
+
+/// Legacy presentation `view Name binds Contract { ... }` declaration.
+#[derive(Debug, Clone)]
+pub struct ViewDecl {
+    pub name: String,
+    pub binds: String,
+    pub layout: Option<String>,
+    pub style: Option<String>,
+    pub inputs: Vec<ViewBlock>,
+    pub actions: Vec<ViewBlock>,
+    pub errors: Vec<ViewBlock>,
+    pub outcomes: Vec<ViewBlock>,
+    pub span: Span,
+}
+
+/// Foreign surface declaration (`surface Name: Media { ... }`).
+#[derive(Debug, Clone)]
+pub struct SurfaceDecl {
+    pub name: String,
+    pub media: String,
+    pub path: String,
+    pub mode: String,
+    pub authority: String,
+    pub props: Vec<(String, String)>,
+    pub span: Span,
+}
+
+/// Statement inside a top-level `transition` migration `onMigrate` block.
+#[derive(Debug, Clone)]
+pub enum MigrateStmt {
+    ForEach {
+        entity: String,
+        binding: String,
+        body: Vec<MigrateStmt>,
+        span: Span,
+    },
+    Assign {
+        target: String,
+        field: String,
+        op: String,
+        value: Expr,
+        span: Span,
+    },
+    Patch {
+        patches: Vec<PatchFabric>,
+        span: Span,
+    },
+}
+
+/// Top-level `transition Name(from: A, to: B) { onMigrate { ... } }`.
+#[derive(Debug, Clone)]
+pub struct TransitionDecl {
+    pub name: String,
+    pub from_system: String,
+    pub to_system: String,
+    pub body: Vec<MigrateStmt>,
+    pub span: Span,
+}
+
+/// Entity uniqueness constraint, optionally partial (`where <expr>`).
+#[derive(Debug, Clone)]
+pub struct UniqueConstraint {
+    pub fields: Vec<String>,
+    pub where_expr: Option<Expr>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone)]
@@ -317,7 +457,7 @@ pub struct Entity {
     pub name: String,
     pub fields: Vec<Field>,
     pub invariants: Vec<Invariant>,
-    pub uniques: Vec<Vec<String>>,
+    pub uniques: Vec<UniqueConstraint>,
     pub indexes: Vec<Vec<String>>,
     pub transitions: Vec<StateTransitions>,
     pub span: Span,
@@ -377,12 +517,13 @@ pub struct Relation {
     pub span: Span,
 }
 
-/// `def name(params) -> T: <body>`; the body is kept opaque (calls are unknown to E3).
+/// `def name(params) -> T: <body>`; the body is stored for R2 emitters and kept opaque to E3.
 #[derive(Debug, Clone)]
 pub struct Def {
     pub name: String,
     pub params: Vec<Param>,
     pub return_type: String,
+    pub body: Option<Expr>,
     pub span: Span,
 }
 
@@ -398,6 +539,7 @@ pub struct Invariant {
     pub name: String,
     pub expr: Expr,
     pub scope: Option<String>,
+    pub pairwise_vars: Option<(String, String)>,
     pub source: String,
     pub span: Span,
 }
@@ -426,11 +568,71 @@ pub struct Stitch {
 }
 
 #[derive(Debug, Clone)]
+pub struct SeamMatchArm {
+    pub pattern_kind: String, // "ctor" | "wildcard" | "bare"
+    pub name: Option<String>,
+    pub bindings: Vec<String>,
+    pub body: Vec<SeamStmt>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum SeamStmt {
+    Invoke {
+        contract: String,
+        args: Vec<(String, Expr)>,
+        span: Span,
+    },
+    While {
+        condition: Expr,
+        body: Vec<SeamStmt>,
+        span: Span,
+    },
+    If {
+        condition: Expr,
+        then_body: Vec<SeamStmt>,
+        else_body: Vec<SeamStmt>,
+        span: Span,
+    },
+    Match {
+        subject: Expr,
+        arms: Vec<SeamMatchArm>,
+        span: Span,
+    },
+    Assign {
+        target: String,
+        op: String,
+        value: Expr,
+        is_set: bool,
+        span: Span,
+    },
+    Ensure {
+        condition: Expr,
+        reject: String,
+        reject_is_ident: bool,
+        span: Span,
+    },
+    Let {
+        binding: String,
+        type_ref: Option<String>,
+        is_linear: bool,
+        value: Expr,
+        span: Span,
+    },
+}
+
+#[derive(Debug, Clone)]
 pub struct Seam {
     pub name: String,
     pub params: Vec<Param>,
     pub binds: Option<String>,
     pub guarantees: Vec<String>,
+    pub idempotency: Option<String>,
+    pub decreases: Option<String>,
+    pub waivers: Vec<String>,
+    pub body: Vec<SeamStmt>,
+    pub stitch_param: Option<String>,
+    pub on_stitch_body: Vec<SeamStmt>,
     pub has_on_stitch: bool,
     pub has_on_run: bool,
     pub span: Span,
@@ -456,6 +658,8 @@ pub struct Contract {
     pub params: Vec<Param>,
     pub guards: Vec<GuardCall>,
     pub guarantees: Vec<String>,
+    pub idempotency: Option<String>,
+    pub dof_spec: Option<DofSpec>,
     pub outcomes: Vec<String>,
     pub ensures: Vec<Expr>,
     pub body: Vec<Stmt>,
@@ -482,6 +686,7 @@ pub enum Stmt {
     Let {
         binding: String,
         type_ref: Option<String>,
+        is_linear: bool,
         value: Expr,
         source: String,
         span: Span,
@@ -564,6 +769,11 @@ pub enum Stmt {
     Outcome {
         span: Span,
     },
+    Patch {
+        binding: String,
+        patches: Vec<PatchFabric>,
+        span: Span,
+    },
     Other {
         kind: String,
         span: Span,
@@ -579,7 +789,8 @@ impl Stmt {
             | Self::Let { binding, .. }
             | Self::Construct { binding, .. }
             | Self::Where { binding, .. }
-            | Self::Aggregate { binding, .. } => Some(binding),
+            | Self::Aggregate { binding, .. }
+            | Self::Patch { binding, .. } => Some(binding),
             Self::Assign { target, .. } => match target {
                 Expr::Name(name) => Some(name),
                 Expr::Field(row, _) => match row.as_ref() {
@@ -591,6 +802,40 @@ impl Stmt {
             _ => None,
         }
     }
+}
+
+#[derive(Debug, Clone)]
+pub enum Pattern {
+    Constructor { name: String, args: Vec<Pattern> },
+    Var(String),
+    Wildcard,
+    IntLit(i128),
+    DecimalLit(String),
+    StrLit(String),
+}
+
+impl Pattern {
+    pub fn to_source(&self) -> String {
+        match self {
+            Pattern::Constructor { name, args } => {
+                let inner: Vec<String> = args.iter().map(Pattern::to_source).collect();
+                format!("{name}({})", inner.join(", "))
+            }
+            Pattern::Var(n) => n.clone(),
+            Pattern::Wildcard => "_".to_string(),
+            Pattern::IntLit(i) => i.to_string(),
+            Pattern::DecimalLit(d) => d.clone(),
+            Pattern::StrLit(s) => format!("{s:?}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MatchArm {
+    pub pattern: Pattern,
+    pub guard: Option<Expr>,
+    pub body: Expr,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone)]
@@ -626,6 +871,13 @@ pub enum Expr {
         collection: Box<Expr>,
         filter: Option<Box<Expr>>,
     },
+    Match {
+        expr: Box<Expr>,
+        arms: Vec<MatchArm>,
+    },
+    Patch {
+        patches: Vec<PatchFabric>,
+    },
 }
 
 impl Expr {
@@ -658,6 +910,27 @@ impl Expr {
                 Some(flt) => format!("{kind}({} for {var} in {} if {})", expr.to_source(), collection.to_source(), flt.to_source()),
                 None => format!("{kind}({} for {var} in {})", expr.to_source(), collection.to_source()),
             },
+            Expr::Match { expr, arms } => {
+                let rendered: Vec<String> = arms
+                    .iter()
+                    .map(|arm| match &arm.guard {
+                        Some(g) => format!("{} if {} => {}", arm.pattern.to_source(), g.to_source(), arm.body.to_source()),
+                        None => format!("{} => {}", arm.pattern.to_source(), arm.body.to_source()),
+                    })
+                    .collect();
+                format!("match {} {{ {} }}", expr.to_source(), rendered.join(", "))
+            }
+            Expr::Patch { patches } => {
+                let rendered: Vec<String> = patches
+                    .iter()
+                    .map(|p| match (&p.path, &p.code) {
+                        (Some(path), _) => format!("{} from {path:?}", p.fabric),
+                        (_, Some(code)) => format!("{} {code:?}", p.fabric),
+                        _ => p.fabric.clone(),
+                    })
+                    .collect();
+                format!("patch {{ {} }}", rendered.join(" "))
+            }
         }
     }
 }

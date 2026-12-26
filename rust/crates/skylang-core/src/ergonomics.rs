@@ -9,9 +9,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ast::{
-    ErrorDecl, Expr, GuardCall, GuardDecl, Param, Program, RetryPolicyDecl, ScreenDecl,
-    ScreenHandler, ScreenRejectCase, ScreenStmt, ScreenWhenBlock, ScreenWhenItem, Span, Stmt,
-    System, WorkflowStep,
+    ErrorDecl, Expr, GuardCall, GuardDecl, MatchArm, Param, Pattern, Program, RetryPolicyDecl,
+    ScreenDecl, ScreenHandler, ScreenRejectCase, ScreenStmt, ScreenWhenBlock, ScreenWhenItem,
+    SeamStmt, Span, Stmt, System, WorkflowStep,
 };
 
 #[derive(Debug, Clone)]
@@ -60,6 +60,24 @@ fn screen_stmts_have_ident_reject(stmts: &[ScreenStmt]) -> bool {
     })
 }
 
+fn seam_stmts_have_ident_reject(stmts: &[SeamStmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        SeamStmt::Ensure {
+            reject_is_ident, ..
+        } => *reject_is_ident,
+        SeamStmt::If {
+            then_body,
+            else_body,
+            ..
+        } => seam_stmts_have_ident_reject(then_body) || seam_stmts_have_ident_reject(else_body),
+        SeamStmt::While { body, .. } => seam_stmts_have_ident_reject(body),
+        SeamStmt::Match { arms, .. } => arms
+            .iter()
+            .any(|arm| seam_stmts_have_ident_reject(&arm.body)),
+        SeamStmt::Invoke { .. } | SeamStmt::Assign { .. } | SeamStmt::Let { .. } => false,
+    })
+}
+
 fn workflow_steps_have_policy(steps: &[WorkflowStep]) -> bool {
     steps.iter().any(|st| match st {
         WorkflowStep::Call { policy, .. } => policy.is_some(),
@@ -98,6 +116,10 @@ pub fn needs_ergonomics_desugar(program: &Program) -> bool {
                     || sc.handlers
                         .iter()
                         .any(|h| screen_stmts_have_ident_reject(&h.body))
+            })
+            || s.seams.iter().any(|sm| {
+                seam_stmts_have_ident_reject(&sm.body)
+                    || seam_stmts_have_ident_reject(&sm.on_stitch_body)
             })
     })
 }
@@ -174,6 +196,20 @@ fn resolve_errors_in_stmts(
     Ok(())
 }
 
+fn pattern_bindings(pattern: &Pattern, bound: &mut BTreeSet<String>) {
+    match pattern {
+        Pattern::Var(name) => {
+            bound.insert(name.clone());
+        }
+        Pattern::Constructor { args, .. } => {
+            for arg in args {
+                pattern_bindings(arg, bound);
+            }
+        }
+        Pattern::Wildcard | Pattern::IntLit(_) | Pattern::DecimalLit(_) | Pattern::StrLit(_) => {}
+    }
+}
+
 fn subst_expr(expr: &Expr, mapping: &BTreeMap<String, Expr>) -> Expr {
     match expr {
         Expr::Name(n) => mapping.get(n).cloned().unwrap_or_else(|| expr.clone()),
@@ -236,6 +272,27 @@ fn subst_expr(expr: &Expr, mapping: &BTreeMap<String, Expr>) -> Expr {
                 filter: filter.as_ref().map(|f| Box::new(subst_expr(f, &inner))),
             }
         }
+        Expr::Match { expr: subject, arms } => Expr::Match {
+            expr: Box::new(subst_expr(subject, mapping)),
+            arms: arms
+                .iter()
+                .map(|arm| {
+                    let mut bound = BTreeSet::new();
+                    pattern_bindings(&arm.pattern, &mut bound);
+                    let mut inner = mapping.clone();
+                    for name in bound {
+                        inner.remove(&name);
+                    }
+                    MatchArm {
+                        pattern: arm.pattern.clone(),
+                        guard: arm.guard.as_ref().map(|g| subst_expr(g, &inner)),
+                        body: subst_expr(&arm.body, &inner),
+                        span: arm.span,
+                    }
+                })
+                .collect(),
+        },
+        Expr::Patch { .. } => expr.clone(),
     }
 }
 
@@ -252,6 +309,7 @@ fn stmt_kind_name(stmt: &Stmt) -> &'static str {
         Stmt::Assign { .. } => "AssignmentStatement",
         Stmt::Outcome { .. } => "OutcomeStatement",
         Stmt::Return { .. } => "ReturnStatement",
+        Stmt::Patch { .. } => "PatchStatement",
         Stmt::Other { .. } => "OtherStatement",
         Stmt::Lookup { .. } => "LookupStatement",
         Stmt::Where { .. } => "WhereStatement",
@@ -272,7 +330,8 @@ fn validate_guard_body(stmts: &[Stmt], guard_name: &str) -> Result<(), Ergonomic
             | Stmt::Delete { span, .. }
             | Stmt::Emit { span, .. }
             | Stmt::Outcome { span }
-            | Stmt::Return { span, .. } => {
+            | Stmt::Return { span, .. }
+            | Stmt::Patch { span, .. } => {
                 return Err(ErgonomicsError::new(
                     "LXR006",
                     format!(
@@ -403,6 +462,7 @@ fn rename_guard_stmts(
             Stmt::Let {
                 binding,
                 type_ref,
+                is_linear,
                 value,
                 span,
                 ..
@@ -413,6 +473,7 @@ fn rename_guard_stmts(
                 out.push(Stmt::Let {
                     binding: fresh.clone(),
                     type_ref: type_ref.clone(),
+                    is_linear: *is_linear,
                     value: new_val,
                     source,
                     span: *span,
@@ -547,6 +608,7 @@ fn rename_guard_stmts(
                     | Stmt::Emit { span, .. }
                     | Stmt::Return { span, .. }
                     | Stmt::Outcome { span }
+                    | Stmt::Patch { span, .. }
                     | Stmt::Other { span, .. } => *span,
                     _ => Span::zero(),
                 };
@@ -917,6 +979,20 @@ fn expr_references_name(expr: &Expr, target: &str) -> bool {
                     && (expr_references_name(body_expr, target)
                         || filter.as_deref().is_some_and(|f| expr_references_name(f, target))))
         }
+        Expr::Match { expr: subject, arms } => {
+            if expr_references_name(subject, target) {
+                return true;
+            }
+            arms.iter().any(|arm| {
+                let mut bound = BTreeSet::new();
+                pattern_bindings(&arm.pattern, &mut bound);
+                if bound.contains(target) {
+                    return false;
+                }
+                arm.guard.as_ref().is_some_and(|g| expr_references_name(g, target))
+                    || expr_references_name(&arm.body, target)
+            })
+        }
         _ => false,
     }
 }
@@ -973,7 +1049,7 @@ fn stmts_reference_name(stmts: &[Stmt], target: &str) -> bool {
                     || decreases.iter().any(|d| expr_references_name(d, target))
                     || stmts_reference_name(body, target)
             }
-            Stmt::Save { .. } | Stmt::Outcome { .. } | Stmt::Other { .. } => false,
+            Stmt::Save { .. } | Stmt::Outcome { .. } | Stmt::Patch { .. } | Stmt::Other { .. } => false,
         };
         if hit {
             return true;
@@ -1606,6 +1682,45 @@ fn desugar_screen_when_and_reject_cases(
     Ok(())
 }
 
+fn resolve_errors_in_seam_stmts(
+    stmts: &mut [SeamStmt],
+    errors: &BTreeMap<String, ErrorDecl>,
+) -> Result<(), ErgonomicsError> {
+    for stmt in stmts.iter_mut() {
+        match stmt {
+            SeamStmt::Ensure {
+                reject,
+                reject_is_ident,
+                span,
+                ..
+            } => {
+                if *reject_is_ident {
+                    *reject = resolve_reject_code(reject, errors, *span)?;
+                    *reject_is_ident = false;
+                }
+            }
+            SeamStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                resolve_errors_in_seam_stmts(then_body, errors)?;
+                resolve_errors_in_seam_stmts(else_body, errors)?;
+            }
+            SeamStmt::While { body, .. } => {
+                resolve_errors_in_seam_stmts(body, errors)?;
+            }
+            SeamStmt::Match { arms, .. } => {
+                for arm in arms.iter_mut() {
+                    resolve_errors_in_seam_stmts(&mut arm.body, errors)?;
+                }
+            }
+            SeamStmt::Invoke { .. } | SeamStmt::Assign { .. } | SeamStmt::Let { .. } => {}
+        }
+    }
+    Ok(())
+}
+
 /// Apply all Loom ergonomics desugaring passes in place (idempotent).
 pub fn desugar_ergonomics(program: &mut Program) -> Result<(), ErgonomicsError> {
     if program.ergonomics_desugared {
@@ -1632,6 +1747,10 @@ pub fn desugar_ergonomics(program: &mut Program) -> Result<(), ErgonomicsError> 
             for block in &mut screen.when_blocks {
                 resolve_errors_in_when(block, &errors)?;
             }
+        }
+        for seam in &mut system.seams {
+            resolve_errors_in_seam_stmts(&mut seam.body, &errors)?;
+            resolve_errors_in_seam_stmts(&mut seam.on_stitch_body, &errors)?;
         }
         expand_system_guards(system)?;
         expand_retry_policies(system)?;
