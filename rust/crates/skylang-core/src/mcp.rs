@@ -242,6 +242,27 @@ fn tools_list() -> JsonValue {
             ],
             vec!["kind", "path"],
         ),
+        tool_def(
+            "skylang_check_ui",
+            "Audit TS/TSX/JS rendering code for UI membrane violations (LXU301 direct client import, LXU302 direct network call, LXU303 history mutation on routed screens).",
+            vec![
+                ("ui_path", prop("string", "Path to UI file or directory inside workspace.")),
+                ("build_dir", prop("string", "Optional build directory containing ui_ir.json.")),
+            ],
+            vec!["ui_path"],
+        ),
+        tool_def(
+            "skylang_fabric_new",
+            "Scaffold a polyglot fabric file (python, typescript, rust, or go) inside the workspace without overwriting existing files.",
+            vec![
+                ("name", prop("string", "Loom fabric identifier.")),
+                ("lang", prop("string", "Language: python, typescript, rust, or go.")),
+                ("fn", prop("string", "Function identifier (default: run).")),
+                ("effect", prop("boolean", "Mark fabric function as effectful for durable workflows.")),
+                ("dir", prop("string", "Optional project directory inside workspace (default: root).")),
+            ],
+            vec!["name", "lang"],
+        ),
     ];
     let mut out = BTreeMap::new();
     out.insert("tools".to_string(), JsonValue::Array(tools));
@@ -758,6 +779,49 @@ fn call_import(args: &JsonValue, workspace_root: Option<&Path>) -> JsonValue {
     tool_ok(report.to_json())
 }
 
+fn call_check_ui(args: &JsonValue, workspace_root: Option<&Path>) -> JsonValue {
+    let Some(raw_ui) = args.get("ui_path").and_then(JsonValue::as_str) else {
+        return tool_err("missing required string argument: ui_path".to_string());
+    };
+    let ui_p = match resolve_confined_path(raw_ui, workspace_root, true) {
+        Ok(p) => p,
+        Err(e) => return tool_err(e),
+    };
+    let bd = match args.get("build_dir").and_then(JsonValue::as_str) {
+        Some(raw_bd) => match resolve_confined_path(raw_bd, workspace_root, true) {
+            Ok(p) => Some(p),
+            Err(e) => return tool_err(e),
+        },
+        None => None,
+    };
+    match crate::ui_audit::native::check_ui(&ui_p, bd.as_deref(), &[]) {
+        Ok(rep) => tool_ok(rep.to_json()),
+        Err(e) => tool_err(e),
+    }
+}
+
+fn call_fabric_new(args: &JsonValue, workspace_root: Option<&Path>) -> JsonValue {
+    let Some(name) = args.get("name").and_then(JsonValue::as_str) else {
+        return tool_err("missing required string argument: name".to_string());
+    };
+    let Some(lang) = args.get("lang").and_then(JsonValue::as_str) else {
+        return tool_err("missing required string argument: lang".to_string());
+    };
+    let func = args.get("fn").and_then(JsonValue::as_str).unwrap_or("run");
+    let effect = args.get("effect").and_then(JsonValue::as_bool).unwrap_or(false);
+    let dir = match args.get("dir").and_then(JsonValue::as_str) {
+        Some(raw) => match resolve_confined_path(raw, workspace_root, true) {
+            Ok(p) => p,
+            Err(e) => return tool_err(e),
+        },
+        None => workspace_root.unwrap_or_else(|| Path::new(".")).to_path_buf(),
+    };
+    match crate::fabric_scaffold::native::scaffold_fabric(&dir, name, lang, func, effect) {
+        Ok(plan) => tool_ok(plan.to_json()),
+        Err(e) => tool_err(e),
+    }
+}
+
 fn rpc_ok(id: JsonValue, result: JsonValue) -> JsonValue {
     let mut m = BTreeMap::new();
     m.insert("jsonrpc".to_string(), JsonValue::Str("2.0".to_string()));
@@ -827,6 +891,8 @@ pub fn handle_mcp_request(
                 "skylang_world_diff" => call_world_diff(args, workspace_root),
                 "skylang_verify_cert" => call_verify_cert(args, workspace_root),
                 "skylang_import" => call_import(args, workspace_root),
+                "skylang_check_ui" => call_check_ui(args, workspace_root),
+                "skylang_fabric_new" => call_fabric_new(args, workspace_root),
                 other => tool_err(format!("unknown tool: {other}")),
             };
             Some(rpc_ok(id, result))

@@ -44,6 +44,10 @@ Commands:\n\
   diff-schema  Diff two .lx revisions or a lockfile against a revised system\n\
   worlds       Classify semantic WorldDiff across entities via optional Z3\n\
   collapse     Inspect (--plan) or collapse an open-DoF spec into a verified refinement\n\
+  check-ui     Audit TS/TSX/JS files for UI membrane violations (LXU301-LXU303)\n\
+  fabric       Manage polyglot fabrics (fabric new <name> --lang <python|typescript|rust|go>)\n\
+  merge        Semantic 3-way merge of .lx files via Z3\n\
+  git-merge-driver  Git custom merge driver for .lx files (base ours theirs)\n\
   init         Scaffold a starter SkyLang project (--template e3|loom-forge)\n\
   import       Import SQL, Prisma, Express, or full project dir into .lx + lift plan\n\
   doctor       Check skylang, E3 kernel, and optional Z3/Node/PostgreSQL tools\n\
@@ -1771,6 +1775,198 @@ fn cmd_import(args: &[String]) -> i32 {
     0
 }
 
+fn cmd_check_ui(args: &[String]) -> i32 {
+    let mut ui_path: Option<PathBuf> = None;
+    let mut build_dir: Option<PathBuf> = None;
+    let mut allow_files: Vec<PathBuf> = Vec::new();
+    let mut json_out = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => json_out = true,
+            "--build-dir" => {
+                i += 1;
+                if i < args.len() {
+                    build_dir = Some(PathBuf::from(&args[i]));
+                }
+            }
+            "--allow" => {
+                i += 1;
+                if i < args.len() {
+                    allow_files.push(PathBuf::from(&args[i]));
+                }
+            }
+            s if !s.starts_with('-') => ui_path = Some(PathBuf::from(s)),
+            _ => {}
+        }
+        i += 1;
+    }
+    let Some(target) = ui_path else {
+        eprintln!("Usage: skylang check-ui <ui_path> [--build-dir <dir>] [--allow <file>...] [--json]");
+        return 2;
+    };
+    match crate::ui_audit::native::check_ui(&target, build_dir.as_deref(), &allow_files) {
+        Ok(rep) => {
+            if json_out {
+                println!("{}", to_canonical_json(&rep.to_json()));
+            } else if rep.ok {
+                println!("check-ui: ok ({} files checked)", rep.checked_files.len());
+            } else {
+                for v in &rep.violations {
+                    println!("{}:{}:{}: {} ({})", v.file, v.line, v.code, v.message, v.hint);
+                }
+            }
+            if rep.ok { 0 } else { 1 }
+        }
+        Err(e) => {
+            if json_out {
+                let mut m = BTreeMap::new();
+                m.insert("ok".to_string(), JsonValue::Bool(false));
+                m.insert("error".to_string(), JsonValue::Str(e));
+                println!("{}", to_canonical_json(&JsonValue::Object(m)));
+            } else {
+                eprintln!("check-ui error: {e}");
+            }
+            2
+        }
+    }
+}
+
+fn cmd_fabric(args: &[String]) -> i32 {
+    if args.first().map(String::as_str) != Some("new") {
+        eprintln!("Usage: skylang fabric new <name> --lang <python|typescript|rust|go> [--fn <fn>] [--effect] [--dir <dir>] [--json]");
+        return 2;
+    }
+    let mut name: Option<String> = None;
+    let mut lang: Option<String> = None;
+    let mut func = "run".to_string();
+    let mut effect = false;
+    let mut dir = PathBuf::from(".");
+    let mut json_out = false;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--effect" => effect = true,
+            "--json" => json_out = true,
+            "--lang" => {
+                i += 1;
+                if i < args.len() {
+                    lang = Some(args[i].clone());
+                }
+            }
+            "--fn" => {
+                i += 1;
+                if i < args.len() {
+                    func = args[i].clone();
+                }
+            }
+            "--dir" => {
+                i += 1;
+                if i < args.len() {
+                    dir = PathBuf::from(&args[i]);
+                }
+            }
+            s if !s.starts_with('-') => name = Some(s.to_string()),
+            _ => {}
+        }
+        i += 1;
+    }
+    let (Some(name), Some(lang)) = (name, lang) else {
+        eprintln!("Usage: skylang fabric new <name> --lang <python|typescript|rust|go> [--fn <fn>] [--effect] [--dir <dir>] [--json]");
+        return 2;
+    };
+    match crate::fabric_scaffold::native::scaffold_fabric(&dir, &name, &lang, &func, effect) {
+        Ok(plan) => {
+            if json_out {
+                println!("{}", to_canonical_json(&plan.to_json()));
+            } else {
+                for f in plan.files.keys() {
+                    println!("created {f}");
+                }
+                println!("\n{}", plan.lx_snippet);
+                if let Some(ref ws) = plan.workflow_snippet {
+                    println!("\n{ws}");
+                }
+            }
+            0
+        }
+        Err(e) => {
+            if json_out {
+                let mut m = BTreeMap::new();
+                m.insert("ok".to_string(), JsonValue::Bool(false));
+                m.insert("error".to_string(), JsonValue::Str(e));
+                println!("{}", to_canonical_json(&JsonValue::Object(m)));
+            } else {
+                eprintln!("fabric new error: {e}");
+            }
+            2
+        }
+    }
+}
+
+fn cmd_merge(args: &[String], write_ours: bool) -> i32 {
+    let mut paths: Vec<String> = Vec::new();
+    let mut json_out = false;
+    for a in args {
+        if a == "--json" {
+            json_out = true;
+        } else if !a.starts_with('-') {
+            paths.push(a.clone());
+        }
+    }
+    if paths.len() != 3 {
+        let cmd = if write_ours { "git-merge-driver" } else { "merge" };
+        eprintln!("Usage: skylang {cmd} <base.lx> <ours.lx> <theirs.lx>{}", if write_ours { "" } else { " [--json]" });
+        return 2;
+    }
+    let (base, ours, theirs) = (
+        match load_single_file(&paths[0]) {
+            Ok(p) => p,
+            Err(e) => { eprintln!("merge error: {}", e.message); return 2; }
+        },
+        match load_single_file(&paths[1]) {
+            Ok(p) => p,
+            Err(e) => { eprintln!("merge error: {}", e.message); return 2; }
+        },
+        match load_single_file(&paths[2]) {
+            Ok(p) => p,
+            Err(e) => { eprintln!("merge error: {}", e.message); return 2; }
+        },
+    );
+    match crate::merge::native::merge_programs_z3(&base, &ours, &theirs, 5000) {
+        Ok(rep) => {
+            if write_ours && rep.is_ok() {
+                if let Some(ref merged) = rep.merged_lx {
+                    if let Err(e) = fs::write(&paths[1], merged) {
+                        eprintln!("failed to write {}: {e}", paths[1]);
+                        return 2;
+                    }
+                }
+            }
+            if json_out {
+                println!("{}", to_canonical_json(&rep.to_json()));
+            } else {
+                println!("merge verdict: {} ({} entities)", rep.verdict, rep.entities.len());
+                for e in &rep.entities {
+                    println!("  {}: {} (ours={}, theirs={})", e.entity, e.verdict, e.relation_ours, e.relation_theirs);
+                }
+            }
+            if rep.is_ok() { 0 } else { 1 }
+        }
+        Err(e) => {
+            if json_out {
+                let mut m = BTreeMap::new();
+                m.insert("ok".to_string(), JsonValue::Bool(false));
+                m.insert("error".to_string(), JsonValue::Str(e));
+                println!("{}", to_canonical_json(&JsonValue::Object(m)));
+            } else {
+                eprintln!("merge error: {e}");
+            }
+            2
+        }
+    }
+}
+
 /// Dispatch the unified native SkyLang CLI.
 pub fn run_cli(args: &[String]) -> i32 {
     if args.is_empty() {
@@ -1799,6 +1995,10 @@ pub fn run_cli(args: &[String]) -> i32 {
         "migrate" => cmd_migrate(&args[1..]),
         "worlds" => cmd_worlds(&args[1..]),
         "collapse" => cmd_collapse(&args[1..]),
+        "check-ui" => cmd_check_ui(&args[1..]),
+        "fabric" => cmd_fabric(&args[1..]),
+        "merge" => cmd_merge(&args[1..], false),
+        "git-merge-driver" => cmd_merge(&args[1..], true),
         "init" => cmd_init(&args[1..]),
         "import" => cmd_import(&args[1..]),
         "doctor" => cmd_doctor(&args[1..]),
