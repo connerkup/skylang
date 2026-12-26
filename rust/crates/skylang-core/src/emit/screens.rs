@@ -2203,6 +2203,272 @@ pub fn emit_screen_files(system: &System) -> Result<BTreeMap<String, String>, Sc
     Ok(files)
 }
 
+fn ui_ir_type_str(value: &ScreenValue) -> String {
+    if value.type_name == "Enum" || value.type_name == "Optional<Enum>" {
+        let enum_s = format!("Enum({})", value.type_args.join(","));
+        if value.type_name == "Enum" {
+            enum_s
+        } else {
+            format!("Optional<{enum_s}>")
+        }
+    } else {
+        value.type_name.clone()
+    }
+}
+
+fn ui_ir_value_json(v: &ScreenValue, expr_key: &str) -> skylang_e3::json::JsonValue {
+    use skylang_e3::json::JsonValue;
+    let mut m = BTreeMap::new();
+    m.insert("name".to_string(), JsonValue::Str(v.name.clone()));
+    m.insert("type".to_string(), JsonValue::Str(ui_ir_type_str(v)));
+    m.insert(expr_key.to_string(), JsonValue::Str(v.expression.to_source()));
+    if v.scoped {
+        m.insert("scoped".to_string(), JsonValue::Bool(true));
+    }
+    if let Some((ref ent, ref fld)) = v.mirrors {
+        let mut mm = BTreeMap::new();
+        mm.insert("entity".to_string(), JsonValue::Str(ent.clone()));
+        mm.insert("field".to_string(), JsonValue::Str(fld.clone()));
+        m.insert("mirrors".to_string(), JsonValue::Object(mm));
+    }
+    JsonValue::Object(m)
+}
+
+fn ui_ir_body_json(
+    stmts: &[ScreenStmt],
+    sends: &mut BTreeSet<String>,
+) -> skylang_e3::json::JsonValue {
+    use skylang_e3::json::JsonValue;
+    let mut out = Vec::new();
+    for st in stmts {
+        let mut m = BTreeMap::new();
+        match st {
+            ScreenStmt::Assign { target, value, .. } => {
+                m.insert("kind".to_string(), JsonValue::Str("assign".to_string()));
+                m.insert("target".to_string(), JsonValue::Str(target.clone()));
+                m.insert("value".to_string(), JsonValue::Str(value.to_source()));
+            }
+            ScreenStmt::If {
+                condition,
+                then_body,
+                else_body,
+                ..
+            } => {
+                m.insert("kind".to_string(), JsonValue::Str("if".to_string()));
+                m.insert(
+                    "condition".to_string(),
+                    JsonValue::Str(condition.to_source()),
+                );
+                m.insert("then".to_string(), ui_ir_body_json(then_body, sends));
+                m.insert("else".to_string(), ui_ir_body_json(else_body, sends));
+            }
+            ScreenStmt::Ensure {
+                condition, reject, ..
+            } => {
+                m.insert("kind".to_string(), JsonValue::Str("ensure".to_string()));
+                m.insert(
+                    "condition".to_string(),
+                    JsonValue::Str(condition.to_source()),
+                );
+                m.insert("reject".to_string(), JsonValue::Str(reject.clone()));
+            }
+            ScreenStmt::Send { target, args, .. } => {
+                sends.insert(target.clone());
+                m.insert("kind".to_string(), JsonValue::Str("send".to_string()));
+                m.insert("target".to_string(), JsonValue::Str(target.clone()));
+                let mut am = BTreeMap::new();
+                for (k, expr) in args {
+                    am.insert(k.clone(), JsonValue::Str(expr.to_source()));
+                }
+                m.insert("args".to_string(), JsonValue::Object(am));
+            }
+        }
+        out.push(JsonValue::Object(m));
+    }
+    JsonValue::Array(out)
+}
+
+fn pretty_json(val: &skylang_e3::json::JsonValue, indent: usize, out: &mut String) {
+    use skylang_e3::json::JsonValue;
+    match val {
+        JsonValue::Null => out.push_str("null"),
+        JsonValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        JsonValue::Int(i) => out.push_str(&i.to_string()),
+        JsonValue::Float(f) => out.push_str(&f.to_string()),
+        JsonValue::Str(s) => out.push_str(&json_quote(s)),
+        JsonValue::Array(items) => {
+            if items.is_empty() {
+                out.push_str("[]");
+                return;
+            }
+            out.push_str("[\n");
+            let pad = " ".repeat(indent + 2);
+            let close_pad = " ".repeat(indent);
+            for (i, item) in items.iter().enumerate() {
+                out.push_str(&pad);
+                pretty_json(item, indent + 2, out);
+                if i + 1 < items.len() {
+                    out.push(',');
+                }
+                out.push('\n');
+            }
+            out.push_str(&close_pad);
+            out.push(']');
+        }
+        JsonValue::Object(map) => {
+            if map.is_empty() {
+                out.push_str("{}");
+                return;
+            }
+            out.push_str("{\n");
+            let pad = " ".repeat(indent + 2);
+            let close_pad = " ".repeat(indent);
+            for (i, (k, v)) in map.iter().enumerate() {
+                out.push_str(&pad);
+                out.push_str(&json_quote(k));
+                out.push_str(": ");
+                pretty_json(v, indent + 2, out);
+                if i + 1 < map.len() {
+                    out.push(',');
+                }
+                out.push('\n');
+            }
+            out.push_str(&close_pad);
+            out.push('}');
+        }
+    }
+}
+
+/// Emit canonical `ui_ir.json` (`skylang.ui_ir.v0.1`) for all screens in `program`.
+pub fn emit_ui_ir_json(program: &crate::ast::Program) -> Option<String> {
+    use skylang_e3::json::JsonValue;
+    let mut systems_sorted: Vec<&System> = program.systems.iter().collect();
+    systems_sorted.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut screen_entries = Vec::new();
+    for sys in systems_sorted {
+        let mut screens_sorted: Vec<&ScreenDecl> = sys.screens.iter().collect();
+        screens_sorted.sort_by(|a, b| a.name.cmp(&b.name));
+        for screen in screens_sorted {
+            let mut sends = BTreeSet::new();
+            let mut handlers_sorted: Vec<&ScreenHandler> = screen.handlers.iter().collect();
+            handlers_sorted.sort_by(|a, b| (&a.kind, &a.name).cmp(&(&b.kind, &b.name)));
+            let handlers_json: Vec<JsonValue> = handlers_sorted
+                .into_iter()
+                .map(|h| {
+                    let mut hm = BTreeMap::new();
+                    hm.insert("kind".to_string(), JsonValue::Str(h.kind.clone()));
+                    hm.insert("name".to_string(), JsonValue::Str(h.name.clone()));
+                    hm.insert(
+                        "params".to_string(),
+                        JsonValue::Array(
+                            h.params.iter().map(|p| JsonValue::Str(p.clone())).collect(),
+                        ),
+                    );
+                    hm.insert("body".to_string(), ui_ir_body_json(&h.body, &mut sends));
+                    JsonValue::Object(hm)
+                })
+                .collect();
+            let route_json = if let Some(rt) = screen.routes.first() {
+                let mut arms_m = BTreeMap::new();
+                for (k, v) in &rt.arms {
+                    arms_m.insert(k.clone(), JsonValue::Str(v.clone()));
+                }
+                let mut rm = BTreeMap::new();
+                rm.insert("field".to_string(), JsonValue::Str(rt.field.clone()));
+                rm.insert("arms".to_string(), JsonValue::Object(arms_m));
+                JsonValue::Object(rm)
+            } else {
+                JsonValue::Null
+            };
+            let mut entry = BTreeMap::new();
+            entry.insert("system".to_string(), JsonValue::Str(sys.name.clone()));
+            entry.insert("name".to_string(), JsonValue::Str(screen.name.clone()));
+            entry.insert("stitch".to_string(), JsonValue::Str(screen.stitch.clone()));
+            entry.insert(
+                "state".to_string(),
+                JsonValue::Array(
+                    screen
+                        .state
+                        .iter()
+                        .map(|v| ui_ir_value_json(v, "init"))
+                        .collect(),
+                ),
+            );
+            entry.insert(
+                "derives".to_string(),
+                JsonValue::Array(
+                    screen
+                        .derives
+                        .iter()
+                        .map(|v| ui_ir_value_json(v, "expression"))
+                        .collect(),
+                ),
+            );
+            entry.insert(
+                "invariants".to_string(),
+                JsonValue::Array(
+                    screen
+                        .invariants
+                        .iter()
+                        .map(|inv| {
+                            let mut im = BTreeMap::new();
+                            im.insert("name".to_string(), JsonValue::Str(inv.name.clone()));
+                            im.insert(
+                                "expression".to_string(),
+                                JsonValue::Str(inv.expr.to_source()),
+                            );
+                            JsonValue::Object(im)
+                        })
+                        .collect(),
+                ),
+            );
+            entry.insert("route".to_string(), route_json);
+            entry.insert("handlers".to_string(), JsonValue::Array(handlers_json));
+            entry.insert(
+                "sends".to_string(),
+                JsonValue::Array(sends.into_iter().map(JsonValue::Str).collect()),
+            );
+            if let Some(sc) = screen.scopes.first() {
+                entry.insert("scope".to_string(), JsonValue::Str(sc.field.clone()));
+            }
+            if !screen.collections.is_empty() {
+                entry.insert(
+                    "collections".to_string(),
+                    JsonValue::Array(
+                        screen
+                            .collections
+                            .iter()
+                            .map(|c| {
+                                let mut cm = BTreeMap::new();
+                                cm.insert("name".to_string(), JsonValue::Str(c.name.clone()));
+                                cm.insert(
+                                    "item_type".to_string(),
+                                    JsonValue::Str(c.item_type.clone()),
+                                );
+                                JsonValue::Object(cm)
+                            })
+                            .collect(),
+                    ),
+                );
+            }
+            screen_entries.push(JsonValue::Object(entry));
+        }
+    }
+    if screen_entries.is_empty() {
+        return None;
+    }
+    let mut top = BTreeMap::new();
+    top.insert(
+        "schema".to_string(),
+        JsonValue::Str("skylang.ui_ir.v0.1".to_string()),
+    );
+    top.insert("screens".to_string(), JsonValue::Array(screen_entries));
+    let mut rendered = String::new();
+    pretty_json(&JsonValue::Object(top), 0, &mut rendered);
+    rendered.push('\n');
+    Some(rendered)
+}
+
 const EXPRESSION_HELPERS: &str = r#"
 function unwrapOptional<T>(value: T | null | undefined): T {
   if (value == null) throw new Error("OPTIONAL_UNWRAP");
