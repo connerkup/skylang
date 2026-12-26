@@ -48,6 +48,7 @@ Commands:\n\
   fabric       Manage polyglot fabrics (fabric new <name> --lang <python|typescript|rust|go>)\n\
   merge        Semantic 3-way merge of .lx files via Z3\n\
   git-merge-driver  Git custom merge driver for .lx files (base ours theirs)\n\
+  studio       Launch zero-Python local SkyLang Studio HTTP + SSE workbench\n\
   init         Scaffold a starter SkyLang project (--template e3|loom-forge)\n\
   import       Import SQL, Prisma, Express, or full project dir into .lx + lift plan\n\
   doctor       Check skylang, E3 kernel, and optional Z3/Node/PostgreSQL tools\n\
@@ -1977,6 +1978,44 @@ fn cmd_merge(args: &[String], write_ours: bool) -> i32 {
     }
 }
 
+fn cmd_studio(args: &[String]) -> i32 {
+    let mut target: Option<PathBuf> = None;
+    let mut host = "127.0.0.1".to_string();
+    let mut port: u16 = 4173;
+    let mut dist: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--host" => {
+                i += 1;
+                if i < args.len() {
+                    host = args[i].clone();
+                }
+            }
+            "--port" => {
+                i += 1;
+                if i < args.len() {
+                    port = args[i].parse().unwrap_or(4173);
+                }
+            }
+            "--dist" => {
+                i += 1;
+                if i < args.len() {
+                    dist = Some(PathBuf::from(&args[i]));
+                }
+            }
+            s if !s.starts_with('-') => target = Some(PathBuf::from(s)),
+            _ => {}
+        }
+        i += 1;
+    }
+    let Some(t) = target else {
+        eprintln!("Usage: skylang studio <project_dir|file.lx> [--host 127.0.0.1] [--port 4173] [--dist <dir>]");
+        return 2;
+    };
+    crate::studio::serve_studio(&t, &host, port, dist.as_deref())
+}
+
 /// Dispatch the unified native SkyLang CLI.
 pub fn run_cli(args: &[String]) -> i32 {
     if args.is_empty() {
@@ -2009,6 +2048,7 @@ pub fn run_cli(args: &[String]) -> i32 {
         "fabric" => cmd_fabric(&args[1..]),
         "merge" => cmd_merge(&args[1..], false),
         "git-merge-driver" => cmd_merge(&args[1..], true),
+        "studio" => cmd_studio(&args[1..]),
         "init" => cmd_init(&args[1..]),
         "import" => cmd_import(&args[1..]),
         "doctor" => cmd_doctor(&args[1..]),

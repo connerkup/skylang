@@ -1,0 +1,26 @@
+{
+  "data-lx-state": [
+    "activeScenario",
+    "sseConnected",
+    "busy",
+    "bannerError"
+  ],
+  "data-lx-derive": [
+    "hasError"
+  ],
+  "data-lx-action": {
+    "SelectScenario": [
+      "scenarioId"
+    ],
+    "SetSseConnected": [
+      "connected"
+    ],
+    "SetBusy": [
+      "isBusy"
+    ],
+    "SetBannerError": [
+      "msg"
+    ],
+    "ClearBannerError": []
+  }
+}

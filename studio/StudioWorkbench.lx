@@ -1,0 +1,59 @@
+system StudioWorkbench {
+  entity WorkspaceSession {
+    id: UUID
+    activeScenario: String
+    editsCount: Quantity
+    migsCount: Quantity
+    status: Enum(Loading, Ready, Busy, Error)
+    invariant nonneg_edits: editsCount >= 0
+    invariant nonneg_migs: migsCount >= 0
+  }
+  store Db: Relational<WorkspaceSession>
+  contract RecordSave(sessionId: UUID) {
+    guarantee: Atomic
+    onExecute {
+      s = Db.get(WorkspaceSession, sessionId) else reject("NO_SESSION")
+      ensure s.editsCount <= 1000000 else reject("EDIT_CAP")
+      s.editsCount = s.editsCount + 1
+      Db.save(s)
+    }
+  }
+  contract RecordMigration(sessionId: UUID) {
+    guarantee: Atomic
+    onExecute {
+      s = Db.get(WorkspaceSession, sessionId) else reject("NO_SESSION")
+      ensure s.migsCount <= 1000000 else reject("MIG_CAP")
+      s.migsCount = s.migsCount + 1
+      Db.save(s)
+    }
+  }
+  stitch WorkbenchStitch {
+    SelectScenario(scenarioId: String)
+    SetSseConnected(connected: Bool)
+    SetBusy(isBusy: Bool)
+    SetBannerError(msg: Optional<String>)
+    ClearBannerError()
+  }
+  screen WorkbenchScreen via WorkbenchStitch {
+    state activeScenario: String = "01_baseline"
+    state sseConnected: Bool = false
+    state busy: Bool = false
+    state bannerError: Optional<String> = none
+    derive hasError: Bool = bannerError.isSome
+    on SelectScenario(scenarioId) {
+      activeScenario = scenarioId
+    }
+    on SetSseConnected(connected) {
+      sseConnected = connected
+    }
+    on SetBusy(isBusy) {
+      busy = isBusy
+    }
+    on SetBannerError(msg) {
+      bannerError = msg
+    }
+    on ClearBannerError() {
+      bannerError = none
+    }
+  }
+}
