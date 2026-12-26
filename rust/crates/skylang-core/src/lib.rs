@@ -1432,5 +1432,175 @@ transition Upgrade(from: BillingV1, to: BillingV2) {
         assert!(oa.contains("\"NO_ACCT\""), "{oa}");
         assert!(oa.contains("\"BAD_AMT\""), "{oa}");
     }
+
+    #[test]
+    fn r2b_emit_screens_diagnostics_and_optional_enum_type_args() {
+        let src = r##"
+system UiApp {
+  entity Order {
+    id: UUID
+    status: Enum(Open, Closed)
+    budget: Currency(USD)
+  }
+  store Db: Relational<Order>
+  contract Submit(orderId: UUID) {
+    guarantee: Atomic
+    onExecute {
+      o = Db.get(Order, orderId) else reject("NF")
+      Db.save(o)
+    }
+  }
+  stitch Console {
+    SelectTab(tab: Enum(List, Detail))
+    RunSubmit(oid: UUID)
+  }
+  screen OrderScreen via Console {
+    state tab: Enum(List, Detail) = List
+    state noteStatus: Optional<Enum(Open, Closed)> = none
+    state cap: Optional<Currency(USD)> = none
+    state activeId: Optional<UUID> = none
+    state mirroredStatus: Enum(Open, Closed) = Open mirrors Order.status
+    derive isDetail: Bool = tab == Detail
+    invariant validTab: tab == List || tab == Detail
+    route tab {
+      List => "#/list"
+      Detail => "#/detail"
+    }
+    on SelectTab(next) {
+      tab = next
+    }
+    on navigate(target) {
+      tab = target
+    }
+    on RunSubmit(oid) {
+      activeId = some(oid)
+      send Submit(orderId: oid)
+    }
+    on accept Submit(res) {
+      tab = Detail
+    }
+    on reject Submit(code) {
+      ensure code != "" else reject("BAD")
+    }
+  }
+}
+"##;
+        let mut prog = parse_source(src).expect("parse");
+        crate::ergonomics::desugar_ergonomics(&mut prog).expect("desugar");
+        let scr = &prog.systems[0].screens[0];
+        assert_eq!(scr.state[1].type_args, vec!["Open", "Closed"]);
+        assert_eq!(scr.state[2].type_args, vec!["USD"]);
+
+        let files = crate::emit::screens::emit_screen_files(&prog.systems[0]).expect("emit screens");
+        assert!(files.contains_key("screens/OrderScreen.ts"));
+        assert!(files.contains_key("screens/OrderScreen.hooks.json"));
+        assert!(files.contains_key("screens/react.ts"));
+        assert!(files.contains_key("screens/index.ts"));
+        let ts = &files["screens/OrderScreen.ts"];
+        assert!(ts.contains("\"Open\" | \"Closed\" | null"), "{ts}");
+        assert!(ts.contains("target: \"Submit\""), "{ts}");
+
+        // Negative: LXU101 unknown stitch
+        let bad_stitch = src.replace("via Console", "via Missing");
+        let p_err = crate::emit::screens::emit_screen_files(
+            &parse_source(&bad_stitch).expect("parse").systems[0],
+        )
+        .expect_err("expected LXU101");
+        assert_eq!(p_err.code, "LXU101");
+
+        // Negative: LXU102 unknown stitch item handler
+        let bad_item = src.replace("on SelectTab(next)", "on Ghost(next)");
+        let p_err = crate::emit::screens::emit_screen_files(
+            &parse_source(&bad_item).expect("parse").systems[0],
+        )
+        .expect_err("expected LXU102");
+        assert_eq!(p_err.code, "LXU102");
+
+        // Negative: LXU103 missing reject handler
+        let bad_rej = src.replace("on reject Submit(code) {\n      ensure code != \"\" else reject(\"BAD\")\n    }", "");
+        let p_err = crate::emit::screens::emit_screen_files(
+            &parse_source(&bad_rej).expect("parse").systems[0],
+        )
+        .expect_err("expected LXU103");
+        assert_eq!(p_err.code, "LXU103");
+
+        // Negative: LXU104 forbidden Db call inside screen expr
+        let bad_db = src.replace("derive isDetail: Bool = tab == Detail", "derive isDetail: Bool = Db.count(Order) == 0");
+        let p_err = crate::emit::screens::emit_screen_files(
+            &parse_source(&bad_db).expect("parse").systems[0],
+        )
+        .expect_err("expected LXU104");
+        assert_eq!(p_err.code, "LXU104");
+
+        // Negative: LXU106 mirror type mismatch
+        let bad_mirror = src.replace("mirrors Order.status", "mirrors Order.budget");
+        let p_err = crate::emit::screens::emit_screen_files(
+            &parse_source(&bad_mirror).expect("parse").systems[0],
+        )
+        .expect_err("expected LXU106");
+        assert_eq!(p_err.code, "LXU106");
+    }
+
+    #[test]
+    fn r2b_diff_systems_additive_and_narrowing_fail_closed() {
+        let old_src = r#"
+system App {
+  entity Order {
+    id: UUID
+    status: Enum(Open, Closed)
+    note: String
+  }
+}
+"#;
+        let additive_src = r#"
+system App {
+  entity Order {
+    id: UUID
+    status: Enum(Open, Closed, Archived)
+    note: Text
+    memo: Optional<String>
+    index(status)
+  }
+  entity Tag {
+    id: UUID
+    label: String
+  }
+}
+"#;
+        let old_p = parse_source(old_src).expect("old");
+        let add_p = parse_source(additive_src).expect("add");
+        let rep = crate::emit::migrate::diff_systems_for_migration(
+            &old_p.systems[0],
+            &add_p.systems[0],
+            3,
+        )
+        .expect("diff");
+        assert!(rep.migration_safe, "{:?}", rep.migration_diagnostics);
+        assert_eq!(rep.migration_name, "0004_schema_evolution.sql");
+        assert!(rep.migration_sql.starts_with("BEGIN;"));
+        assert!(rep.migration_sql.contains("ALTER TABLE orders ADD COLUMN IF NOT EXISTS memo VARCHAR(255);"));
+        assert!(rep.migration_sql.contains("ALTER TABLE orders ALTER COLUMN note TYPE TEXT;"));
+        assert!(rep.migration_sql.contains("CREATE TABLE tags ("));
+        assert!(rep.migration_sql.contains("CREATE INDEX IF NOT EXISTS idx_orders_status ON orders (status);"));
+
+        let narrow_src = r#"
+system App {
+  entity Order {
+    id: UUID
+    status: Enum(Open)
+    note: String
+  }
+}
+"#;
+        let nar_p = parse_source(narrow_src).expect("narrow");
+        let nrep = crate::emit::migrate::diff_systems_for_migration(
+            &old_p.systems[0],
+            &nar_p.systems[0],
+            3,
+        )
+        .expect("diff narrow");
+        assert!(!nrep.migration_safe);
+        assert_eq!(nrep.migration_diagnostics[0].code, "LXM001");
+    }
 }
 

@@ -1081,6 +1081,7 @@ fn inject_caller_param(
     params.push(Param {
         name: "caller".to_string(),
         type_name: principal_type.to_string(),
+        type_args: Vec::new(),
     });
     Ok(())
 }

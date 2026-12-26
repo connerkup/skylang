@@ -13,7 +13,7 @@ use super::{
     unwrap_map, unwrap_optional, unwrap_ref,
 };
 
-fn strip_outer_parens(s: &str) -> &str {
+pub(crate) fn strip_outer_parens(s: &str) -> &str {
     if let Some(inner) = s.strip_prefix('(').and_then(|x| x.strip_suffix(')')) {
         inner
     } else {
@@ -21,7 +21,7 @@ fn strip_outer_parens(s: &str) -> &str {
     }
 }
 
-fn sql_type<'a>(
+pub(crate) fn sql_type<'a>(
     type_name: &'a str,
     record_names: &BTreeSet<String>,
     refinements: &'a BTreeMap<String, Refinement>,
@@ -246,7 +246,7 @@ pub fn sql_expr(
     }
 }
 
-fn entity_enum_values(entity: &Entity) -> BTreeSet<String> {
+pub(crate) fn entity_enum_values(entity: &Entity) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for f in &entity.fields {
         let (head, args) = split_type_head_and_args(&f.type_name);
@@ -336,7 +336,7 @@ fn checks(
     Ok(out)
 }
 
-fn fk_clause(field_type: &str) -> String {
+pub(crate) fn fk_clause(field_type: &str) -> String {
     let inner = unwrap_optional(field_type).unwrap_or(field_type);
     if let Some(target) = unwrap_ref(inner) {
         format!(" REFERENCES {}(id)", table_name(target))
@@ -593,7 +593,7 @@ fn sql_migrate_expr(
     }
 }
 
-fn rendered_invariant(inv: &Invariant, enum_values: &BTreeSet<String>) -> Result<String, String> {
+pub(crate) fn rendered_invariant(inv: &Invariant, enum_values: &BTreeSet<String>) -> Result<String, String> {
     let rendered = sql_expr(&inv.expr, enum_values, false)?;
     Ok(strip_outer_parens(&rendered).to_string())
 }
