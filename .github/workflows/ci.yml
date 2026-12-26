@@ -49,7 +49,7 @@ jobs:
           npm --prefix academy ci
           npm --prefix academy run typecheck
           npm --prefix academy run build
-          pytest -v tests/test_v11_rust_e3_verifier.py tests/test_v11_rust_native_core.py tests/test_v12_wasm_browser_compiler.py tests/test_v12_academy_curriculum.py tests/test_v13_frontend_parity.py tests/test_v13_proof_parity.py tests/test_e3_contract_ir_parity.py tests/test_e3_v2_source_binding.py tests/test_loom_v14_invariants.py tests/test_v14_interactive_demo.py tests/test_r1_rust_ergonomics_parity.py tests/test_r1_rust_full_ast_parity.py tests/test_r1_rust_complete_corpus_parity.py tests/test_r2a_rust_sql_openapi_parity.py tests/test_r2b_rust_screens_migrate_parity.py tests/test_r2c1_rust_ts_routers_parity.py
+          pytest -v tests/test_v11_rust_e3_verifier.py tests/test_v11_rust_native_core.py tests/test_v12_wasm_browser_compiler.py tests/test_v12_academy_curriculum.py tests/test_v13_frontend_parity.py tests/test_v13_proof_parity.py tests/test_e3_contract_ir_parity.py tests/test_e3_v2_source_binding.py tests/test_loom_v14_invariants.py tests/test_v14_interactive_demo.py tests/test_r1_rust_ergonomics_parity.py tests/test_r1_rust_full_ast_parity.py tests/test_r1_rust_complete_corpus_parity.py tests/test_r2a_rust_sql_openapi_parity.py tests/test_r2b_rust_screens_migrate_parity.py tests/test_r2c1_rust_ts_routers_parity.py tests/test_r2c2_rust_build_bundle_parity.py
 
   loom-and-compiler:
     name: Loom Compiler, Z3 Proofs, WorldDiff & Showcase

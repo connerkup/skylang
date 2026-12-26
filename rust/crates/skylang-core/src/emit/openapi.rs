@@ -97,7 +97,7 @@ fn openapi_type(
     }
 }
 
-fn collect_reject_codes(stmts: &[Stmt], out: &mut Vec<String>, seen: &mut BTreeSet<String>) {
+pub(crate) fn collect_reject_codes(stmts: &[Stmt], out: &mut Vec<String>, seen: &mut BTreeSet<String>) {
     for stmt in stmts {
         match stmt {
             Stmt::Lookup {
@@ -126,7 +126,7 @@ fn collect_reject_codes(stmts: &[Stmt], out: &mut Vec<String>, seen: &mut BTreeS
     }
 }
 
-fn has_aggregate_stmt(stmts: &[Stmt]) -> bool {
+pub(crate) fn has_aggregate_stmt(stmts: &[Stmt]) -> bool {
     stmts.iter().any(|stmt| match stmt {
         Stmt::Aggregate { .. } => true,
         Stmt::If {
@@ -186,7 +186,7 @@ fn nullable_schema(schema: JsonValue) -> JsonValue {
     schema
 }
 
-fn query_included_fields(
+pub(crate) fn query_included_fields(
     stmts: &[Stmt],
     page_entity: Option<&str>,
     entities: &BTreeMap<&str, &Entity>,

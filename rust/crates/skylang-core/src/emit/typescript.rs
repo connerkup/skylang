@@ -51,7 +51,7 @@ fn norm_op(op: &str) -> &str {
     }
 }
 
-fn router_name(contract_name: &str) -> String {
+pub(crate) fn router_name(contract_name: &str) -> String {
     let mut chars = contract_name.chars();
     match chars.next() {
         Some(c) => {
@@ -72,7 +72,7 @@ fn ts_columns(cols: &[String]) -> String {
     format!("[{}]", inner.join(", "))
 }
 
-fn json_quote(s: &str) -> String {
+pub(crate) fn json_quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for ch in s.chars() {
@@ -152,7 +152,7 @@ fn resolve_base_type<'a>(t: &'a str, refinements: &'a BTreeMap<String, Refinemen
     cur
 }
 
-fn ts_type(type_name: &str, refinements: Option<&BTreeMap<String, Refinement>>) -> String {
+pub(crate) fn ts_type(type_name: &str, refinements: Option<&BTreeMap<String, Refinement>>) -> String {
     let (head, _) = split_type_head_and_args(type_name);
     if let Some(refs) = refinements {
         if let Some(rf) = refs.get(head) {
@@ -179,7 +179,7 @@ fn ts_type(type_name: &str, refinements: Option<&BTreeMap<String, Refinement>>) 
     }
 }
 
-fn field_enum_args(f: &Field) -> Vec<String> {
+pub(crate) fn field_enum_args(f: &Field) -> Vec<String> {
     if !f.type_args.is_empty() {
         return f.type_args.clone();
     }
@@ -737,7 +737,7 @@ fn scalar_validation(
     Ok(Vec::new())
 }
 
-fn emit_record_decl(record: &Record, refinements: &BTreeMap<String, Refinement>) -> String {
+pub(crate) fn emit_record_decl(record: &Record, refinements: &BTreeMap<String, Refinement>) -> String {
     let props: Vec<String> = record
         .fields
         .iter()
@@ -746,7 +746,7 @@ fn emit_record_decl(record: &Record, refinements: &BTreeMap<String, Refinement>)
     format!("export interface {} {{ {}; }}\n", record.name, props.join("; "))
 }
 
-fn emit_principal_decl(principal: &Principal, refinements: &BTreeMap<String, Refinement>) -> String {
+pub(crate) fn emit_principal_decl(principal: &Principal, refinements: &BTreeMap<String, Refinement>) -> String {
     let props: Vec<String> = principal
         .fields
         .iter()
@@ -755,7 +755,7 @@ fn emit_principal_decl(principal: &Principal, refinements: &BTreeMap<String, Ref
     format!("export interface {} {{ {}; }}\n", principal.name, props.join("; "))
 }
 
-fn emit_adt_decl(adt: &Adt, refinements: &BTreeMap<String, Refinement>) -> String {
+pub(crate) fn emit_adt_decl(adt: &Adt, refinements: &BTreeMap<String, Refinement>) -> String {
     let mut lines = vec![format!("export type {} =", adt.name)];
     for (vname, vfields) in &adt.variants {
         if vfields.is_empty() {
@@ -772,7 +772,7 @@ fn emit_adt_decl(adt: &Adt, refinements: &BTreeMap<String, Refinement>) -> Strin
     lines.join("\n")
 }
 
-fn emit_stitch_decl(stitch: &Stitch, refinements: Option<&BTreeMap<String, Refinement>>) -> String {
+pub(crate) fn emit_stitch_decl(stitch: &Stitch, refinements: Option<&BTreeMap<String, Refinement>>) -> String {
     if stitch.items.is_empty() {
         return format!("export type {} = never;", stitch.name);
     }
@@ -1695,7 +1695,7 @@ fn aggregate_predicate_sql(
     Ok((sql, vec![arg]))
 }
 
-fn emit_contract_result_construct(ops: &[Stmt]) -> Option<&str> {
+pub(crate) fn emit_contract_result_construct(ops: &[Stmt]) -> Option<&str> {
     for st in ops {
         if let Stmt::Construct { binding, .. } = st {
             return Some(binding.as_str());
