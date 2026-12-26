@@ -201,6 +201,7 @@ pub struct WorkflowDecl {
 pub struct ScreenValue {
     pub name: String,
     pub type_name: String,
+    pub type_args: Vec<String>,
     pub expression: Expr,
     pub mirrors: Option<(String, String)>,
     pub scoped: bool,
@@ -531,6 +532,7 @@ pub struct Def {
 pub struct Field {
     pub name: String,
     pub type_name: String,
+    pub type_args: Vec<String>,
     pub span: Span,
 }
 
@@ -649,6 +651,7 @@ pub struct Principal {
 pub struct Param {
     pub name: String,
     pub type_name: String,
+    pub type_args: Vec<String>,
 }
 
 #[derive(Debug, Clone)]

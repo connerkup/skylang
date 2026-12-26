@@ -445,6 +445,10 @@ impl Cursor {
     }
 
     fn parse_type_name(&mut self) -> Result<String, ParseError> {
+        Ok(self.parse_type_ref()?.0)
+    }
+
+    fn parse_type_ref(&mut self) -> Result<(String, Vec<String>), ParseError> {
         let (mut base, _) = self.expect_ident()?;
         if base == "ref" {
             // `ref<Entity>` is canonicalised to `Ref<Entity>`, as in the Python frontend.
@@ -452,14 +456,18 @@ impl Cursor {
         }
         if self.eat_sym("<") {
             let mut inner = Vec::new();
+            let mut collected_args = Vec::new();
             while !self.at_sym(">") && !matches!(self.peek().kind, TokKind::Eof) {
                 if let TokKind::Int(i) = self.peek().kind {
                     self.next();
                     inner.push(i.to_string());
                 } else {
-                    let arg = self.parse_type_name()?;
+                    let (arg, sub_args) = self.parse_type_ref()?;
                     // Python `type_optional`/`type_list`/`type_map` keep inner `(...)` args out of the formatted type name.
                     let norm = if matches!(base.as_str(), "Optional" | "List" | "Map") {
+                        if base == "Optional" && !sub_args.is_empty() {
+                            collected_args = sub_args;
+                        }
                         arg.split('(').next().unwrap_or(&arg).to_string()
                     } else {
                         arg
@@ -471,7 +479,7 @@ impl Cursor {
                 }
             }
             let _ = self.eat_sym(">");
-            Ok(format!("{base}<{}>", inner.join(", ")))
+            Ok((format!("{base}<{}>", inner.join(", ")), collected_args))
         } else if self.eat_sym("(") {
             let mut inner = Vec::new();
             while !self.at_sym(")") && !matches!(self.peek().kind, TokKind::Eof) {
@@ -483,9 +491,9 @@ impl Cursor {
                 }
             }
             let _ = self.eat_sym(")");
-            Ok(format!("{base}({})", inner.join(", ")))
+            Ok((format!("{base}({})", inner.join(", ")), inner))
         } else {
-            Ok(base)
+            Ok((base, Vec::new()))
         }
     }
 
@@ -1344,10 +1352,11 @@ impl Cursor {
             }
             let (fname, fspan) = self.expect_ident()?;
             self.expect_sym(":")?;
-            let tname = self.parse_type_name()?;
+            let (tname, targs) = self.parse_type_ref()?;
             fields.push(Field {
                 name: fname,
                 type_name: tname,
+                type_args: targs,
                 span: fspan,
             });
             let _ = self.eat_sym(",");
@@ -1395,10 +1404,11 @@ impl Cursor {
                 while !self.at_sym(")") && !matches!(self.peek().kind, TokKind::Eof) {
                     let (fname, fspan) = self.expect_ident()?;
                     self.expect_sym(":")?;
-                    let tname = self.parse_type_name()?;
+                    let (tname, targs) = self.parse_type_ref()?;
                     vfields.push(Field {
                         name: fname,
                         type_name: tname,
+                        type_args: targs,
                         span: fspan,
                     });
                     if !self.eat_sym(",") {
@@ -1724,7 +1734,8 @@ impl Cursor {
             while !self.at_sym(")") && !matches!(self.peek().kind, TokKind::Eof) {
                 let (pname, _) = self.expect_ident()?;
                 self.expect_sym(":")?;
-                params.push(Param { name: pname, type_name: self.parse_type_name()? });
+                let (pt, pargs) = self.parse_type_ref()?;
+                params.push(Param { name: pname, type_name: pt, type_args: pargs });
                 if !self.eat_sym(",") {
                     break;
                 }
@@ -1888,10 +1899,11 @@ impl Cursor {
             } else if matches!(self.peek().kind, TokKind::Ident(_)) {
                 let (fname, fspan) = self.expect_ident()?;
                 self.expect_sym(":")?;
-                let tname = self.parse_type_name()?;
+                let (tname, targs) = self.parse_type_ref()?;
                 fields.push(Field {
                     name: fname,
                     type_name: tname,
+                    type_args: targs,
                     span: fspan,
                 });
                 self.skip_line();
@@ -1930,10 +1942,11 @@ impl Cursor {
             if matches!(self.peek().kind, TokKind::Ident(_)) {
                 let (fname, fspan) = self.expect_ident()?;
                 self.expect_sym(":")?;
-                let tname = self.parse_type_name()?;
+                let (tname, targs) = self.parse_type_ref()?;
                 fields.push(Field {
                     name: fname,
                     type_name: tname,
+                    type_args: targs,
                     span: fspan,
                 });
                 self.skip_line();
@@ -3115,8 +3128,8 @@ impl Cursor {
         while !self.at_sym(")") && !matches!(self.peek().kind, TokKind::Eof) {
             let (pname, _) = self.expect_ident()?;
             self.expect_sym(":")?;
-            let pt = self.parse_type_name()?;
-            params.push(Param { name: pname, type_name: pt });
+            let (pt, pargs) = self.parse_type_ref()?;
+            params.push(Param { name: pname, type_name: pt, type_args: pargs });
             if !self.eat_sym(",") {
                 break;
             }
@@ -3381,7 +3394,7 @@ impl Cursor {
     fn parse_screen_value(&mut self, scoped: bool, span: Span) -> Result<ScreenValue, ParseError> {
         let (vname, _) = self.expect_ident()?;
         self.expect_sym(":")?;
-        let type_name = self.parse_type_name()?;
+        let (type_name, type_args) = self.parse_type_ref()?;
         self.expect_sym("=")?;
         let expression = self.parse_expr()?;
         let mirrors = if self.eat_ident("mirrors") {
@@ -3396,6 +3409,7 @@ impl Cursor {
         Ok(ScreenValue {
             name: vname,
             type_name,
+            type_args,
             expression,
             mirrors,
             scoped,
@@ -3472,13 +3486,14 @@ impl Cursor {
                 let st = self.next();
                 let (vname, _) = self.expect_ident()?;
                 self.expect_sym(":")?;
-                let type_name = self.parse_type_name()?;
+                let (type_name, type_args) = self.parse_type_ref()?;
                 self.expect_sym("=")?;
                 let expression = self.parse_expr()?;
                 self.skip_line();
                 screen.derives.push(ScreenValue {
                     name: vname,
                     type_name,
+                    type_args,
                     expression,
                     mirrors: None,
                     scoped: false,

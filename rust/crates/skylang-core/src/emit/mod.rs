@@ -4,7 +4,9 @@
 //! dependencies so every emitter works identically on native targets and
 //! `wasm32-unknown-unknown`.
 
+pub mod migrate;
 pub mod openapi;
+pub mod screens;
 pub mod sql;
 
 use std::collections::BTreeMap;

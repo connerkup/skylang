@@ -349,10 +349,258 @@ fn cmd_emit_openapi(args: &[String]) -> i32 {
     }
 }
 
+fn cmd_emit_screens(args: &[String]) -> i32 {
+    let mut path_arg: Option<String> = None;
+    let mut out_dir: Option<String> = None;
+    let resolve_project = args.iter().any(|a| a == "--project");
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--project" => {}
+            "--out" => {
+                i += 1;
+                if i < args.len() {
+                    out_dir = Some(args[i].clone());
+                }
+            }
+            s if !s.starts_with('-') => path_arg = Some(s.to_string()),
+            _ => {}
+        }
+        i += 1;
+    }
+    let Some(path) = path_arg else {
+        eprintln!("Usage: skylang-native emit-screens <file.lx|dir> [--project] [--out <dir>]");
+        return 2;
+    };
+    let is_proj = resolve_project || Path::new(&path).is_dir();
+    let loaded = if is_proj {
+        load_project_from_disk(Path::new(&path)).map(|p| p.program)
+    } else {
+        load_single_file(&path)
+    };
+    let mut prog = match loaded {
+        Ok(p) => p,
+        Err(perr) => {
+            eprintln!("{}:{}: {}", perr.code, path, perr.message);
+            return 2;
+        }
+    };
+    if let Err(e) = skylang_core::ergonomics::desugar_ergonomics(&mut prog) {
+        eprintln!("{}:{}: {}", e.code, path, e.message);
+        return 2;
+    }
+    let mut files: BTreeMap<String, String> = BTreeMap::new();
+    for sys in &prog.systems {
+        match skylang_core::emit::screens::emit_screen_files(sys) {
+            Ok(sys_files) => files.extend(sys_files),
+            Err(e) => {
+                let mut err_obj = BTreeMap::new();
+                err_obj.insert("code".to_string(), JsonValue::Str(e.code.clone()));
+                err_obj.insert("message".to_string(), JsonValue::Str(e.message.clone()));
+                err_obj.insert("line".to_string(), JsonValue::Int(e.span.line as i128));
+                err_obj.insert("col".to_string(), JsonValue::Int(e.span.col as i128));
+                let mut top = BTreeMap::new();
+                top.insert("error".to_string(), JsonValue::Object(err_obj));
+                eprintln!("{}", to_canonical_json(&JsonValue::Object(top)));
+                return 2;
+            }
+        }
+    }
+    if let Some(dir) = out_dir {
+        let base = Path::new(&dir);
+        for (rel, content) in &files {
+            let dest = base.join(rel);
+            if let Some(parent) = dest.parent() {
+                if let Err(e) = fs::create_dir_all(parent) {
+                    eprintln!("failed to create dir {}: {e}", parent.display());
+                    return 2;
+                }
+            }
+            if let Err(e) = fs::write(&dest, content) {
+                eprintln!("failed to write {}: {e}", dest.display());
+                return 2;
+            }
+        }
+    }
+    let json_files: BTreeMap<String, JsonValue> = files
+        .into_iter()
+        .map(|(k, v)| (k, JsonValue::Str(v)))
+        .collect();
+    println!("{}", to_canonical_json(&JsonValue::Object(json_files)));
+    0
+}
+
+fn cmd_lock(args: &[String]) -> i32 {
+    let mut path_arg: Option<String> = None;
+    let mut out_path: Option<String> = None;
+    let mut revision: u64 = 1;
+    let mut applied: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--revision" => {
+                i += 1;
+                if i < args.len() {
+                    revision = args[i].parse().unwrap_or(1);
+                }
+            }
+            "--applied" => {
+                i += 1;
+                if i < args.len() {
+                    applied.push(args[i].clone());
+                }
+            }
+            "--out" => {
+                i += 1;
+                if i < args.len() {
+                    out_path = Some(args[i].clone());
+                }
+            }
+            s if !s.starts_with('-') => path_arg = Some(s.to_string()),
+            _ => {}
+        }
+        i += 1;
+    }
+    let Some(path) = path_arg else {
+        eprintln!("Usage: skylang-native lock <file.lx|dir> [--revision N] [--applied <mig>] [--out <path>]");
+        return 2;
+    };
+    let canonical = match fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("failed to read {path}: {e}");
+            return 2;
+        }
+    };
+    let src_files = vec![Path::new(&path)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.clone())];
+    let lock_val = skylang_core::emit::migrate::build_lockfile_json(
+        &canonical,
+        &src_files,
+        revision,
+        &applied,
+        &BTreeMap::new(),
+    );
+    let encoded = to_canonical_json(&lock_val);
+    if let Some(dest) = out_path {
+        if let Err(e) = fs::write(&dest, format!("{encoded}\n")) {
+            eprintln!("failed to write lockfile {dest}: {e}");
+            return 2;
+        }
+    } else {
+        println!("{encoded}");
+    }
+    0
+}
+
+fn cmd_diff_schema(args: &[String]) -> i32 {
+    let mut positional: Vec<String> = Vec::new();
+    let mut revision: u64 = 1;
+    let resolve_project = args.iter().any(|a| a == "--project");
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--project" => {}
+            "--revision" => {
+                i += 1;
+                if i < args.len() {
+                    revision = args[i].parse().unwrap_or(1);
+                }
+            }
+            s if !s.starts_with('-') => positional.push(s.to_string()),
+            _ => {}
+        }
+        i += 1;
+    }
+    if positional.len() < 2 {
+        eprintln!("Usage: skylang-native diff-schema <old.lx|lock.json> <new.lx|dir> [--project] [--revision N]");
+        return 2;
+    }
+    let old_path = &positional[0];
+    let new_path = &positional[1];
+    let old_raw = match fs::read_to_string(old_path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("failed to read {old_path}: {e}");
+            return 2;
+        }
+    };
+    let old_src = if old_path.ends_with(".json") {
+        let parsed = match parse_json(&old_raw) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("invalid lockfile JSON {old_path}: {e}");
+                return 2;
+            }
+        };
+        if let JsonValue::Object(ref map) = parsed {
+            if let Some(JsonValue::Int(r)) = map.get("revision") {
+                revision = (*r).max(0) as u64;
+            }
+            match map.get("canonical_lx") {
+                Some(JsonValue::Str(s)) => s.clone(),
+                _ => {
+                    eprintln!("lockfile {old_path} missing canonical_lx");
+                    return 2;
+                }
+            }
+        } else {
+            eprintln!("lockfile {old_path} must be a JSON object");
+            return 2;
+        }
+    } else {
+        old_raw
+    };
+    let mut old_prog = match parse_source(&old_src) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{}:{}: {}", e.code, old_path, e.message);
+            return 2;
+        }
+    };
+    if let Err(e) = skylang_core::ergonomics::desugar_ergonomics(&mut old_prog) {
+        eprintln!("{}:{}: {}", e.code, old_path, e.message);
+        return 2;
+    }
+    let is_proj = resolve_project || Path::new(new_path).is_dir();
+    let loaded_new = if is_proj {
+        load_project_from_disk(Path::new(new_path)).map(|p| p.program)
+    } else {
+        load_single_file(new_path)
+    };
+    let mut new_prog = match loaded_new {
+        Ok(p) => p,
+        Err(perr) => {
+            eprintln!("{}:{}: {}", perr.code, new_path, perr.message);
+            return 2;
+        }
+    };
+    if let Err(e) = skylang_core::ergonomics::desugar_ergonomics(&mut new_prog) {
+        eprintln!("{}:{}: {}", e.code, new_path, e.message);
+        return 2;
+    }
+    let (Some(old_sys), Some(new_sys)) = (old_prog.systems.first(), new_prog.systems.first()) else {
+        eprintln!("diff-schema requires at least one system in both old and new sources");
+        return 2;
+    };
+    match skylang_core::emit::migrate::diff_systems_for_migration(old_sys, new_sys, revision) {
+        Ok(report) => {
+            println!("{}", to_canonical_json(&report.to_json()));
+            if report.migration_safe { 0 } else { 2 }
+        }
+        Err(e) => {
+            eprintln!("diff-schema error: {e}");
+            2
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
-        eprintln!("Usage: skylang-native <verify-cert|check|parse|emit-sql|emit-openapi|lsp|bench> ...");
+        eprintln!("Usage: skylang-native <verify-cert|check|parse|emit-sql|emit-openapi|emit-screens|lock|diff-schema|lsp|bench> ...");
         process::exit(2);
     }
     let code = match args[0].as_str() {
@@ -361,6 +609,9 @@ fn main() {
         "parse" => cmd_parse(&args[1..]),
         "emit-sql" => cmd_emit_sql(&args[1..]),
         "emit-openapi" => cmd_emit_openapi(&args[1..]),
+        "emit-screens" => cmd_emit_screens(&args[1..]),
+        "lock" => cmd_lock(&args[1..]),
+        "diff-schema" => cmd_diff_schema(&args[1..]),
         "lsp" => run_stdio_lsp(),
         "bench" => cmd_bench(&args[1..]),
         other => {
