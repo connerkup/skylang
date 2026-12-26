@@ -10,14 +10,17 @@ pub mod contract_ir;
 pub mod dx;
 pub mod emit;
 pub mod ergonomics;
+pub mod fabric_scaffold;
 pub mod import;
 pub mod lsp;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod mcp;
+pub mod merge;
 pub mod parser;
 pub mod project;
 pub mod smt;
 pub mod summary;
+pub mod ui_audit;
 
 #[cfg(test)]
 mod tests {
@@ -1893,7 +1896,7 @@ system OpenLedger {
         let list_req = parse_json(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#).unwrap();
         let list_resp = crate::mcp::handle_mcp_request(&list_req, Some(&root), true).unwrap();
         let tools = list_resp.get("result").and_then(|r| r.get("tools")).and_then(JsonValue::as_array).unwrap();
-        assert_eq!(tools.len(), 6);
+        assert_eq!(tools.len(), 8);
 
         let check_req = parse_json(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"skylang_check","arguments":{"target":"ok.lx","no_z3":true}}}"#).unwrap();
         let check_resp = crate::mcp::handle_mcp_request(&check_req, Some(&root), true).unwrap();
@@ -2217,6 +2220,89 @@ system GoLedger {
         assert!(node_bundle.files.contains_key("server.ts"));
         assert!(!node_bundle.files.contains_key("main.go"));
         assert!(!node_bundle.files["build_manifest.json"].contains("\"target\":"));
+    }
+
+    #[test]
+    fn r8_ui_audit_fabric_scaffold_merge_and_smt() {
+        // UI membrane audit rules
+        let bad = r#"
+// fetch("/ignored-comment")
+import { api } from "./client";
+import { createRoot } from "react-dom/client";
+export async function load() {
+  await window.fetch("/api/items");
+  history.pushState({}, "", "/next");
+}
+"#;
+        let vs = crate::ui_audit::audit_ui_source("App.tsx", bad, true);
+        let codes: Vec<&str> = vs.iter().map(|v| v.code).collect();
+        assert_eq!(codes, vec!["LXU301", "LXU302", "LXU303"]);
+        let vs_unrouted = crate::ui_audit::audit_ui_source("App.tsx", bad, false);
+        let ucodes: Vec<&str> = vs_unrouted.iter().map(|v| v.code).collect();
+        assert_eq!(ucodes, vec!["LXU301", "LXU302"]);
+
+        // Fabric scaffold across all 4 languages
+        for lang in ["python", "typescript", "rust", "go"] {
+            let plan = crate::fabric_scaffold::plan_fabric_scaffold("Pricer", lang, "quote", true)
+                .expect("scaffold plan");
+            assert!(!plan.files.is_empty());
+            assert!(plan.lx_snippet.contains(&format!("fabric Pricer ({lang})")));
+            assert!(plan.workflow_snippet.is_some());
+        }
+        assert!(crate::fabric_scaffold::plan_fabric_scaffold("Pricer", "go", "func", false).is_err());
+
+        // Semantic merge rendering
+        let base = parse_source("system S {\n  entity E {\n    id: UUID\n    balance: Quantity\n    invariant p: balance >= 0\n  }\n  store Db: Relational<E>\n}\n").unwrap();
+        let ours = parse_source("system S {\n  entity E {\n    id: UUID\n    balance: Quantity\n    memo: Optional<String>\n    invariant p: balance >= 0\n  }\n  store Db: Relational<E>\n}\n").unwrap();
+        let theirs = parse_source("system S {\n  entity E {\n    id: UUID\n    balance: Quantity\n    tag: Optional<String>\n    invariant p: balance >= 0\n  }\n  store Db: Relational<E>\n}\n").unwrap();
+        let merged = crate::merge::render_merged_system_lx(&base.systems[0], &ours.systems[0], &theirs.systems[0]).expect("render merge");
+        assert!(merged.contains("memo: Optional<String>"), "merged:\n{merged}");
+        assert!(merged.contains("tag: Optional<String>"), "merged:\n{merged}");
+        assert!(merged.contains("invariant p: (balance >= 0)"), "merged:\n{merged}");
+
+        // Expanded SMT encoding: transitions, policies, ensures, refinements
+        let src = r#"
+system Guarded {
+  refine Pos: Quantity where self > 0
+  principal Operator {
+    id: UUID
+    orgId: UUID
+    role: Enum(Member, Admin)
+  }
+  entity Account {
+    id: UUID
+    orgId: UUID
+    balance: Quantity
+    status: Enum(Open, Frozen)
+    transitions status {
+      Open -> Frozen
+    }
+    invariant nonneg: balance >= 0
+  }
+  store Db: Relational<Account>
+  policy tenant on update Account: actor.orgId == row.orgId || actor.role == Admin
+  contract Freeze(actor: Operator, id: UUID, delta: Pos) {
+    ensures delta > 0
+    onExecute {
+      a = Db.get(Account, id) else reject("NF")
+      a.status = Frozen
+      Db.save(a)
+    }
+  }
+}
+"#;
+        let prog = parse_source(src).expect("parse Guarded");
+        let sys = &prog.systems[0];
+        let obs = crate::smt::encode_contract_obligations_smt2(sys, &sys.contracts[0], 5000)
+            .expect("encode smt obligations");
+        let names: Vec<&str> = obs.iter().map(|o| o.invariant.as_str()).collect();
+        assert!(names.iter().any(|n| n.starts_with("transition.a.status")), "missing transition obligation: {names:?}");
+        assert!(names.iter().any(|n| n.starts_with("policy.tenant.a")), "missing policy obligation: {names:?}");
+        assert!(names.iter().any(|n| n.starts_with("ensures.0")), "missing ensures obligation: {names:?}");
+        assert!(obs.iter().any(|o| o.script.contains("(> param_delta 0)")), "missing refinement assertion");
+        let joint = crate::smt::encode_entity_joint_sat_smt2(&sys.entities[0], &sys.entities[0], &std::collections::BTreeMap::new(), 5000)
+            .expect("joint sat smt");
+        assert!(joint.contains("(check-sat)"));
     }
 }
 

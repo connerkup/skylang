@@ -334,8 +334,11 @@ def test_r4_mcp_ndjson_and_content_length_framing(tmp_path: Path) -> None:
     by_id = {m["id"]: m for m in nd_msgs}
     assert by_id[1]["result"]["protocolVersion"] == "2025-03-26"
     assert by_id[2]["result"] == {}
-    assert len(by_id[3]["result"]["tools"]) == 6
-    assert "skylang_import" in {t["name"] for t in by_id[3]["result"]["tools"]}
+    assert len(by_id[3]["result"]["tools"]) == 8
+    tool_names = {t["name"] for t in by_id[3]["result"]["tools"]}
+    assert "skylang_import" in tool_names
+    assert "skylang_check_ui" in tool_names
+    assert "skylang_fabric_new" in tool_names
     ok_chk = by_id[4]["result"]["structuredContent"]
     assert ok_chk["passed"] is True
     assert ok_chk["repair"]["schema"] == "skylang.repair.v1"

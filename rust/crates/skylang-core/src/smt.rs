@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use skylang_e3::json::JsonValue;
 
-use crate::ast::{Contract, Entity, Expr, Field, Refinement, Stmt, System};
+use crate::ast::{Contract, Entity, Expr, Field, Pattern, Refinement, Stmt, System};
 use crate::emit::{split_type_head_and_args, unwrap_optional, unwrap_ref};
 
 // Numeric tower bounds matching `src/skylang/loom/semantics/numeric.py`.
@@ -309,6 +309,46 @@ pub fn encode_expr_smt2(
             }
             _ => Err(format!("unsupported call '{func}' in SMT-LIB2")),
         },
+        Expr::Match { expr: subject, arms } => {
+            let subj = encode_expr_smt2(subject, var_map, enum_values)?;
+            let mut acc: Option<String> = None;
+            for arm in arms.iter().rev() {
+                let body_s = encode_expr_smt2(&arm.body, var_map, enum_values)?;
+                let mut cond_parts = Vec::new();
+                match &arm.pattern {
+                    Pattern::Wildcard => {}
+                    Pattern::Var(v) => {
+                        if enum_values.contains(v) {
+                            cond_parts.push(format!("(= {subj} {})", smt_str_escape(v)));
+                        }
+                    }
+                    Pattern::IntLit(i) => cond_parts.push(format!("(= {subj} {})", smt_int(*i))),
+                    Pattern::DecimalLit(d) => {
+                        cond_parts.push(format!("(= {subj} {})", smt_int(decimal_to_minor_units(d))))
+                    }
+                    Pattern::StrLit(s) => cond_parts.push(format!("(= {subj} {})", smt_str_escape(s))),
+                    Pattern::Constructor { name, .. } => {
+                        cond_parts.push(format!("(= {subj} {})", smt_str_escape(name)));
+                    }
+                }
+                if let Some(ref g) = arm.guard {
+                    cond_parts.push(encode_expr_smt2(g, var_map, enum_values)?);
+                }
+                acc = Some(match (cond_parts.is_empty(), acc) {
+                    (true, _) => body_s,
+                    (false, Some(else_s)) => {
+                        let cond = if cond_parts.len() == 1 {
+                            cond_parts[0].clone()
+                        } else {
+                            format!("(and {})", cond_parts.join(" "))
+                        };
+                        format!("(ite {cond} {body_s} {else_s})")
+                    }
+                    (false, None) => body_s,
+                });
+            }
+            acc.ok_or_else(|| "empty match expression in SMT-LIB2".to_string())
+        }
         other => Err(format!("unsupported expression in SMT-LIB2: {other:?}")),
     }
 }
@@ -386,6 +426,64 @@ pub fn encode_entity_entailment_smt2(
     Ok(lines.join("\n"))
 }
 
+/// Encode joint satisfiability (`ours` invariants AND `theirs` invariants) for 3-way merge.
+pub fn encode_entity_joint_sat_smt2(
+    ours_ent: &Entity,
+    theirs_ent: &Entity,
+    refinements: &BTreeMap<String, Refinement>,
+    timeout_ms: u64,
+) -> Result<String, String> {
+    let mut lines = vec![
+        "(set-logic ALL)".to_string(),
+        format!("(set-option :timeout {timeout_ms})"),
+    ];
+    let mut decls: BTreeMap<String, (&Field, String)> = BTreeMap::new();
+    let mut enum_values: BTreeSet<String> = BTreeSet::new();
+
+    for fld in ours_ent.fields.iter().chain(theirs_ent.fields.iter()) {
+        let head = resolve_base_head(&fld.type_name, refinements);
+        if head == "Enum" {
+            for v in field_enum_args(fld) {
+                enum_values.insert(v);
+            }
+        }
+        decls
+            .entry(fld.name.clone())
+            .or_insert_with(|| (fld, smt_sort_for_type(&fld.type_name, refinements).to_string()));
+    }
+
+    let mut var_map = BTreeMap::new();
+    for (name, (fld, sort)) in &decls {
+        lines.push(format!("(declare-const {name} {sort})"));
+        var_map.insert(name.clone(), name.clone());
+        let head = resolve_base_head(&fld.type_name, refinements);
+        if let Some((lo, hi)) = bounds_for_head(head) {
+            lines.push(format!("(assert (and (>= {name} {}) (<= {name} {})))", smt_int(lo), smt_int(hi)));
+        }
+        if head == "Enum" {
+            let vals = field_enum_args(fld);
+            if !vals.is_empty() {
+                let disj: Vec<String> = vals
+                    .iter()
+                    .map(|v| format!("(= {name} {})", smt_str_escape(v)))
+                    .collect();
+                lines.push(format!("(assert (or {}))", disj.join(" ")));
+            }
+        }
+    }
+
+    for inv in ours_ent.invariants.iter().chain(theirs_ent.invariants.iter()) {
+        if inv.scope.is_some() {
+            continue;
+        }
+        let e = encode_expr_smt2(&inv.expr, &var_map, &enum_values)?;
+        lines.push(format!("(assert {e})"));
+    }
+    lines.push("(check-sat)".to_string());
+    lines.push("(get-model)".to_string());
+    Ok(lines.join("\n"))
+}
+
 /// Encode bidirectional semantic `WorldDiff` checks (`old => new`, `new => old`).
 pub fn encode_entity_world_diff_smt2(
     old_ent: &Entity,
@@ -403,7 +501,9 @@ struct SymPath {
     decls: Vec<String>,
     asserts: Vec<String>,
     var_map: BTreeMap<String, String>,
+    initial_fields: BTreeMap<(String, String), String>, // (binding, field) -> initial sym at lookup
     bindings: BTreeMap<String, String>, // binding -> entity name
+    constructed_bindings: BTreeSet<String>,
     mutated_fields: BTreeSet<(String, String)>, // (binding, field)
     ver: usize,
 }
@@ -446,6 +546,7 @@ fn declare_field_constraints(
     sym: &str,
     fld: &Field,
     refinements: &BTreeMap<String, Refinement>,
+    enum_values: &BTreeSet<String>,
     decls: &mut Vec<String>,
     asserts: &mut Vec<String>,
 ) {
@@ -464,6 +565,21 @@ fn declare_field_constraints(
                 .collect();
             asserts.push(format!("(assert (or {}))", disj.join(" ")));
         }
+    }
+    // Enforce refinement predicates along the refinement chain.
+    let mut cur = split_type_head_and_args(unwrap_optional(&fld.type_name).unwrap_or(&fld.type_name)).0;
+    let mut seen = BTreeSet::new();
+    while let Some(rf) = refinements.get(cur) {
+        if !seen.insert(cur) {
+            break;
+        }
+        let mut rmap = BTreeMap::new();
+        rmap.insert("self".to_string(), sym.to_string());
+        if let Ok(pred_s) = encode_expr_smt2(&rf.predicate, &rmap, enum_values) {
+            asserts.push(format!("(assert {pred_s})"));
+        }
+        let inner = unwrap_optional(&rf.base_type).unwrap_or(&rf.base_type);
+        cur = split_type_head_and_args(inner).0;
     }
 }
 
@@ -487,8 +603,9 @@ fn sym_exec_stmts(
                     path.bindings.insert(binding.clone(), entity.clone());
                     for fld in &ent.fields {
                         let sym = path.fresh(&format!("{binding}_{}", fld.name));
-                        declare_field_constraints(&sym, fld, refinements, &mut path.decls, &mut path.asserts);
-                        path.var_map.insert(format!("{binding}.{}", fld.name), sym);
+                        declare_field_constraints(&sym, fld, refinements, enum_values, &mut path.decls, &mut path.asserts);
+                        path.var_map.insert(format!("{binding}.{}", fld.name), sym.clone());
+                        path.initial_fields.insert((binding.clone(), fld.name.clone()), sym);
                     }
                     for inv in &ent.invariants {
                         if inv.scope.is_some() {
@@ -515,6 +632,7 @@ fn sym_exec_stmts(
                         return Err(format!("unknown entity '{entity}'"));
                     };
                     path.bindings.insert(binding.clone(), entity.clone());
+                    path.constructed_bindings.insert(binding.clone());
                     for (fname, fexpr, _) in fields {
                         let fld = ent
                             .fields
@@ -607,6 +725,24 @@ fn sym_exec_stmts(
                     let e_res = sym_exec_stmts(else_body, vec![else_p], entities, refinements, enum_values)?;
                     next_paths.extend(e_res);
                 }
+                Stmt::Where { binding, .. } => {
+                    let sym = path.fresh(&format!("where_{binding}"));
+                    path.decls.push(format!("(declare-const {sym} Int)"));
+                    path.var_map.insert(binding.clone(), sym);
+                    next_paths.push(path);
+                }
+                Stmt::Aggregate { binding, method, .. } => {
+                    let sym = path.fresh(&format!("agg_{binding}"));
+                    path.decls.push(format!("(declare-const {sym} Int)"));
+                    if method == "count" {
+                        path.asserts.push(format!("(assert (>= {sym} 0))"));
+                    }
+                    path.var_map.insert(binding.clone(), sym);
+                    next_paths.push(path);
+                }
+                Stmt::Patch { .. } => {
+                    next_paths.push(path);
+                }
                 Stmt::Save { .. }
                 | Stmt::Delete { .. }
                 | Stmt::Emit { .. }
@@ -643,16 +779,20 @@ pub fn encode_contract_obligations_smt2(
         decls: Vec::new(),
         asserts: Vec::new(),
         var_map: BTreeMap::new(),
+        initial_fields: BTreeMap::new(),
         bindings: BTreeMap::new(),
+        constructed_bindings: BTreeSet::new(),
         mutated_fields: BTreeSet::new(),
         ver: 0,
     };
+    let mut principal_param: Option<(String, String)> = None;
     for p in &system.principals {
         for param in &contract.params {
             if param.type_name == p.name {
+                principal_param = Some((param.name.clone(), p.name.clone()));
                 for fld in &p.fields {
                     let sym = init.fresh(&format!("param_{}_{}", param.name, fld.name));
-                    declare_field_constraints(&sym, fld, &refinements, &mut init.decls, &mut init.asserts);
+                    declare_field_constraints(&sym, fld, &refinements, &enum_values, &mut init.decls, &mut init.asserts);
                     init.var_map.insert(format!("{}.{}", param.name, fld.name), sym);
                 }
             }
@@ -662,13 +802,14 @@ pub fn encode_contract_obligations_smt2(
         if system.principals.iter().any(|p| p.name == param.type_name) {
             continue;
         }
-        let sort = smt_sort_for_type(&param.type_name, &refinements);
+        let fake_field = Field {
+            name: param.name.clone(),
+            type_name: param.type_name.clone(),
+            type_args: param.type_args.clone(),
+            span: crate::ast::Span::zero(),
+        };
         let sym = format!("param_{}", param.name);
-        init.decls.push(format!("(declare-const {sym} {sort})"));
-        let head = resolve_base_head(&param.type_name, &refinements);
-        if let Some((lo, hi)) = bounds_for_head(head) {
-            init.asserts.push(format!("(assert (and (>= {sym} {}) (<= {sym} {})))", smt_int(lo), smt_int(hi)));
-        }
+        declare_field_constraints(&sym, &fake_field, &refinements, &enum_values, &mut init.decls, &mut init.asserts);
         init.var_map.insert(param.name.clone(), sym);
     }
 
@@ -737,6 +878,118 @@ pub fn encode_contract_obligations_smt2(
                     contract: contract.name.clone(),
                     entity: ent_name.clone(),
                     invariant: format!("overflow.{b}.{mf}"),
+                    script: script_lines.join("\n"),
+                });
+            }
+            // Check state-machine transition rules on mutated fields of looked-up bindings.
+            if !path.constructed_bindings.contains(b) {
+                for tr in &ent.transitions {
+                    if !path.mutated_fields.contains(&(b.to_string(), tr.field.clone())) {
+                        continue;
+                    }
+                    let Some(pre_sym) = path.initial_fields.get(&(b.to_string(), tr.field.clone())) else {
+                        continue;
+                    };
+                    let Some(post_sym) = path.var_map.get(&format!("{b}.{}", tr.field)) else {
+                        continue;
+                    };
+                    let mut allowed = vec![format!("(= {post_sym} {pre_sym})")];
+                    for (from_st, to_list) in &tr.rules {
+                        for to_st in to_list {
+                            allowed.push(format!(
+                                "(and (= {pre_sym} {}) (= {post_sym} {}))",
+                                smt_str_escape(from_st),
+                                smt_str_escape(to_st)
+                            ));
+                        }
+                    }
+                    let mut script_lines = vec![
+                        "(set-logic ALL)".to_string(),
+                        format!("(set-option :timeout {timeout_ms})"),
+                    ];
+                    script_lines.extend(path.decls.iter().cloned());
+                    script_lines.extend(path.asserts.iter().cloned());
+                    script_lines.push(format!("(assert (not (or {})))", allowed.join(" ")));
+                    script_lines.push("(check-sat)".to_string());
+                    script_lines.push("(get-model)".to_string());
+                    obligations.push(SmtObligation {
+                        system: system.name.clone(),
+                        contract: contract.name.clone(),
+                        entity: ent_name.clone(),
+                        invariant: format!("transition.{b}.{}", tr.field),
+                        script: script_lines.join("\n"),
+                    });
+                }
+            }
+            // Check declared policies when a principal parameter is present.
+            if let Some((ref p_param, _)) = principal_param {
+                let is_create = path.constructed_bindings.contains(b);
+                for pol in &system.policies {
+                    if pol.entity != *ent_name {
+                        continue;
+                    }
+                    let action_match = match pol.action.as_deref() {
+                        Some("create") => is_create,
+                        Some("update") => !is_create,
+                        Some("read") => false,
+                        _ => true,
+                    };
+                    if !action_match {
+                        continue;
+                    }
+                    let mut pol_map = path.var_map.clone();
+                    for fld in &ent.fields {
+                        if let Some(s) = path.var_map.get(&format!("{b}.{}", fld.name)) {
+                            pol_map.insert(format!("row.{}", fld.name), s.clone());
+                        }
+                    }
+                    if let Some(pr) = system.principals.iter().find(|pr| {
+                        contract.params.iter().any(|cp| cp.name == *p_param && cp.type_name == pr.name)
+                    }) {
+                        for fld in &pr.fields {
+                            if let Some(s) = path.var_map.get(&format!("{p_param}.{}", fld.name)) {
+                                pol_map.insert(format!("actor.{}", fld.name), s.clone());
+                            }
+                        }
+                    }
+                    if let Ok(pol_s) = encode_expr_smt2(&pol.expr, &pol_map, &enum_values) {
+                        let mut script_lines = vec![
+                            "(set-logic ALL)".to_string(),
+                            format!("(set-option :timeout {timeout_ms})"),
+                        ];
+                        script_lines.extend(path.decls.iter().cloned());
+                        script_lines.extend(path.asserts.iter().cloned());
+                        script_lines.push(format!("(assert (not {pol_s}))"));
+                        script_lines.push("(check-sat)".to_string());
+                        script_lines.push("(get-model)".to_string());
+                        obligations.push(SmtObligation {
+                            system: system.name.clone(),
+                            contract: contract.name.clone(),
+                            entity: ent_name.clone(),
+                            invariant: format!("policy.{}.{b}", pol.name),
+                            script: script_lines.join("\n"),
+                        });
+                    }
+                }
+            }
+        }
+        // Check contract-level `ensures` postconditions.
+        for (eidx, ens) in contract.ensures.iter().enumerate() {
+            if let Ok(ens_s) = encode_expr_smt2(ens, &path.var_map, &enum_values) {
+                let mut script_lines = vec![
+                    "(set-logic ALL)".to_string(),
+                    format!("(set-option :timeout {timeout_ms})"),
+                ];
+                script_lines.extend(path.decls.iter().cloned());
+                script_lines.extend(path.asserts.iter().cloned());
+                script_lines.push(format!("(assert (not {ens_s}))"));
+                script_lines.push("(check-sat)".to_string());
+                script_lines.push("(get-model)".to_string());
+                obligations.push(SmtObligation {
+                    system: system.name.clone(),
+                    contract: contract.name.clone(),
+                    entity: contract.name.clone(),
+                    invariant: format!("ensures.{eidx}"),
                     script: script_lines.join("\n"),
                 });
             }
