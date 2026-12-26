@@ -305,3 +305,241 @@ def test_r6_rust_axum_live_postgres_integration(tmp_path: Path) -> None:
         srv.wait(timeout=5)
         with psycopg.connect(db_url, autocommit=True) as conn:
             conn.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
+
+
+AXUM_FULL_SRC = """system AxumFull {
+  principal Operator {
+    id: UUID
+    orgId: UUID
+    role: Enum(Member, Admin)
+  }
+  entity Account {
+    id: UUID
+    orgId: UUID
+    balance: Quantity
+    status: Enum(Open, Frozen)
+    transitions status {
+      Open -> Frozen
+    }
+    invariant nonneg: balance >= 0
+  }
+  store Db: Relational<Account>
+  stream Events: Event<String>
+  policy tenant on update Account: actor.orgId == row.orgId || actor.role == Admin
+  contract CreateAccount(actor: Operator, id: UUID, orgId: UUID, balance: Quantity) {
+    guarantee: Atomic
+    onExecute {
+      ensure balance >= 0 else reject("BAD_BAL")
+      a = Account(id: id, orgId: orgId, balance: balance, status: Open)
+      Db.save(a)
+    }
+  }
+  contract Debit(actor: Operator, id: UUID, amount: Quantity) {
+    guarantee: Atomic, ExactlyOnce
+    onExecute {
+      a = Db.get(Account, id) else reject("NO_ACCT")
+      ensure a.balance >= amount else reject("LOW_BAL")
+      a.balance = a.balance - amount
+      Db.save(a)
+      Events.emit("debited")
+    }
+  }
+  contract Refund(actor: Operator, id: UUID, amount: Quantity) {
+    guarantee: Atomic
+    onExecute {
+      a = Db.get(Account, id) else reject("NO_ACCT")
+      a.balance = a.balance + amount
+      Db.save(a)
+    }
+  }
+  contract Freeze(actor: Operator, id: UUID) {
+    guarantee: Atomic
+    onExecute {
+      a = Db.get(Account, id) else reject("NO_ACCT")
+      a.status = Frozen
+      Db.save(a)
+    }
+  }
+  contract Unfreeze(actor: Operator, id: UUID) {
+    guarantee: Atomic
+    onExecute {
+      a = Db.get(Account, id) else reject("NO_ACCT")
+      a.status = Open
+      Db.save(a)
+    }
+  }
+  query ListAccounts(orgId: UUID) -> Page<Account, 2> {
+    rows = Db.where(Account, a => a.orgId == orgId)
+    return rows
+  }
+  query CountAccounts(orgId: UUID) -> Quantity {
+    n = Db.count(Account, a => a.orgId == orgId)
+    return n
+  }
+  query SumBalances(orgId: UUID) -> Quantity {
+    s = Db.sum(Account, a => a.balance, a => a.orgId == orgId)
+    return s
+  }
+  workflow SafeDebit(actor: Operator, fromId: UUID, toId: UUID, amount: Quantity) {
+    step1: invoke Debit(id: fromId, amount: amount) compensate Refund(id: fromId, amount: amount)
+    step2: invoke Debit(id: toId, amount: amount)
+  }
+}
+"""
+
+
+@needs_skylang
+def test_r6_rust_axum_expressiveness_compiles(tmp_path: Path) -> None:
+    lx_path = tmp_path / "full.lx"
+    dist = tmp_path / "dist_rust_full"
+    lx_path.write_text(AXUM_FULL_SRC, encoding="utf-8", newline="\n")
+    _run_skylang(["build", str(lx_path), "--target", "rust", "--skip-verify", "--out", str(dist), "--json"])
+    cargo = shutil.which("cargo")
+    if cargo is None:
+        pytest.skip("cargo not installed")
+    cargo_env = dict(os.environ)
+    target_dir = os.environ.get("SKYLANG_STAGE0_CARGO_TARGET_DIR")
+    if target_dir:
+        cargo_env["CARGO_TARGET_DIR"] = target_dir
+    chk = subprocess.run(
+        [cargo, "check", "--manifest-path", str(dist / "Cargo.toml")],
+        capture_output=True,
+        text=True,
+        env=cargo_env,
+        timeout=300,
+    )
+    assert chk.returncode == 0, f"cargo check failed:\n{chk.stdout}\n{chk.stderr}"
+
+
+@needs_skylang
+@pytest.mark.skipif(not os.environ.get("LX_DATABASE_URL"), reason="LX_DATABASE_URL not set")
+def test_r6_rust_axum_expressiveness_live_postgres(tmp_path: Path) -> None:
+    import psycopg
+
+    db_url = os.environ["LX_DATABASE_URL"]
+    cargo = shutil.which("cargo")
+    assert cargo is not None
+
+    lx_path = tmp_path / "full.lx"
+    dist = tmp_path / "dist_rust_full_live"
+    lx_path.write_text(AXUM_FULL_SRC, encoding="utf-8", newline="\n")
+    _run_skylang(["build", str(lx_path), "--target", "rust", "--skip-verify", "--out", str(dist), "--json"])
+
+    schema_name = f"lx_r6f_{uuid.uuid4().hex[:10]}"
+    mig_sql = (dist / "migrations" / "0001_initial.sql").read_text(encoding="utf-8")
+    with psycopg.connect(db_url, autocommit=True) as conn:
+        conn.execute(f'CREATE SCHEMA "{schema_name}"')
+        conn.execute(f'SET search_path TO "{schema_name}"')
+        conn.execute(mig_sql)
+
+    sep = "&" if "?" in db_url else "?"
+    scoped_url = f"{db_url}{sep}options=-csearch_path%3D{schema_name}"
+
+    cargo_env = dict(os.environ)
+    target_dir = os.environ.get("SKYLANG_STAGE0_CARGO_TARGET_DIR") or str(tmp_path / "target")
+    cargo_env["CARGO_TARGET_DIR"] = target_dir
+    bld = subprocess.run(
+        [cargo, "build", "--manifest-path", str(dist / "Cargo.toml")],
+        capture_output=True,
+        text=True,
+        env=cargo_env,
+        timeout=300,
+    )
+    assert bld.returncode == 0, f"cargo build failed:\n{bld.stdout}\n{bld.stderr}"
+    server_bin = Path(target_dir) / "debug" / f"axum-full-axum{BIN_EXT}"
+
+    port = _free_port()
+    secret = "test-secret-r6f"
+    proc_env = dict(os.environ)
+    proc_env["DATABASE_URL"] = scoped_url
+    proc_env["JWT_SECRET"] = secret
+    proc_env["PORT"] = str(port)
+    srv = subprocess.Popen([str(server_bin)], env=proc_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    base = f"http://127.0.0.1:{port}"
+    try:
+        ready = False
+        for _ in range(50):
+            try:
+                st, payload = _http_json("GET", f"{base}/readyz")
+                if st == 200 and payload.get("ready") is True:
+                    ready = True
+                    break
+            except Exception:
+                time.sleep(0.1)
+        assert ready, "Axum full server did not become ready"
+
+        with urllib.request.urlopen(f"{base}/livez", timeout=5) as resp:
+            assert resp.status == 200
+            assert resp.headers.get("traceparent", "").startswith("00-")
+
+        org1 = str(uuid.uuid4())
+        org2 = str(uuid.uuid4())
+        a1, a2, a3 = sorted([str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())])
+        tok_org1 = _make_hs256_jwt({"id": str(uuid.uuid4()), "orgId": org1, "role": "Member"}, secret)
+        tok_org2 = _make_hs256_jwt({"id": str(uuid.uuid4()), "orgId": org2, "role": "Member"}, secret)
+        h1 = {"Authorization": f"Bearer {tok_org1}"}
+        h2 = {"Authorization": f"Bearer {tok_org2}"}
+
+        for aid, bal in ((a1, 100), (a2, 200), (a3, 10)):
+            st, _ = _http_json("POST", f"{base}/api/createaccount", {"id": aid, "orgId": org1, "balance": bal}, h1)
+            assert st == 200
+
+        # Policy enforcement: org2 Member cannot debit org1 account
+        st, err = _http_json("POST", f"{base}/api/debit", {"id": a1, "amount": 5}, h2)
+        assert st == 403 and err["error"] == "FORBIDDEN"
+
+        # Transition enforcement: Open -> Frozen OK, Frozen -> Open rejected
+        st, _ = _http_json("POST", f"{base}/api/freeze", {"id": a3}, h1)
+        assert st == 200
+        st, err = _http_json("POST", f"{base}/api/unfreeze", {"id": a3}, h1)
+        assert st == 409 and err["error"] == "INVALID_TRANSITION"
+
+        # Atomic outbox emit: success persists to lx_outbox, failed ensure rolls back
+        st, _ = _http_json("POST", f"{base}/api/debit", {"id": a1, "amount": 25}, h1)
+        assert st == 200
+        st, err = _http_json("POST", f"{base}/api/debit", {"id": a3, "amount": 999}, h1)
+        assert st == 400 and err["error"] == "LOW_BAL"
+        with psycopg.connect(db_url, autocommit=True) as conn:
+            conn.execute(f'SET search_path TO "{schema_name}"')
+            outbox_cnt = conn.execute("SELECT COUNT(*) FROM lx_outbox").fetchone()[0]
+            assert outbox_cnt == 1
+
+        # Parameterized query + Page cursor pagination (limit 2 across 3 rows)
+        st, p1 = _http_json("GET", f"{base}/api/listaccounts?orgId={org1}&limit=2")
+        assert st == 200 and len(p1["items"]) == 2 and p1["next_cursor"] == a2
+        st, p2 = _http_json("POST", f"{base}/api/listaccounts", {"orgId": org1, "cursor": p1["next_cursor"], "limit": 2})
+        assert st == 200 and [r["id"] for r in p2["items"]] == [a3] and p2["next_cursor"] is None
+
+        # Aggregate queries: count=3, sum=(75+200+10)=285
+        st, cnt_r = _http_json("POST", f"{base}/api/countaccounts", {"orgId": org1})
+        assert st == 200 and cnt_r["value"] == 3
+        st, sum_r = _http_json("GET", f"{base}/api/sumbalances?orgId={org1}")
+        assert st == 200 and sum_r["value"] == 285
+
+        # Workflow success: debit 15 from a1 (75->60) and a2 (200->185)
+        st, wf_ok = _http_json("POST", f"{base}/api/workflows/safeDebit", {"fromId": a1, "toId": a2, "amount": 15}, h1)
+        assert st == 200 and wf_ok["ok"] is True and wf_ok["status"] == "completed"
+
+        # Workflow failure with compensation: step1 debits a1 (60->10), step2 fails on a3 (bal 10 < 50), step1 refunded (10->60)
+        st, wf_bad = _http_json("POST", f"{base}/api/workflows/safeDebit", {"fromId": a1, "toId": a3, "amount": 50}, h1)
+        assert st == 200 and wf_bad["ok"] is False and wf_bad["status"] == "compensated"
+        st, wf_status = _http_json("GET", f"{base}/api/workflows/{wf_bad['runId']}")
+        assert st == 200 and wf_status["run"]["status"] == "compensated"
+        assert [s["status"] for s in wf_status["steps"]] == ["compensated", "failed"]
+
+        with psycopg.connect(db_url, autocommit=True) as conn:
+            conn.execute(f'SET search_path TO "{schema_name}"')
+            bals = dict(conn.execute("SELECT id::text, balance::bigint FROM accounts").fetchall())
+            assert bals[a1] == 60
+            assert bals[a2] == 185
+            assert bals[a3] == 10
+
+        with urllib.request.urlopen(f"{base}/metrics", timeout=5) as resp:
+            metrics_txt = resp.read().decode("utf-8")
+            assert "skylang_http_requests_total" in metrics_txt
+            assert "skylang_workflow_runs_total" in metrics_txt
+    finally:
+        srv.terminate()
+        srv.wait(timeout=5)
+        with psycopg.connect(db_url, autocommit=True) as conn:
+            conn.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
