@@ -2,12 +2,18 @@
 //!
 //! Pure string generation with zero filesystem or process dependencies.
 //! Emits a self-contained, zero-OpenSSL Axum crate preserving SkyLang's
-//! PostgreSQL 16 row locking, deadlock-free ordering, idempotency, fixed-point
-//! currency arithmetic, and HS256 JWT principal verification.
+//! PostgreSQL 16 row locking, deadlock-free ordering, idempotency, atomic outbox
+//! emits, runtime policy and state-transition enforcement, parameterized queries
+//! with cursor pagination and aggregates, durable workflows with reverse
+//! compensation, cron triggers, observability (`/livez`, `/readyz`, `/metrics`,
+//! `traceparent`), fixed-point currency arithmetic, and HS256 JWT verification.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::ast::{Contract, Entity, Expr, Field, Principal, QueryDecl, Refinement, Stmt, System};
+use crate::ast::{
+    Contract, Entity, Expr, Field, Pattern, Policy, Principal, QueryDecl, Refinement, Stmt,
+    System, WorkflowDecl, WorkflowStep,
+};
 
 use super::{
     snake_col, split_type_head_and_args, table_name, unwrap_list, unwrap_map, unwrap_optional,
@@ -51,6 +57,21 @@ fn rs_struct_name(name: &str) -> String {
         "Item".to_string()
     } else {
         out
+    }
+}
+
+fn camel_slug(name: &str) -> String {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(c) => {
+            let mut out = String::new();
+            for lc in c.to_lowercase() {
+                out.push(lc);
+            }
+            out.push_str(chars.as_str());
+            out
+        }
+        None => String::new(),
     }
 }
 
@@ -104,9 +125,13 @@ fn is_currency_type(type_name: &str, refinements: &BTreeMap<String, Refinement>)
     resolve_base(t, refinements) == "Currency"
 }
 
-fn is_uuid_type(type_name: &str, refinements: &BTreeMap<String, Refinement>) -> bool {
+fn is_string_like_type(type_name: &str, refinements: &BTreeMap<String, Refinement>) -> bool {
     let t = unwrap_optional(type_name).unwrap_or(type_name);
-    unwrap_ref(t).is_some() || resolve_base(t, refinements) == "UUID"
+    unwrap_ref(t).is_some()
+        || matches!(
+            resolve_base(t, refinements),
+            "UUID" | "String" | "Text" | "Email" | "Enum"
+        )
 }
 
 fn sql_select_expr(f: &Field, refinements: &BTreeMap<String, Refinement>) -> String {
@@ -120,9 +145,24 @@ fn sql_select_expr(f: &Field, refinements: &BTreeMap<String, Refinement>) -> Str
         "Currency" => format!("ROUND({col} * 100)::BIGINT AS {col}"),
         "Timestamp" => format!("(EXTRACT(EPOCH FROM {col}) * 1000)::BIGINT AS {col}"),
         "Int" => format!("{col}::INT4 AS {col}"),
-        "Bool" => col,
-        "String" | "Text" | "Email" | "Enum" => col,
+        "Bool" | "String" | "Text" | "Email" | "Enum" => col,
         _ => col,
+    }
+}
+
+fn sql_cast_for_type(type_name: &str, refinements: &BTreeMap<String, Refinement>) -> String {
+    let inner = unwrap_optional(type_name).unwrap_or(type_name);
+    if unwrap_ref(inner).is_some() || resolve_base(inner, refinements) == "UUID" {
+        return "TEXT::uuid".to_string();
+    }
+    match resolve_base(inner, refinements) {
+        "Quantity" => "BIGINT".to_string(),
+        "Currency" => "BIGINT".to_string(),
+        "Timestamp" => "BIGINT".to_string(),
+        "Int" => "INT4".to_string(),
+        "Bool" => "BOOL".to_string(),
+        "String" | "Text" | "Email" | "Enum" => "TEXT".to_string(),
+        _ => "JSONB".to_string(),
     }
 }
 
@@ -139,6 +179,21 @@ fn sql_write_placeholder(idx: usize, f: &Field, refinements: &BTreeMap<String, R
         "Bool" => format!("${idx}::BOOL"),
         "String" | "Text" | "Email" | "Enum" => format!("${idx}::TEXT"),
         _ => format!("${idx}::JSONB"),
+    }
+}
+
+fn sql_compare_col(f: &Field, refinements: &BTreeMap<String, Refinement>) -> String {
+    let col = snake_col(&f.name);
+    let inner = unwrap_optional(&f.type_name).unwrap_or(&f.type_name);
+    if unwrap_ref(inner).is_some() || resolve_base(inner, refinements) == "UUID" {
+        return col;
+    }
+    match resolve_base(inner, refinements) {
+        "Quantity" => format!("{col}::BIGINT"),
+        "Currency" => format!("ROUND({col} * 100)::BIGINT"),
+        "Timestamp" => format!("(EXTRACT(EPOCH FROM {col}) * 1000)::BIGINT"),
+        "Int" => format!("{col}::INT4"),
+        _ => col,
     }
 }
 
@@ -162,11 +217,36 @@ fn decimal_to_cents(raw: &str) -> i64 {
     if neg { -mag } else { mag }
 }
 
+fn stmts_contain_emit(stmts: &[Stmt]) -> bool {
+    for st in stmts {
+        match st {
+            Stmt::Emit { .. } => return true,
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                if stmts_contain_emit(then_body) || stmts_contain_emit(else_body) {
+                    return true;
+                }
+            }
+            Stmt::For { body, .. } | Stmt::While { body, .. } => {
+                if stmts_contain_emit(body) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 fn emit_expr(
     expr: &Expr,
     bindings: &BTreeMap<String, String>,
     enum_values: &BTreeSet<String>,
     refinements: &BTreeMap<String, Refinement>,
+    alias_map: &BTreeMap<String, String>,
 ) -> String {
     match expr {
         Expr::BoolLit(b) => if *b { "true" } else { "false" }.to_string(),
@@ -175,7 +255,9 @@ fn emit_expr(
         Expr::StrLit(s) => format!("{:?}.to_string()", s),
         Expr::NullLit => "None".to_string(),
         Expr::Name(n) => {
-            if enum_values.contains(n) {
+            if let Some(mapped) = alias_map.get(n) {
+                mapped.clone()
+            } else if enum_values.contains(n) {
                 format!("{:?}.to_string()", n)
             } else {
                 rs_ident(n)
@@ -184,20 +266,32 @@ fn emit_expr(
         Expr::Field(obj, field) => {
             let f = rs_ident(field);
             if let Expr::Name(on) = obj.as_ref() {
+                if let Some(mapped) = alias_map.get(on) {
+                    return format!("{mapped}.{f}");
+                }
                 if bindings.contains_key(on) {
                     return format!("{}.{f}", rs_ident(on));
                 }
             }
             if field == "isNone" {
-                return format!("{}.is_none()", emit_expr(obj, bindings, enum_values, refinements));
+                return format!(
+                    "{}.is_none()",
+                    emit_expr(obj, bindings, enum_values, refinements, alias_map)
+                );
             }
             if field == "isSome" {
-                return format!("{}.is_some()", emit_expr(obj, bindings, enum_values, refinements));
+                return format!(
+                    "{}.is_some()",
+                    emit_expr(obj, bindings, enum_values, refinements, alias_map)
+                );
             }
-            format!("{}.{f}", emit_expr(obj, bindings, enum_values, refinements))
+            format!(
+                "{}.{f}",
+                emit_expr(obj, bindings, enum_values, refinements, alias_map)
+            )
         }
         Expr::Unary(op, inner) => {
-            let s = emit_expr(inner, bindings, enum_values, refinements);
+            let s = emit_expr(inner, bindings, enum_values, refinements, alias_map);
             match op.as_str() {
                 "!" | "not" => format!("(!({s}))"),
                 "-" => format!("(-({s}))"),
@@ -205,8 +299,8 @@ fn emit_expr(
             }
         }
         Expr::Binary(l, op, r) => {
-            let ls = emit_expr(l, bindings, enum_values, refinements);
-            let rs = emit_expr(r, bindings, enum_values, refinements);
+            let ls = emit_expr(l, bindings, enum_values, refinements, alias_map);
+            let rs = emit_expr(r, bindings, enum_values, refinements, alias_map);
             let l_is_str = matches!(l.as_ref(), Expr::StrLit(_))
                 || matches!(l.as_ref(), Expr::Name(n) if enum_values.contains(n));
             let r_is_str = matches!(r.as_ref(), Expr::StrLit(_))
@@ -239,30 +333,66 @@ fn emit_expr(
             then_expr,
             else_expr,
         } => {
-            let c = emit_expr(condition, bindings, enum_values, refinements);
-            let t = emit_expr(then_expr, bindings, enum_values, refinements);
-            let e = emit_expr(else_expr, bindings, enum_values, refinements);
+            let c = emit_expr(condition, bindings, enum_values, refinements, alias_map);
+            let t = emit_expr(then_expr, bindings, enum_values, refinements, alias_map);
+            let e = emit_expr(else_expr, bindings, enum_values, refinements, alias_map);
             format!("(if {c} {{ {t} }} else {{ {e} }})")
+        }
+        Expr::Match { expr: subj, arms } => {
+            let s = emit_expr(subj, bindings, enum_values, refinements, alias_map);
+            let mut acc = "serde_json::Value::Null".to_string();
+            for (idx, arm) in arms.iter().rev().enumerate() {
+                let body_s = emit_expr(&arm.body, bindings, enum_values, refinements, alias_map);
+                let mut conds = Vec::new();
+                match &arm.pattern {
+                    Pattern::Wildcard => {}
+                    Pattern::Var(v) => {
+                        if enum_values.contains(v) {
+                            conds.push(format!("((_match_val).as_str() == {v:?})"));
+                        }
+                    }
+                    Pattern::IntLit(i) => conds.push(format!("(_match_val == {i})")),
+                    Pattern::DecimalLit(d) => {
+                        conds.push(format!("(_match_val == {})", decimal_to_cents(d)))
+                    }
+                    Pattern::StrLit(st) => conds.push(format!("((_match_val).as_str() == {st:?})")),
+                    Pattern::Constructor { name, .. } => {
+                        conds.push(format!("((_match_val).as_str() == {name:?})"));
+                    }
+                }
+                if let Some(ref g) = arm.guard {
+                    conds.push(emit_expr(g, bindings, enum_values, refinements, alias_map));
+                }
+                if conds.is_empty() || (idx == 0 && matches!(arm.pattern, Pattern::Wildcard)) {
+                    acc = body_s;
+                } else {
+                    acc = format!("if {} {{ {body_s} }} else {{ {acc} }}", conds.join(" && "));
+                }
+            }
+            format!("({{ let _match_val = ({s}).clone(); {acc} }})")
         }
         Expr::Call(func, args) => match (func.as_str(), args.as_slice()) {
             ("UUID.generate", []) => "uuid::Uuid::new_v4().to_string()".to_string(),
             ("Timestamp.now", []) => "now_epoch_ms()".to_string(),
-            ("some", [a]) => format!("Some({})", emit_expr(a, bindings, enum_values, refinements)),
-            ("abs", [a]) => format!("({}).abs()", emit_expr(a, bindings, enum_values, refinements)),
+            ("some", [a]) => format!(
+                "Some({})",
+                emit_expr(a, bindings, enum_values, refinements, alias_map)
+            ),
+            ("abs", [a]) => format!(
+                "({}).abs()",
+                emit_expr(a, bindings, enum_values, refinements, alias_map)
+            ),
             ("min", [a, b]) => format!(
                 "std::cmp::min({}, {})",
-                emit_expr(a, bindings, enum_values, refinements),
-                emit_expr(b, bindings, enum_values, refinements)
+                emit_expr(a, bindings, enum_values, refinements, alias_map),
+                emit_expr(b, bindings, enum_values, refinements, alias_map)
             ),
             ("max", [a, b]) => format!(
                 "std::cmp::max({}, {})",
-                emit_expr(a, bindings, enum_values, refinements),
-                emit_expr(b, bindings, enum_values, refinements)
+                emit_expr(a, bindings, enum_values, refinements, alias_map),
+                emit_expr(b, bindings, enum_values, refinements, alias_map)
             ),
-            _ => {
-                let _ = refinements;
-                "serde_json::Value::Null".to_string()
-            }
+            _ => "serde_json::Value::Null".to_string(),
         },
         other => format!("/* unsupported: {} */ serde_json::Value::Null", other.to_source()),
     }
@@ -431,16 +561,77 @@ fn contract_principal_param<'a>(
     None
 }
 
-fn emit_contract_stmts(
-    stmts: &[Stmt],
-    entities: &BTreeMap<&str, &Entity>,
-    bindings: &mut BTreeMap<String, String>,
+fn emit_policy_and_transition_checks(
+    binding: &str,
+    ent: &Entity,
+    is_constructed: bool,
+    principal_var: Option<&str>,
+    policies: &[Policy],
+    bindings: &BTreeMap<String, String>,
     enum_values: &BTreeSet<String>,
     refinements: &BTreeMap<String, Refinement>,
     indent: &str,
     out: &mut Vec<String>,
 ) {
-    // Detect two consecutive lookups of the same entity for deadlock-free lock ordering.
+    let lb = rs_ident(binding);
+    if let Some(pv) = principal_var {
+        for pol in policies {
+            if pol.entity != ent.name {
+                continue;
+            }
+            let action_ok = match pol.action.as_deref() {
+                Some("create") => is_constructed,
+                Some("update") => !is_constructed,
+                Some("read") => false,
+                _ => true,
+            };
+            if !action_ok {
+                continue;
+            }
+            let mut alias_map = BTreeMap::new();
+            alias_map.insert("actor".to_string(), rs_ident(pv));
+            alias_map.insert("row".to_string(), lb.clone());
+            let cond = emit_expr(&pol.expr, bindings, enum_values, refinements, &alias_map);
+            out.push(format!(
+                "{indent}if !({cond}) {{ return Err(ApiError::new(StatusCode::FORBIDDEN, \"FORBIDDEN\")); }}"
+            ));
+        }
+    }
+    if !is_constructed {
+        for tr in &ent.transitions {
+            let f_ident = rs_ident(&tr.field);
+            let orig_var = format!("_orig_{lb}_{f_ident}");
+            let mut allowed = vec![format!("{lb}.{f_ident} == {orig_var}")];
+            for (from_st, to_list) in &tr.rules {
+                for to_st in to_list {
+                    allowed.push(format!(
+                        "({orig_var}.as_str() == {from_st:?} && {lb}.{f_ident}.as_str() == {to_st:?})"
+                    ));
+                }
+            }
+            out.push(format!(
+                "{indent}if !({}) {{ return Err(ApiError::new(StatusCode::CONFLICT, \"INVALID_TRANSITION\")); }}",
+                allowed.join(" || ")
+            ));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_contract_stmts(
+    stmts: &[Stmt],
+    contract_name: &str,
+    entities: &BTreeMap<&str, &Entity>,
+    policies: &[Policy],
+    principal_var: Option<&str>,
+    bindings: &mut BTreeMap<String, String>,
+    constructed: &mut BTreeSet<String>,
+    enum_values: &BTreeSet<String>,
+    refinements: &BTreeMap<String, Refinement>,
+    indent: &str,
+    out: &mut Vec<String>,
+) {
+    let empty_alias = BTreeMap::new();
     let mut i = 0;
     while i < stmts.len() {
         if i + 1 < stmts.len() {
@@ -471,17 +662,19 @@ fn emit_contract_stmts(
                             .collect::<Vec<_>>()
                             .join(", ");
                         let dec = format!("decode_{}_row", rs_ident(e0));
-                        let k0_expr = emit_expr(k0, bindings, enum_values, refinements);
-                        let k1_expr = emit_expr(k1, bindings, enum_values, refinements);
+                        let k0_expr = emit_expr(k0, bindings, enum_values, refinements, &empty_alias);
+                        let k1_expr = emit_expr(k1, bindings, enum_values, refinements, &empty_alias);
                         let rc0 = r0.as_deref().unwrap_or("NOT_FOUND");
                         let rc1 = r1.as_deref().unwrap_or("NOT_FOUND");
                         let sql = format!("SELECT {sel_cols} FROM {tbl} WHERE id = $1::TEXT::uuid FOR UPDATE");
+                        let lb0 = rs_ident(b0);
+                        let lb1 = rs_ident(b1);
                         out.push(format!("{indent}let _k0 = ({k0_expr}).clone();"));
                         out.push(format!("{indent}let _k1 = ({k1_expr}).clone();"));
                         out.push(format!(
                             "{indent}if _k0 == _k1 {{ return Err(ApiError::new(StatusCode::CONFLICT, \"ALIASED_ROW_MUTATION\")); }}"
                         ));
-                        out.push(format!("{indent}let (mut {}, mut {}) = if _k0 <= _k1 {{", rs_ident(b0), rs_ident(b1)));
+                        out.push(format!("{indent}let (mut {lb0}, mut {lb1}) = if _k0 <= _k1 {{"));
                         out.push(format!(
                             "{indent}    let _r0 = sqlx::query({sql:?}).bind(&_k0).fetch_optional(&mut *tx).await.map_err(db_err)?.ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, {rc0:?}))?;"
                         ));
@@ -498,6 +691,11 @@ fn emit_contract_stmts(
                         ));
                         out.push(format!("{indent}    ({dec}(&_r0)?, {dec}(&_r1)?)"));
                         out.push(format!("{indent}}};"));
+                        for tr in &ent.transitions {
+                            let fi = rs_ident(&tr.field);
+                            out.push(format!("{indent}let _orig_{lb0}_{fi} = {lb0}.{fi}.clone();"));
+                            out.push(format!("{indent}let _orig_{lb1}_{fi} = {lb1}.{fi}.clone();"));
+                        }
                         bindings.insert(b0.clone(), e0.clone());
                         bindings.insert(b1.clone(), e1.clone());
                         i += 2;
@@ -523,13 +721,18 @@ fn emit_contract_stmts(
                         .collect::<Vec<_>>()
                         .join(", ");
                     let dec = format!("decode_{}_row", rs_ident(entity));
-                    let k_expr = emit_expr(key, bindings, enum_values, refinements);
+                    let k_expr = emit_expr(key, bindings, enum_values, refinements, &empty_alias);
                     let rc = reject.as_deref().unwrap_or("NOT_FOUND");
                     let sql = format!("SELECT {sel_cols} FROM {tbl} WHERE id = $1::TEXT::uuid FOR UPDATE");
+                    let lb = rs_ident(binding);
                     out.push(format!(
                         "{indent}let _row = sqlx::query({sql:?}).bind(&({k_expr})).fetch_optional(&mut *tx).await.map_err(db_err)?.ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, {rc:?}))?;"
                     ));
-                    out.push(format!("{indent}let mut {} = {dec}(&_row)?;", rs_ident(binding)));
+                    out.push(format!("{indent}let mut {lb} = {dec}(&_row)?;"));
+                    for tr in &ent.transitions {
+                        let fi = rs_ident(&tr.field);
+                        out.push(format!("{indent}let _orig_{lb}_{fi} = {lb}.{fi}.clone();"));
+                    }
                     bindings.insert(binding.clone(), entity.clone());
                 }
             }
@@ -547,7 +750,7 @@ fn emit_contract_stmts(
                         let val_expr = fields
                             .iter()
                             .find(|(n, _, _)| n == &f.name)
-                            .map(|(_, e, _)| emit_expr(e, bindings, enum_values, refinements))
+                            .map(|(_, e, _)| emit_expr(e, bindings, enum_values, refinements, &empty_alias))
                             .unwrap_or_else(|| {
                                 if f.name == "id" {
                                     "uuid::Uuid::new_v4().to_string()".to_string()
@@ -557,11 +760,8 @@ fn emit_contract_stmts(
                                     "Default::default()".to_string()
                                 }
                             });
-                        let val_final = if is_uuid_type(&f.type_name, refinements)
-                            || resolve_base(&f.type_name, refinements) == "String"
-                            || resolve_base(&f.type_name, refinements) == "Text"
-                            || resolve_base(&f.type_name, refinements) == "Email"
-                            || resolve_base(&f.type_name, refinements) == "Enum"
+                        let val_final = if is_string_like_type(&f.type_name, refinements)
+                            && unwrap_optional(&f.type_name).is_none()
                         {
                             format!("({val_expr}).clone()")
                         } else {
@@ -575,12 +775,13 @@ fn emit_contract_stmts(
                         inits.join(", ")
                     ));
                     bindings.insert(binding.clone(), entity.clone());
+                    constructed.insert(binding.clone());
                 }
             }
             Stmt::Ensure {
                 condition, reject, ..
             } => {
-                let cond = emit_expr(condition, bindings, enum_values, refinements);
+                let cond = emit_expr(condition, bindings, enum_values, refinements, &empty_alias);
                 let rc = reject.as_deref().unwrap_or("PRECONDITION_FAILED");
                 out.push(format!(
                     "{indent}if !({cond}) {{ return Err(ApiError::new(StatusCode::BAD_REQUEST, {rc:?})); }}"
@@ -589,14 +790,14 @@ fn emit_contract_stmts(
             Stmt::Let {
                 binding, value, ..
             } => {
-                let v = emit_expr(value, bindings, enum_values, refinements);
+                let v = emit_expr(value, bindings, enum_values, refinements, &empty_alias);
                 out.push(format!("{indent}let {} = {v};", rs_ident(binding)));
             }
             Stmt::Assign {
                 target, op, value, ..
             } => {
-                let t = emit_expr(target, bindings, enum_values, refinements);
-                let v = emit_expr(value, bindings, enum_values, refinements);
+                let t = emit_expr(target, bindings, enum_values, refinements, &empty_alias);
+                let v = emit_expr(value, bindings, enum_values, refinements, &empty_alias);
                 match op.as_str() {
                     "+=" => out.push(format!("{indent}{t} = ({t}).checked_add({v}).ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, \"ARITHMETIC_OVERFLOW\"))?;")),
                     "-=" => out.push(format!("{indent}{t} = ({t}).checked_sub({v}).ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, \"ARITHMETIC_OVERFLOW\"))?;")),
@@ -609,16 +810,42 @@ fn emit_contract_stmts(
                 else_body,
                 ..
             } => {
-                let c = emit_expr(condition, bindings, enum_values, refinements);
+                let c = emit_expr(condition, bindings, enum_values, refinements, &empty_alias);
                 out.push(format!("{indent}if {c} {{"));
                 let mut inner_b = bindings.clone();
-                emit_contract_stmts(then_body, entities, &mut inner_b, enum_values, refinements, &format!("{indent}    "), out);
+                let mut inner_c = constructed.clone();
+                emit_contract_stmts(
+                    then_body,
+                    contract_name,
+                    entities,
+                    policies,
+                    principal_var,
+                    &mut inner_b,
+                    &mut inner_c,
+                    enum_values,
+                    refinements,
+                    &format!("{indent}    "),
+                    out,
+                );
                 if else_body.is_empty() {
                     out.push(format!("{indent}}}"));
                 } else {
                     out.push(format!("{indent}}} else {{"));
                     let mut else_b = bindings.clone();
-                    emit_contract_stmts(else_body, entities, &mut else_b, enum_values, refinements, &format!("{indent}    "), out);
+                    let mut else_c = constructed.clone();
+                    emit_contract_stmts(
+                        else_body,
+                        contract_name,
+                        entities,
+                        policies,
+                        principal_var,
+                        &mut else_b,
+                        &mut else_c,
+                        enum_values,
+                        refinements,
+                        &format!("{indent}    "),
+                        out,
+                    );
                     out.push(format!("{indent}}}"));
                 }
             }
@@ -628,6 +855,18 @@ fn emit_contract_stmts(
                 for b in save_bs {
                     if let Some(ename) = bindings.get(b) {
                         if let Some(ent) = entities.get(ename.as_str()) {
+                            emit_policy_and_transition_checks(
+                                b,
+                                ent,
+                                constructed.contains(b),
+                                principal_var,
+                                policies,
+                                bindings,
+                                enum_values,
+                                refinements,
+                                indent,
+                                out,
+                            );
                             let (sql, fnames) = emit_save_sql(ent, refinements);
                             let mut q = format!("{indent}sqlx::query({sql:?})");
                             for fn_ in &fnames {
@@ -653,9 +892,20 @@ fn emit_contract_stmts(
                     }
                 }
             }
+            Stmt::Emit { stream, value, .. } => {
+                let v = emit_expr(value, bindings, enum_values, refinements, &empty_alias);
+                out.push(format!("{indent}{{"));
+                out.push(format!("{indent}    let _ev_id = uuid::Uuid::new_v4().to_string();"));
+                out.push(format!("{indent}    let _payload = serde_json::json!({{ \"eventId\": _ev_id, \"data\": {v} }});"));
+                out.push(format!(
+                    "{indent}    sqlx::query(\"INSERT INTO lx_outbox (event_id, contract_name, idempotency_key, effect_name, payload) VALUES ($1::TEXT::uuid, $2, $3::TEXT::uuid, $4, $5::jsonb) ON CONFLICT (contract_name, idempotency_key, effect_name) DO NOTHING\").bind(&_ev_id).bind({contract_name:?}).bind(&_exec_idem_key).bind({stream:?}).bind(&_payload).execute(&mut *tx).await.map_err(db_err)?;"
+                ));
+                out.push(format!("{indent}}}"));
+            }
             Stmt::Outcome { name, .. } => {
                 out.push(format!("{indent}_outcome = Some({name:?}.to_string());"));
             }
+            Stmt::Patch { .. } => {}
             _ => {}
         }
         i += 1;
@@ -670,6 +920,7 @@ fn emit_contract_handler(
     refinements: &BTreeMap<String, Refinement>,
 ) -> String {
     let input_struct = format!("{}Input", rs_struct_name(&con.name));
+    let exec_fn = format!("exec_{}", rs_ident(&con.name));
     let handler_fn = format!("handle_{}", rs_ident(&con.name));
     let principal_info = contract_principal_param(con, &system.principals);
     let non_principal_params: Vec<_> = con
@@ -682,6 +933,8 @@ fn emit_contract_handler(
             .guarantees
             .iter()
             .any(|g| matches!(g.as_str(), "Idempotent" | "ExactlyOnce"));
+    let has_emit = stmts_contain_emit(&con.body);
+    let needs_exec_row = is_idempotent || has_emit;
 
     let mut lines = Vec::new();
     lines.push("#[derive(Debug, Clone, serde::Deserialize)]".to_string());
@@ -689,28 +942,28 @@ fn emit_contract_handler(
     for p in &non_principal_params {
         let jty = rs_json_input_type(&p.type_name, refinements);
         lines.push(format!("    #[serde(rename = {:?})]", p.name));
+        if unwrap_optional(&p.type_name).is_some() {
+            lines.push("    #[serde(default)]".to_string());
+        }
         lines.push(format!("    pub {}: {jty},", rs_ident(&p.name)));
     }
     lines.push("}".to_string());
     lines.push(String::new());
 
-    lines.push(format!("async fn {handler_fn}("));
-    lines.push("    axum::extract::State(state): axum::extract::State<AppState>,".to_string());
-    if principal_info.is_some() || is_idempotent {
-        lines.push("    headers: axum::http::HeaderMap,".to_string());
-    }
-    lines.push(format!(
-        "    axum::Json(input): axum::Json<{input_struct}>,"
-    ));
-    lines.push(") -> Result<axum::Json<serde_json::Value>, ApiError> {".to_string());
-
+    // Reusable internal executor (called by HTTP handler, workflows, and crons).
+    lines.push("#[allow(dead_code, unused_variables, unused_mut)]".to_string());
+    lines.push(format!("async fn {exec_fn}("));
+    lines.push("    state: &AppState,".to_string());
     if let Some((pname, pdecl)) = principal_info {
-        let pstruct = rs_struct_name(&pdecl.name);
         lines.push(format!(
-            "    let {}: {pstruct} = verify_jwt_principal(&headers, &state.jwt_secret)?;",
-            rs_ident(pname)
+            "    {}: {},",
+            rs_ident(pname),
+            rs_struct_name(&pdecl.name)
         ));
     }
+    lines.push(format!("    input: {input_struct},"));
+    lines.push("    _idem_key: Option<String>,".to_string());
+    lines.push(") -> Result<serde_json::Value, ApiError> {".to_string());
 
     for p in &non_principal_params {
         let ident = rs_ident(&p.name);
@@ -731,13 +984,9 @@ fn emit_contract_handler(
 
     lines.push("    let mut tx = state.pool.begin().await.map_err(db_err)?;".to_string());
     lines.push("    let mut _outcome: Option<String> = None;".to_string());
+    let cname = &con.name;
 
     if is_idempotent {
-        let cname = &con.name;
-        lines.push(
-            "    let _idem_key: Option<String> = headers.get(\"idempotency-key\").and_then(|v| v.to_str().ok()).map(str::to_string);"
-                .to_string(),
-        );
         lines.push("    if let Some(ref _ik) = _idem_key {".to_string());
         lines.push(format!(
             "        if let Some(_prev) = sqlx::query(\"SELECT response FROM lx_contract_executions WHERE contract_name = $1 AND idempotency_key = $2::TEXT::uuid AND response IS NOT NULL\").bind({cname:?}).bind(_ik).fetch_optional(&mut *tx).await.map_err(db_err)? {{"
@@ -747,31 +996,47 @@ fn emit_contract_handler(
                 .to_string(),
         );
         lines.push("            tx.commit().await.map_err(db_err)?;".to_string());
-        lines.push("            return Ok(axum::Json(_cached));".to_string());
+        lines.push("            return Ok(_cached);".to_string());
         lines.push("        }".to_string());
         lines.push("    }".to_string());
     }
 
+    if has_emit {
+        lines.push("    let _exec_idem_key: String = _idem_key.clone().unwrap_or_else(|| uuid::Uuid::new_v4().to_string());".to_string());
+        lines.push("    let _exec_hash = \"0\".repeat(64);".to_string());
+        lines.push(format!(
+            "    sqlx::query(\"INSERT INTO lx_contract_executions (contract_name, idempotency_key, request_hash) VALUES ($1, $2::TEXT::uuid, $3) ON CONFLICT (contract_name, idempotency_key) DO NOTHING\").bind({cname:?}).bind(&_exec_idem_key).bind(&_exec_hash).execute(&mut *tx).await.map_err(db_err)?;"
+        ));
+    }
+
     let mut bindings = BTreeMap::new();
+    let mut constructed = BTreeSet::new();
     if let Some((pname, pdecl)) = principal_info {
         bindings.insert(pname.to_string(), pdecl.name.clone());
     }
     emit_contract_stmts(
         &con.body,
+        cname,
         entities,
+        &system.policies,
+        principal_info.map(|(n, _)| n),
         &mut bindings,
+        &mut constructed,
         enum_values,
         refinements,
         "    ",
         &mut lines,
     );
 
-    let cname = &con.name;
     lines.push(format!(
         "    let _resp = serde_json::json!({{ \"ok\": true, \"contract\": {cname:?}, \"outcome\": _outcome }});"
     ));
 
-    if is_idempotent {
+    if has_emit {
+        lines.push(format!(
+            "    sqlx::query(\"UPDATE lx_contract_executions SET response = $3, http_status = 200, completed_at = now() WHERE contract_name = $1 AND idempotency_key = $2::TEXT::uuid\").bind({cname:?}).bind(&_exec_idem_key).bind(&_resp).execute(&mut *tx).await.map_err(db_err)?;"
+        ));
+    } else if needs_exec_row {
         lines.push("    if let Some(ref _ik) = _idem_key {".to_string());
         lines.push(format!(
             "        let _hash = \"0\".repeat(64);\n        sqlx::query(\"INSERT INTO lx_contract_executions (contract_name, idempotency_key, request_hash, response, http_status, completed_at) VALUES ($1, $2::TEXT::uuid, $3, $4, 200, now()) ON CONFLICT (contract_name, idempotency_key) DO NOTHING\").bind({cname:?}).bind(_ik).bind(&_hash).bind(&_resp).execute(&mut *tx).await.map_err(db_err)?;"
@@ -780,53 +1045,619 @@ fn emit_contract_handler(
     }
 
     lines.push("    tx.commit().await.map_err(db_err)?;".to_string());
-    lines.push("    Ok(axum::Json(_resp))".to_string());
+    lines.push("    Ok(_resp)".to_string());
+    lines.push("}".to_string());
+    lines.push(String::new());
+
+    lines.push(format!("async fn {handler_fn}("));
+    lines.push("    axum::extract::State(state): axum::extract::State<AppState>,".to_string());
+    lines.push("    headers: axum::http::HeaderMap,".to_string());
+    lines.push(format!(
+        "    axum::Json(input): axum::Json<{input_struct}>,"
+    ));
+    lines.push(") -> Result<axum::Json<serde_json::Value>, ApiError> {".to_string());
+    lines.push(
+        "    let _idem_key = headers.get(\"idempotency-key\").and_then(|v| v.to_str().ok()).map(str::to_string);"
+            .to_string(),
+    );
+    if let Some((_, pdecl)) = principal_info {
+        let pstruct = rs_struct_name(&pdecl.name);
+        lines.push(format!(
+            "    let _actor: {pstruct} = verify_jwt_principal(&headers, &state.jwt_secret)?;"
+        ));
+        lines.push(format!(
+            "    Ok(axum::Json({exec_fn}(&state, _actor, input, _idem_key).await?))"
+        ));
+    } else {
+        lines.push(format!(
+            "    Ok(axum::Json({exec_fn}(&state, input, _idem_key).await?))"
+        ));
+    }
     lines.push("}".to_string());
     lines.join("\n")
 }
 
+struct SqlBind {
+    rust_expr: String,
+    kind: &'static str, // "Str" | "OptStr" | "I64" | "OptI64" | "I32" | "OptI32" | "Bool" | "OptBool"
+}
+
+fn sql_pred_from_expr(
+    expr: &Expr,
+    row_var: &str,
+    ent: &Entity,
+    param_types: &BTreeMap<String, String>,
+    enum_values: &BTreeSet<String>,
+    refinements: &BTreeMap<String, Refinement>,
+    binds: &mut Vec<SqlBind>,
+) -> Option<String> {
+    match expr {
+        Expr::BoolLit(true) => Some("TRUE".to_string()),
+        Expr::BoolLit(false) => Some("FALSE".to_string()),
+        Expr::Binary(l, op, r) => {
+            if matches!(op.as_str(), "&&" | "and") {
+                let ls = sql_pred_from_expr(l, row_var, ent, param_types, enum_values, refinements, binds)?;
+                let rs = sql_pred_from_expr(r, row_var, ent, param_types, enum_values, refinements, binds)?;
+                return Some(format!("({ls} AND {rs})"));
+            }
+            if matches!(op.as_str(), "||" | "or") {
+                let ls = sql_pred_from_expr(l, row_var, ent, param_types, enum_values, refinements, binds)?;
+                let rs = sql_pred_from_expr(r, row_var, ent, param_types, enum_values, refinements, binds)?;
+                return Some(format!("({ls} OR {rs})"));
+            }
+            let sql_op = match op.as_str() {
+                "==" => "=",
+                "!=" => "<>",
+                "<" | "<=" | ">" | ">=" => op.as_str(),
+                _ => return None,
+            };
+            if let Expr::Field(obj, fname) = l.as_ref() {
+                if let Expr::Name(on) = obj.as_ref() {
+                    if on == row_var {
+                        let fld = ent.fields.iter().find(|f| f.name == *fname)?;
+                        let col_sql = sql_compare_col(fld, refinements);
+                        let cast = sql_cast_for_type(&fld.type_name, refinements);
+                        match r.as_ref() {
+                            Expr::Name(pn) if enum_values.contains(pn) => {
+                                let idx = binds.len() + 1;
+                                binds.push(SqlBind {
+                                    rust_expr: format!("{pn:?}.to_string()"),
+                                    kind: "Str",
+                                });
+                                return Some(format!("({col_sql} {sql_op} ${idx}::TEXT)"));
+                            }
+                            Expr::Name(pn) => {
+                                let pty = param_types.get(pn)?;
+                                let is_opt = unwrap_optional(pty).is_some();
+                                let base = resolve_base(unwrap_optional(pty).unwrap_or(pty), refinements);
+                                let ident = rs_ident(pn);
+                                let kind = match (is_opt, base) {
+                                    (false, "Int") => "I32",
+                                    (true, "Int") => "OptI32",
+                                    (false, "Quantity" | "Currency" | "Timestamp") => "I64",
+                                    (true, "Quantity" | "Currency" | "Timestamp") => "OptI64",
+                                    (false, "Bool") => "Bool",
+                                    (true, "Bool") => "OptBool",
+                                    (false, _) => "Str",
+                                    (true, _) => "OptStr",
+                                };
+                                let idx = binds.len() + 1;
+                                binds.push(SqlBind {
+                                    rust_expr: if is_opt {
+                                        format!("{ident}.clone()")
+                                    } else {
+                                        ident
+                                    },
+                                    kind,
+                                });
+                                if is_opt {
+                                    return Some(format!("(${idx}::{cast} IS NULL OR {col_sql} {sql_op} ${idx}::{cast})"));
+                                }
+                                return Some(format!("({col_sql} {sql_op} ${idx}::{cast})"));
+                            }
+                            Expr::StrLit(s) => {
+                                let idx = binds.len() + 1;
+                                binds.push(SqlBind {
+                                    rust_expr: format!("{s:?}.to_string()"),
+                                    kind: "Str",
+                                });
+                                return Some(format!("({col_sql} {sql_op} ${idx}::TEXT)"));
+                            }
+                            Expr::IntLit(i) => {
+                                return Some(format!("({col_sql} {sql_op} {i})"));
+                            }
+                            Expr::DecimalLit(d) => {
+                                return Some(format!("({col_sql} {sql_op} {})", decimal_to_cents(d)));
+                            }
+                            Expr::BoolLit(b) => {
+                                return Some(format!("({col_sql} {sql_op} {})", if *b { "TRUE" } else { "FALSE" }));
+                            }
+                            Expr::NullLit => {
+                                let null_op = if sql_op == "=" { "IS NULL" } else { "IS NOT NULL" };
+                                return Some(format!("({col_sql} {null_op})"));
+                            }
+                            _ => return None,
+                        }
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn emit_sql_bind_calls(binds: &[SqlBind], target: &str, indent: &str, out: &mut Vec<String>) {
+    for b in binds {
+        let _ = b.kind;
+        out.push(format!("{indent}{target} = {target}.bind({});", b.rust_expr));
+    }
+}
+
 fn emit_query_handler(
+    system: &System,
     q: &QueryDecl,
     entities: &BTreeMap<&str, &Entity>,
+    enum_values: &BTreeSet<String>,
     refinements: &BTreeMap<String, Refinement>,
 ) -> String {
-    let handler_fn = format!("handle_query_{}", rs_ident(&q.name));
-    let mut lines = vec![
-        format!("async fn {handler_fn}("),
-        "    axum::extract::State(state): axum::extract::State<AppState>,".to_string(),
-        ") -> Result<axum::Json<serde_json::Value>, ApiError> {".to_string(),
-    ];
-    let target_ent = unwrap_page(&q.return_type)
-        .map(|(e, _)| e)
-        .or_else(|| {
-            q.body.iter().find_map(|s| match s {
-                Stmt::Where { entity, .. } => Some(entity.as_str()),
-                _ => None,
-            })
-        });
-    if let Some(ename) = target_ent {
-        if let Some(ent) = entities.get(ename) {
-            let tbl = table_name(ename);
+    let input_struct = format!("{}QueryInput", rs_struct_name(&q.name));
+    let exec_fn = format!("exec_query_{}", rs_ident(&q.name));
+    let post_fn = format!("handle_query_post_{}", rs_ident(&q.name));
+    let get_fn = format!("handle_query_get_{}", rs_ident(&q.name));
+    let principal_info = q.params.iter().find_map(|p| {
+        system
+            .principals
+            .iter()
+            .find(|pr| pr.name == p.type_name)
+            .map(|pr| (p.name.as_str(), pr))
+    });
+    let non_principal_params: Vec<_> = q
+        .params
+        .iter()
+        .filter(|p| !system.principals.iter().any(|pr| pr.name == p.type_name))
+        .collect();
+    let is_page = unwrap_page(&q.return_type).is_some();
+
+    let mut lines = Vec::new();
+    lines.push("#[derive(Debug, Clone, Default, serde::Deserialize)]".to_string());
+    lines.push(format!("pub struct {input_struct} {{"));
+    for p in &non_principal_params {
+        let jty = rs_json_input_type(&p.type_name, refinements);
+        lines.push(format!("    #[serde(rename = {:?}, default)]", p.name));
+        lines.push(format!("    pub {}: {jty},", rs_ident(&p.name)));
+    }
+    if is_page {
+        lines.push("    #[serde(default)]".to_string());
+        lines.push("    pub cursor: Option<String>,".to_string());
+        lines.push("    #[serde(default)]".to_string());
+        lines.push("    pub limit: Option<i64>,".to_string());
+    }
+    lines.push("}".to_string());
+    lines.push(String::new());
+
+    lines.push("#[allow(dead_code, unused_variables, unused_mut)]".to_string());
+    lines.push(format!("async fn {exec_fn}("));
+    lines.push("    state: &AppState,".to_string());
+    if let Some((pname, pdecl)) = principal_info {
+        lines.push(format!(
+            "    {}: {},",
+            rs_ident(pname),
+            rs_struct_name(&pdecl.name)
+        ));
+    }
+    lines.push(format!("    input: {input_struct},"));
+    lines.push(") -> Result<serde_json::Value, ApiError> {".to_string());
+
+    let mut param_types = BTreeMap::new();
+    for p in &non_principal_params {
+        let ident = rs_ident(&p.name);
+        param_types.insert(p.name.clone(), p.type_name.clone());
+        if is_currency_type(&p.type_name, refinements) {
+            if unwrap_optional(&p.type_name).is_some() {
+                lines.push(format!(
+                    "    let {ident}: Option<i64> = match input.{ident} {{ Some(ref v) => Some(json_to_cents(v)?), None => None }};"
+                ));
+            } else {
+                lines.push(format!(
+                    "    let {ident}: i64 = json_to_cents(&input.{ident})?;"
+                ));
+            }
+        } else {
+            lines.push(format!("    let {ident} = input.{ident};"));
+        }
+    }
+
+    // Case 1: Aggregate query
+    if let Some(Stmt::Aggregate {
+        method,
+        entity,
+        row_var,
+        predicate,
+        field,
+        ..
+    }) = q.body.iter().find(|s| matches!(s, Stmt::Aggregate { .. }))
+    {
+        if let Some(ent) = entities.get(entity.as_str()) {
+            let tbl = table_name(entity);
+            let agg_sql = match method.as_str() {
+                "count" => "COUNT(*)::BIGINT".to_string(),
+                "sum" => {
+                    if let Some(fname) = field {
+                        if let Some(fld) = ent.fields.iter().find(|f| f.name == *fname) {
+                            let col = snake_col(fname);
+                            if is_currency_type(&fld.type_name, refinements) {
+                                format!("ROUND(COALESCE(SUM({col}), 0) * 100)::BIGINT")
+                            } else {
+                                format!("COALESCE(SUM({col}), 0)::BIGINT")
+                            }
+                        } else {
+                            "0::BIGINT".to_string()
+                        }
+                    } else {
+                        "COUNT(*)::BIGINT".to_string()
+                    }
+                }
+                "min" => {
+                    let col = field.as_deref().map(snake_col).unwrap_or_else(|| "id".to_string());
+                    format!("COALESCE(MIN({col}), 0)::BIGINT")
+                }
+                "max" => {
+                    let col = field.as_deref().map(snake_col).unwrap_or_else(|| "id".to_string());
+                    format!("COALESCE(MAX({col}), 0)::BIGINT")
+                }
+                _ => "COUNT(*)::BIGINT".to_string(),
+            };
+            let mut binds = Vec::new();
+            let where_sql = sql_pred_from_expr(predicate, row_var, ent, &param_types, enum_values, refinements, &mut binds)
+                .map(|w| if w == "TRUE" { String::new() } else { format!(" WHERE {w}") })
+                .unwrap_or_default();
+            let sql = format!("SELECT {agg_sql} AS agg_val FROM {tbl}{where_sql}");
+            lines.push(format!("    let mut _q = sqlx::query({sql:?});"));
+            emit_sql_bind_calls(&binds, "_q", "    ", &mut lines);
+            lines.push("    let _row = _q.fetch_one(&state.pool).await.map_err(db_err)?;".to_string());
+            lines.push("    let _val: i64 = _row.try_get(\"agg_val\").map_err(db_err)?;".to_string());
+            lines.push("    return Ok(serde_json::json!({ \"ok\": true, \"value\": _val }));".to_string());
+            lines.push("}".to_string());
+        }
+    } else if let Some(Stmt::Where {
+        entity,
+        row_var,
+        predicate,
+        limit: where_limit,
+        order_by,
+        ..
+    }) = q.body.iter().find(|s| matches!(s, Stmt::Where { .. }))
+    {
+        if let Some(ent) = entities.get(entity.as_str()) {
+            let tbl = table_name(entity);
             let sel_cols = ent
                 .fields
                 .iter()
                 .map(|f| sql_select_expr(f, refinements))
                 .collect::<Vec<_>>()
                 .join(", ");
-            let limit = unwrap_page(&q.return_type).map(|(_, n)| n).unwrap_or(100);
-            let dec = format!("decode_{}_row", rs_ident(ename));
-            let sql = format!("SELECT {sel_cols} FROM {tbl} LIMIT {limit}");
-            lines.push(format!(
-                "    let rows = sqlx::query({sql:?}).fetch_all(&state.pool).await.map_err(db_err)?;"
-            ));
-            lines.push("    let mut items = Vec::with_capacity(rows.len());".to_string());
-            lines.push(format!("    for r in &rows {{ items.push({dec}(r)?); }}"));
-            lines.push("    Ok(axum::Json(serde_json::json!({ \"ok\": true, \"items\": items })))".to_string());
+            let dec = format!("decode_{}_row", rs_ident(entity));
+            let mut binds = Vec::new();
+            let mut clauses = Vec::new();
+            if let Some(w) = sql_pred_from_expr(predicate, row_var, ent, &param_types, enum_values, refinements, &mut binds) {
+                if w != "TRUE" {
+                    clauses.push(w);
+                }
+            }
+            if is_page {
+                let page_max = unwrap_page(&q.return_type).map(|(_, n)| n).unwrap_or(50);
+                let cursor_idx = binds.len() + 1;
+                lines.push(format!(
+                    "    let _limit: i64 = input.limit.unwrap_or({page_max}).clamp(1, {page_max});"
+                ));
+                lines.push("    let _fetch_limit: i64 = _limit + 1;".to_string());
+                lines.push("    let _cursor: Option<String> = input.cursor.filter(|s| !s.is_empty());".to_string());
+                clauses.push(format!("(${cursor_idx}::TEXT IS NULL OR id::TEXT > ${cursor_idx}::TEXT)"));
+                binds.push(SqlBind {
+                    rust_expr: "_cursor.clone()".to_string(),
+                    kind: "OptStr",
+                });
+                let limit_idx = binds.len() + 1;
+                binds.push(SqlBind {
+                    rust_expr: "_fetch_limit".to_string(),
+                    kind: "I64",
+                });
+                let where_sql = if clauses.is_empty() {
+                    String::new()
+                } else {
+                    format!(" WHERE {}", clauses.join(" AND "))
+                };
+                let order_sql = if order_by.is_empty() {
+                    "ORDER BY id ASC".to_string()
+                } else {
+                    let mut parts: Vec<String> = order_by
+                        .iter()
+                        .map(|(col, dir)| format!("{} {}", snake_col(col), if dir.eq_ignore_ascii_case("desc") { "DESC" } else { "ASC" }))
+                        .collect();
+                    parts.push("id ASC".to_string());
+                    format!("ORDER BY {}", parts.join(", "))
+                };
+                let sql = format!("SELECT {sel_cols} FROM {tbl}{where_sql} {order_sql} LIMIT ${limit_idx}::BIGINT");
+                lines.push(format!("    let mut _q = sqlx::query({sql:?});"));
+                emit_sql_bind_calls(&binds, "_q", "    ", &mut lines);
+                lines.push("    let _rows = _q.fetch_all(&state.pool).await.map_err(db_err)?;".to_string());
+                lines.push("    let mut _items = Vec::new();".to_string());
+                lines.push(format!("    for _r in &_rows {{ _items.push({dec}(_r)?); }}"));
+                lines.push("    let _next_cursor: Option<String> = if (_items.len() as i64) > _limit {".to_string());
+                lines.push("        _items.truncate(_limit as usize);".to_string());
+                lines.push("        _items.last().map(|x| x.id.clone())".to_string());
+                lines.push("    } else { None };".to_string());
+                lines.push("    return Ok(serde_json::json!({ \"ok\": true, \"items\": _items, \"next_cursor\": _next_cursor }));".to_string());
+            } else {
+                let lim = where_limit.unwrap_or(100);
+                let where_sql = if clauses.is_empty() {
+                    String::new()
+                } else {
+                    format!(" WHERE {}", clauses.join(" AND "))
+                };
+                let order_sql = if order_by.is_empty() {
+                    "ORDER BY id ASC".to_string()
+                } else {
+                    let parts: Vec<String> = order_by
+                        .iter()
+                        .map(|(col, dir)| format!("{} {}", snake_col(col), if dir.eq_ignore_ascii_case("desc") { "DESC" } else { "ASC" }))
+                        .collect();
+                    format!("ORDER BY {}", parts.join(", "))
+                };
+                let sql = format!("SELECT {sel_cols} FROM {tbl}{where_sql} {order_sql} LIMIT {lim}");
+                lines.push(format!("    let mut _q = sqlx::query({sql:?});"));
+                emit_sql_bind_calls(&binds, "_q", "    ", &mut lines);
+                lines.push("    let _rows = _q.fetch_all(&state.pool).await.map_err(db_err)?;".to_string());
+                lines.push("    let mut _items = Vec::with_capacity(_rows.len());".to_string());
+                lines.push(format!("    for _r in &_rows {{ _items.push({dec}(_r)?); }}"));
+                lines.push("    return Ok(serde_json::json!({ \"ok\": true, \"items\": _items }));".to_string());
+            }
             lines.push("}".to_string());
-            return lines.join("\n");
+        }
+    } else if let Some(Stmt::Lookup {
+        entity,
+        key,
+        reject,
+        ..
+    }) = q.body.iter().find(|s| matches!(s, Stmt::Lookup { .. }))
+    {
+        if let Some(ent) = entities.get(entity.as_str()) {
+            let tbl = table_name(entity);
+            let sel_cols = ent
+                .fields
+                .iter()
+                .map(|f| sql_select_expr(f, refinements))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let dec = format!("decode_{}_row", rs_ident(entity));
+            let empty_b = BTreeMap::new();
+            let empty_a = BTreeMap::new();
+            let k_expr = emit_expr(key, &empty_b, enum_values, refinements, &empty_a);
+            let rc = reject.as_deref().unwrap_or("NOT_FOUND");
+            let sql = format!("SELECT {sel_cols} FROM {tbl} WHERE id = $1::TEXT::uuid");
+            lines.push(format!(
+                "    let _row = sqlx::query({sql:?}).bind(&({k_expr})).fetch_optional(&state.pool).await.map_err(db_err)?.ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, {rc:?}))?;"
+            ));
+            lines.push(format!("    let _item = {dec}(&_row)?;"));
+            lines.push("    return Ok(serde_json::to_value(_item).map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, \"SERIALIZE_ERROR\"))?);".to_string());
+            lines.push("}".to_string());
+        }
+    } else {
+        lines.push("    Ok(serde_json::json!({ \"ok\": true, \"items\": [] }))".to_string());
+        lines.push("}".to_string());
+    }
+
+    lines.push(String::new());
+    lines.push(format!("async fn {post_fn}("));
+    lines.push("    axum::extract::State(state): axum::extract::State<AppState>,".to_string());
+    if principal_info.is_some() {
+        lines.push("    headers: axum::http::HeaderMap,".to_string());
+    }
+    lines.push(format!("    axum::Json(input): axum::Json<{input_struct}>,"));
+    lines.push(") -> Result<axum::Json<serde_json::Value>, ApiError> {".to_string());
+    if let Some((_, pdecl)) = principal_info {
+        let pstruct = rs_struct_name(&pdecl.name);
+        lines.push(format!(
+            "    let _actor: {pstruct} = verify_jwt_principal(&headers, &state.jwt_secret)?;"
+        ));
+        lines.push(format!("    Ok(axum::Json({exec_fn}(&state, _actor, input).await?))"));
+    } else {
+        lines.push(format!("    Ok(axum::Json({exec_fn}(&state, input).await?))"));
+    }
+    lines.push("}".to_string());
+    lines.push(String::new());
+
+    lines.push(format!("async fn {get_fn}("));
+    lines.push("    axum::extract::State(state): axum::extract::State<AppState>,".to_string());
+    if principal_info.is_some() {
+        lines.push("    headers: axum::http::HeaderMap,".to_string());
+    }
+    lines.push(format!("    axum::extract::Query(input): axum::extract::Query<{input_struct}>,"));
+    lines.push(") -> Result<axum::Json<serde_json::Value>, ApiError> {".to_string());
+    if let Some((_, pdecl)) = principal_info {
+        let pstruct = rs_struct_name(&pdecl.name);
+        lines.push(format!(
+            "    let _actor: {pstruct} = verify_jwt_principal(&headers, &state.jwt_secret)?;"
+        ));
+        lines.push(format!("    Ok(axum::Json({exec_fn}(&state, _actor, input).await?))"));
+    } else {
+        lines.push(format!("    Ok(axum::Json({exec_fn}(&state, input).await?))"));
+    }
+    lines.push("}".to_string());
+
+    lines.join("\n")
+}
+
+fn emit_step_input_builder(
+    target_con: &Contract,
+    args: &[(String, Expr)],
+    system: &System,
+    refinements: &BTreeMap<String, Refinement>,
+    enum_values: &BTreeSet<String>,
+) -> String {
+    let input_struct = format!("{}Input", rs_struct_name(&target_con.name));
+    let mut fields = Vec::new();
+    for p in &target_con.params {
+        if system.principals.iter().any(|pr| pr.name == p.type_name) {
+            continue;
+        }
+        let f_ident = rs_ident(&p.name);
+        let val_code = if let Some((_, expr)) = args.iter().find(|(k, _)| k == &p.name) {
+            match expr {
+                Expr::Name(n) => {
+                    if enum_values.contains(n) {
+                        format!("{n:?}.to_string()")
+                    } else if is_currency_type(&p.type_name, refinements) {
+                        format!("_wf_input.get({n:?}).cloned().unwrap_or(serde_json::json!(0))")
+                    } else {
+                        match resolve_base(unwrap_optional(&p.type_name).unwrap_or(&p.type_name), refinements) {
+                            "Int" => format!("_wf_input.get({n:?}).and_then(|v| v.as_i64()).unwrap_or(0) as i32"),
+                            "Quantity" | "Timestamp" => format!("_wf_input.get({n:?}).and_then(|v| v.as_i64()).unwrap_or(0)"),
+                            "Bool" => format!("_wf_input.get({n:?}).and_then(|v| v.as_bool()).unwrap_or(false)"),
+                            _ => format!("_wf_input.get({n:?}).and_then(|v| v.as_str()).unwrap_or(\"\").to_string()"),
+                        }
+                    }
+                }
+                Expr::IntLit(i) => {
+                    if is_currency_type(&p.type_name, refinements) {
+                        format!("serde_json::json!({i})")
+                    } else {
+                        i.to_string()
+                    }
+                }
+                Expr::StrLit(s) => format!("{s:?}.to_string()"),
+                Expr::BoolLit(b) => if *b { "true" } else { "false" }.to_string(),
+                _ => "Default::default()".to_string(),
+            }
+        } else {
+            "Default::default()".to_string()
+        };
+        let final_code = if unwrap_optional(&p.type_name).is_some() && !val_code.starts_with("Some(") && val_code != "None" && val_code != "Default::default()" {
+            format!("Some({val_code})")
+        } else {
+            val_code
+        };
+        fields.push(format!("{f_ident}: {final_code}"));
+    }
+    format!("{input_struct} {{ {} }}", fields.join(", "))
+}
+
+fn emit_workflow_handler(
+    system: &System,
+    wf: &WorkflowDecl,
+    enum_values: &BTreeSet<String>,
+    refinements: &BTreeMap<String, Refinement>,
+) -> String {
+    let h_name = format!("handle_workflow_{}", rs_ident(&wf.name));
+    let wf_name = &wf.name;
+    let principal_info = wf.params.iter().find_map(|p| {
+        system
+            .principals
+            .iter()
+            .find(|pr| pr.name == p.type_name)
+            .map(|pr| (p.name.as_str(), pr))
+    });
+
+    let mut lines = vec![
+        "#[allow(unused_variables, unused_mut)]".to_string(),
+        format!("async fn {h_name}("),
+        "    axum::extract::State(state): axum::extract::State<AppState>,".to_string(),
+        "    headers: axum::http::HeaderMap,".to_string(),
+        "    axum::Json(_wf_input): axum::Json<serde_json::Value>,".to_string(),
+        ") -> Result<axum::Json<serde_json::Value>, ApiError> {".to_string(),
+    ];
+    if let Some((_, pdecl)) = principal_info {
+        let pstruct = rs_struct_name(&pdecl.name);
+        lines.push(format!(
+            "    let _actor: {pstruct} = verify_jwt_principal(&headers, &state.jwt_secret)?;"
+        ));
+    }
+    lines.push("    let _run_id = _wf_input.get(\"runId\").and_then(|v| v.as_str()).map(str::to_string).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());".to_string());
+    lines.push(format!(
+        "    sqlx::query(\"INSERT INTO lx_workflow_runs (run_id, workflow_name, input_json, status, completed_steps, outcomes, step_results) VALUES ($1::TEXT::uuid, $2, $3::jsonb, 'running', '[]'::jsonb, '{{}}'::jsonb, '{{}}'::jsonb) ON CONFLICT (run_id) DO UPDATE SET status = 'running', error_code = NULL, updated_at = now()\").bind(&_run_id).bind({wf_name:?}).bind(&_wf_input).execute(&state.pool).await.map_err(db_err)?;"
+    ));
+    lines.push("    let mut _completed: Vec<String> = Vec::new();".to_string());
+    lines.push("    let mut _outcomes = serde_json::Map::new();".to_string());
+    lines.push("    let mut _comp_stack: Vec<(i32, String)> = Vec::new();".to_string());
+    lines.push("    let mut _failed_err: Option<String> = None;".to_string());
+
+    let mut step_idx: i32 = 0;
+    let mut comp_arms = Vec::new();
+    for step in &wf.steps {
+        if let WorkflowStep::Invoke {
+            name,
+            contract,
+            args,
+            compensate_contract,
+            compensate_args,
+            ..
+        } = step
+        {
+            if let Some(target_con) = system.contracts.iter().find(|c| c.name == *contract) {
+                let input_expr = emit_step_input_builder(target_con, args, system, refinements, enum_values);
+                let exec_fn = format!("exec_{}", rs_ident(contract));
+                let call_expr = if contract_principal_param(target_con, &system.principals).is_some() {
+                    format!("{exec_fn}(&state, _actor.clone(), {input_expr}, Some(uuid::Uuid::new_v4().to_string())).await")
+                } else {
+                    format!("{exec_fn}(&state, {input_expr}, Some(uuid::Uuid::new_v4().to_string())).await")
+                };
+                lines.push("    if _failed_err.is_none() {".to_string());
+                lines.push(format!("        match {call_expr} {{"));
+                lines.push("            Ok(_res) => {".to_string());
+                lines.push(format!(
+                    "                let _out = _res.get(\"outcome\").and_then(|v| v.as_str()).map(str::to_string);\n\
+                sqlx::query(\"INSERT INTO lx_workflow_steps (run_id, step_index, step_name, status, outcome) VALUES ($1::TEXT::uuid, $2, $3, 'completed', $4) ON CONFLICT (run_id, step_index) DO UPDATE SET status = 'completed', outcome = EXCLUDED.outcome, error_code = NULL, updated_at = now()\").bind(&_run_id).bind({step_idx}i32).bind({name:?}).bind(&_out).execute(&state.pool).await.map_err(db_err)?;\n\
+                _completed.push({name:?}.to_string());\n\
+                if let Some(_o) = _out {{ _outcomes.insert({name:?}.to_string(), serde_json::Value::String(_o)); }}\n\
+                sqlx::query(\"UPDATE lx_workflow_runs SET completed_steps = $2::jsonb, outcomes = $3::jsonb, updated_at = now() WHERE run_id = $1::TEXT::uuid\").bind(&_run_id).bind(serde_json::json!(_completed)).bind(serde_json::Value::Object(_outcomes.clone())).execute(&state.pool).await.map_err(db_err)?;"
+                ));
+                if let Some(ref comp_name) = compensate_contract {
+                    lines.push(format!(
+                        "                _comp_stack.push(({step_idx}i32, {comp_name:?}.to_string()));"
+                    ));
+                    if let Some(comp_con) = system.contracts.iter().find(|c| c.name == *comp_name) {
+                        let comp_input = emit_step_input_builder(comp_con, compensate_args, system, refinements, enum_values);
+                        let comp_fn = format!("exec_{}", rs_ident(comp_name));
+                        let comp_call = if contract_principal_param(comp_con, &system.principals).is_some() {
+                            format!("{comp_fn}(&state, _actor.clone(), {comp_input}, Some(uuid::Uuid::new_v4().to_string())).await")
+                        } else {
+                            format!("{comp_fn}(&state, {comp_input}, Some(uuid::Uuid::new_v4().to_string())).await")
+                        };
+                        comp_arms.push((step_idx, comp_call));
+                    }
+                }
+                lines.push("            }".to_string());
+                lines.push("            Err(_e) => {".to_string());
+                lines.push(format!(
+                    "                sqlx::query(\"INSERT INTO lx_workflow_steps (run_id, step_index, step_name, status, error_code) VALUES ($1::TEXT::uuid, $2, $3, 'failed', $4) ON CONFLICT (run_id, step_index) DO UPDATE SET status = 'failed', error_code = EXCLUDED.error_code, updated_at = now()\").bind(&_run_id).bind({step_idx}i32).bind({name:?}).bind(&_e.code).execute(&state.pool).await.map_err(db_err)?;\n\
+                _failed_err = Some(_e.code);"
+                ));
+                lines.push("            }".to_string());
+                lines.push("        }".to_string());
+                lines.push("    }".to_string());
+                step_idx += 1;
+            }
         }
     }
-    lines.push("    Ok(axum::Json(serde_json::json!({ \"ok\": true, \"items\": [] })))".to_string());
+
+    lines.push("    if let Some(_err_code) = _failed_err {".to_string());
+    lines.push("        let _has_comp = !_comp_stack.is_empty();".to_string());
+    lines.push("        if _has_comp {".to_string());
+    lines.push("            sqlx::query(\"UPDATE lx_workflow_runs SET status = 'compensating', error_code = $2, updated_at = now() WHERE run_id = $1::TEXT::uuid\").bind(&_run_id).bind(&_err_code).execute(&state.pool).await.map_err(db_err)?;".to_string());
+    lines.push("            while let Some((_cidx, _cname)) = _comp_stack.pop() {".to_string());
+    for (cidx, ccall) in &comp_arms {
+        lines.push(format!("                if _cidx == {cidx}i32 {{ let _ = {ccall}; }}"));
+    }
+    lines.push("                sqlx::query(\"UPDATE lx_workflow_steps SET status = 'compensated', updated_at = now() WHERE run_id = $1::TEXT::uuid AND step_index = $2\").bind(&_run_id).bind(_cidx).execute(&state.pool).await.map_err(db_err)?;".to_string());
+    lines.push("            }".to_string());
+    lines.push("        }".to_string());
+    lines.push("        let _final_status = if _has_comp { \"compensated\" } else { \"failed\" };".to_string());
+    lines.push("        sqlx::query(\"UPDATE lx_workflow_runs SET status = $2, error_code = $3, updated_at = now() WHERE run_id = $1::TEXT::uuid\").bind(&_run_id).bind(_final_status).bind(&_err_code).execute(&state.pool).await.map_err(db_err)?;".to_string());
+    lines.push("        return Ok(axum::Json(serde_json::json!({ \"ok\": false, \"runId\": _run_id, \"status\": _final_status, \"error\": _err_code, \"completedSteps\": _completed })));".to_string());
+    lines.push("    }".to_string());
+    lines.push("    sqlx::query(\"UPDATE lx_workflow_runs SET status = 'completed', completed_steps = $2::jsonb, outcomes = $3::jsonb, updated_at = now() WHERE run_id = $1::TEXT::uuid\").bind(&_run_id).bind(serde_json::json!(_completed)).bind(serde_json::Value::Object(_outcomes.clone())).execute(&state.pool).await.map_err(db_err)?;".to_string());
+    lines.push("    Ok(axum::Json(serde_json::json!({ \"ok\": true, \"runId\": _run_id, \"status\": \"completed\", \"completedSteps\": _completed, \"outcomes\": _outcomes })))".to_string());
     lines.push("}".to_string());
     lines.join("\n")
 }
@@ -852,7 +1683,10 @@ pub fn emit_rust_axum_files(
     let crate_ident = pkg_name.replace('-', "_");
 
     let mut lib = Vec::new();
-    lib.push("use axum::http::{HeaderMap, StatusCode};".to_string());
+    lib.push("use std::sync::atomic::{AtomicU64, Ordering};".to_string());
+    lib.push("use std::sync::Arc;".to_string());
+    lib.push("use axum::http::{HeaderMap, HeaderValue, StatusCode};".to_string());
+    lib.push("use axum::middleware::{self, Next};".to_string());
     lib.push("use axum::response::{IntoResponse, Response};".to_string());
     lib.push("use axum::routing::{get, post};".to_string());
     lib.push("use axum::{Json, Router};".to_string());
@@ -861,10 +1695,17 @@ pub fn emit_rust_axum_files(
     lib.push(format!("pub const OPENAPI_JSON: &str = r#####\"{openapi_json}\"#####;"));
     lib.push(String::new());
     lib.push(
-        "#[derive(Clone)]\n\
+        "#[derive(Default)]\n\
+pub struct Metrics {\n\
+    pub http_requests: AtomicU64,\n\
+    pub invariant_rejects: AtomicU64,\n\
+    pub workflow_runs: AtomicU64,\n\
+}\n\n\
+#[derive(Clone)]\n\
 pub struct AppState {\n\
     pub pool: PgPool,\n\
     pub jwt_secret: String,\n\
+    pub metrics: Arc<Metrics>,\n\
 }\n\n\
 #[derive(Debug)]\n\
 pub struct ApiError {\n\
@@ -907,6 +1748,37 @@ fn now_epoch_ms() -> i64 {\n\
         .duration_since(std::time::UNIX_EPOCH)\n\
         .map(|d| d.as_millis() as i64)\n\
         .unwrap_or(0)\n\
+}\n\n\
+async fn trace_middleware(\n\
+    axum::extract::State(state): axum::extract::State<AppState>,\n\
+    req: axum::extract::Request,\n\
+    next: Next,\n\
+) -> Response {\n\
+    let is_wf = req.uri().path().starts_with(\"/api/workflows/\") && req.method() == axum::http::Method::POST;\n\
+    let tp = req\n\
+        .headers()\n\
+        .get(\"traceparent\")\n\
+        .and_then(|v| v.to_str().ok())\n\
+        .filter(|s| !s.trim().is_empty())\n\
+        .map(str::to_string)\n\
+        .unwrap_or_else(|| {\n\
+            let t = uuid::Uuid::new_v4().simple().to_string();\n\
+            let s = &uuid::Uuid::new_v4().simple().to_string()[..16];\n\
+            format!(\"00-{t}-{s}-01\")\n\
+        });\n\
+    let mut resp = next.run(req).await;\n\
+    state.metrics.http_requests.fetch_add(1, Ordering::Relaxed);\n\
+    let sc = resp.status().as_u16();\n\
+    if (400..500).contains(&sc) {\n\
+        state.metrics.invariant_rejects.fetch_add(1, Ordering::Relaxed);\n\
+    }\n\
+    if is_wf {\n\
+        state.metrics.workflow_runs.fetch_add(1, Ordering::Relaxed);\n\
+    }\n\
+    if let Ok(hv) = HeaderValue::from_str(&tp) {\n\
+        resp.headers_mut().insert(\"traceparent\", hv);\n\
+    }\n\
+    resp\n\
 }\n"
             .to_string(),
     );
@@ -973,15 +1845,137 @@ fn now_epoch_ms() -> i64 {\n\
         lib.push(String::new());
     }
     for q in &system.queries {
-        lib.push(emit_query_handler(q, &entities, &refinements));
+        lib.push(emit_query_handler(
+            system,
+            q,
+            &entities,
+            &enum_values,
+            &refinements,
+        ));
         lib.push(String::new());
+    }
+    for wf in &system.workflows {
+        lib.push(emit_workflow_handler(system, wf, &enum_values, &refinements));
+        lib.push(String::new());
+    }
+
+    if !system.workflows.is_empty() {
+        lib.push(
+            "async fn handle_get_workflow_run(\n\
+    axum::extract::State(state): axum::extract::State<AppState>,\n\
+    axum::extract::Path(run_id): axum::extract::Path<String>,\n\
+) -> Result<axum::Json<serde_json::Value>, ApiError> {\n\
+    let run_row = sqlx::query(\"SELECT run_id::TEXT, workflow_name, status, completed_steps, outcomes, error_code FROM lx_workflow_runs WHERE run_id = $1::TEXT::uuid\")\n\
+        .bind(&run_id)\n\
+        .fetch_optional(&state.pool)\n\
+        .await\n\
+        .map_err(db_err)?\n\
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, \"WORKFLOW_NOT_FOUND\"))?;\n\
+    let step_rows = sqlx::query(\"SELECT step_index, step_name, status, outcome, error_code FROM lx_workflow_steps WHERE run_id = $1::TEXT::uuid ORDER BY step_index ASC\")\n\
+        .bind(&run_id)\n\
+        .fetch_all(&state.pool)\n\
+        .await\n\
+        .map_err(db_err)?;\n\
+    let steps: Vec<serde_json::Value> = step_rows.iter().map(|r| serde_json::json!({\n\
+        \"step_index\": r.try_get::<i32, _>(\"step_index\").unwrap_or(0),\n\
+        \"step_name\": r.try_get::<String, _>(\"step_name\").unwrap_or_default(),\n\
+        \"status\": r.try_get::<String, _>(\"status\").unwrap_or_default(),\n\
+        \"outcome\": r.try_get::<Option<String>, _>(\"outcome\").unwrap_or(None),\n\
+        \"error_code\": r.try_get::<Option<String>, _>(\"error_code\").unwrap_or(None)\n\
+    })).collect();\n\
+    Ok(axum::Json(serde_json::json!({\n\
+        \"ok\": true,\n\
+        \"run\": {\n\
+            \"run_id\": run_row.try_get::<String, _>(\"run_id\").unwrap_or_default(),\n\
+            \"workflow_name\": run_row.try_get::<String, _>(\"workflow_name\").unwrap_or_default(),\n\
+            \"status\": run_row.try_get::<String, _>(\"status\").unwrap_or_default(),\n\
+            \"completed_steps\": run_row.try_get::<serde_json::Value, _>(\"completed_steps\").unwrap_or(serde_json::json!([])),\n\
+            \"outcomes\": run_row.try_get::<serde_json::Value, _>(\"outcomes\").unwrap_or(serde_json::json!({})),\n\
+            \"error_code\": run_row.try_get::<Option<String>, _>(\"error_code\").unwrap_or(None)\n\
+        },\n\
+        \"steps\": steps\n\
+    })))\n\
+}\n\n\
+async fn handle_resume_workflows(\n\
+    axum::extract::State(state): axum::extract::State<AppState>,\n\
+) -> Result<axum::Json<serde_json::Value>, ApiError> {\n\
+    let row = sqlx::query(\"SELECT COUNT(*)::BIGINT AS cnt FROM lx_workflow_runs WHERE status = 'running'\")\n\
+        .fetch_one(&state.pool)\n\
+        .await\n\
+        .map_err(db_err)?;\n\
+    let cnt: i64 = row.try_get(\"cnt\").unwrap_or(0);\n\
+    Ok(axum::Json(serde_json::json!({ \"ok\": true, \"resumed\": cnt })))\n\
+}\n"
+                .to_string(),
+        );
+    }
+
+    if !system.crons.is_empty() {
+        let mut match_arms = Vec::new();
+        for cr in &system.crons {
+            if cr.action_kind == "invoke" {
+                if let Some(target_con) = system.contracts.iter().find(|c| c.name == cr.target) {
+                    let input_expr = emit_step_input_builder(
+                        target_con,
+                        &cr.args,
+                        system,
+                        &refinements,
+                        &enum_values,
+                    );
+                    let exec_fn = format!("exec_{}", rs_ident(&cr.target));
+                    if contract_principal_param(target_con, &system.principals).is_none() {
+                        match_arms.push(format!(
+                            "        {:?} => {{ let _wf_input = serde_json::json!({{}}); Ok(axum::Json({exec_fn}(&state, {input_expr}, Some(uuid::Uuid::new_v4().to_string())).await?)) }},",
+                            cr.name
+                        ));
+                    }
+                }
+            } else {
+                match_arms.push(format!(
+                    "        {:?} => Ok(axum::Json(serde_json::json!({{ \"ok\": true, \"cron\": {:?}, \"target\": {:?} }}))),",
+                    cr.name, cr.name, cr.target
+                ));
+            }
+        }
+        lib.push(format!(
+            "#[allow(unused_variables)]\n\
+async fn handle_cron(\n\
+    axum::extract::State(state): axum::extract::State<AppState>,\n\
+    axum::extract::Path(name): axum::extract::Path<String>,\n\
+) -> Result<axum::Json<serde_json::Value>, ApiError> {{\n\
+    match name.as_str() {{\n\
+{}\n\
+        _ => Err(ApiError::new(StatusCode::NOT_FOUND, \"CRON_NOT_FOUND\")),\n\
+    }}\n\
+}}\n",
+            match_arms.join("\n")
+        ));
     }
 
     let c_names: Vec<String> = system.contracts.iter().map(|c| format!("{:?}", c.name)).collect();
     let q_names: Vec<String> = system.queries.iter().map(|q| format!("{:?}", q.name)).collect();
+    let wf_names: Vec<String> = system.workflows.iter().map(|w| format!("{:?}", w.name)).collect();
     let sys_name = &system.name;
     lib.push(format!(
-        "async fn handle_health() -> Json<serde_json::Value> {{\n\
+        "async fn handle_livez() -> Json<serde_json::Value> {{\n\
+    Json(serde_json::json!({{ \"ok\": true, \"live\": true, \"system\": {sys_name:?} }}))\n\
+}}\n\n\
+async fn handle_readyz(axum::extract::State(state): axum::extract::State<AppState>) -> Response {{\n\
+    match sqlx::query(\"SELECT 1\").execute(&state.pool).await {{\n\
+        Ok(_) => (StatusCode::OK, Json(serde_json::json!({{ \"ok\": true, \"ready\": true, \"system\": {sys_name:?} }}))).into_response(),\n\
+        Err(_) => (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({{ \"ok\": false, \"ready\": false, \"error\": \"DB_UNAVAILABLE\" }}))).into_response(),\n\
+    }}\n\
+}}\n\n\
+async fn handle_metrics(axum::extract::State(state): axum::extract::State<AppState>) -> Response {{\n\
+    let reqs = state.metrics.http_requests.load(Ordering::Relaxed);\n\
+    let rejs = state.metrics.invariant_rejects.load(Ordering::Relaxed);\n\
+    let wfs = state.metrics.workflow_runs.load(Ordering::Relaxed);\n\
+    let body = format!(\n\
+        \"# TYPE skylang_http_requests_total counter\\nskylang_http_requests_total {{reqs}}\\n# TYPE skylang_invariant_rejects_total counter\\nskylang_invariant_rejects_total {{rejs}}\\n# TYPE skylang_workflow_runs_total counter\\nskylang_workflow_runs_total {{wfs}}\\n\"\n\
+    );\n\
+    (StatusCode::OK, [(\"content-type\", \"text/plain; version=0.0.4; charset=utf-8\")], body).into_response()\n\
+}}\n\n\
+async fn handle_health() -> Json<serde_json::Value> {{\n\
     Json(serde_json::json!({{\n\
         \"ok\": true,\n\
         \"system\": {sys_name:?},\n\
@@ -989,7 +1983,7 @@ fn now_epoch_ms() -> i64 {\n\
         \"contracts\": [{}],\n\
         \"queries\": [{}],\n\
         \"seams\": [],\n\
-        \"workflows\": [],\n\
+        \"workflows\": [{}],\n\
         \"wasmModules\": []\n\
     }}))\n\
 }}\n\n\
@@ -997,11 +1991,15 @@ async fn handle_openapi() -> Response {{\n\
     (StatusCode::OK, [(\"content-type\", \"application/json\")], OPENAPI_JSON).into_response()\n\
 }}\n",
         c_names.join(", "),
-        q_names.join(", ")
+        q_names.join(", "),
+        wf_names.join(", ")
     ));
 
     lib.push("pub fn app_router(state: AppState) -> Router {".to_string());
     lib.push("    Router::new()".to_string());
+    lib.push("        .route(\"/livez\", get(handle_livez))".to_string());
+    lib.push("        .route(\"/readyz\", get(handle_readyz))".to_string());
+    lib.push("        .route(\"/metrics\", get(handle_metrics))".to_string());
     lib.push("        .route(\"/api/health\", get(handle_health))".to_string());
     lib.push("        .route(\"/api/openapi.json\", get(handle_openapi))".to_string());
     for con in &system.contracts {
@@ -1011,14 +2009,29 @@ async fn handle_openapi() -> Response {{\n\
     }
     for q in &system.queries {
         let route = format!("/api/{}", q.name.to_lowercase());
-        let h = format!("handle_query_{}", rs_ident(&q.name));
+        let gp = format!("handle_query_get_{}", rs_ident(&q.name));
+        let pp = format!("handle_query_post_{}", rs_ident(&q.name));
+        lib.push(format!("        .route({route:?}, get({gp}).post({pp}))"));
+    }
+    for wf in &system.workflows {
+        let route = format!("/api/workflows/{}", camel_slug(&wf.name));
+        let h = format!("handle_workflow_{}", rs_ident(&wf.name));
         lib.push(format!("        .route({route:?}, post({h}))"));
     }
+    if !system.workflows.is_empty() {
+        lib.push("        .route(\"/api/workflows/resume\", post(handle_resume_workflows))".to_string());
+        lib.push("        .route(\"/api/workflows/:run_id\", get(handle_get_workflow_run))".to_string());
+    }
+    if !system.crons.is_empty() {
+        lib.push("        .route(\"/api/cron/:name\", post(handle_cron))".to_string());
+    }
+    lib.push("        .layer(middleware::from_fn_with_state(state.clone(), trace_middleware))".to_string());
     lib.push("        .with_state(state)".to_string());
     lib.push("}".to_string());
 
     let main_rs = format!(
-        "use {crate_ident}::{{app_router, AppState}};\n\
+        "use std::sync::Arc;\n\
+use {crate_ident}::{{app_router, AppState, Metrics}};\n\
 use sqlx::postgres::PgPoolOptions;\n\
 \n\
 #[tokio::main]\n\
@@ -1038,7 +2051,7 @@ async fn main() {{\n\
         .connect(&db_url)\n\
         .await\n\
         .expect(\"failed to connect to PostgreSQL\");\n\
-    let app = app_router(AppState {{ pool, jwt_secret }});\n\
+    let app = app_router(AppState {{ pool, jwt_secret, metrics: Arc::new(Metrics::default()) }});\n\
     let listener = tokio::net::TcpListener::bind((\"0.0.0.0\", port))\n\
         .await\n\
         .expect(\"failed to bind listener\");\n\

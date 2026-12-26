@@ -2146,6 +2146,88 @@ system AxumLedger {
         assert!(lib_rs.contains("FOR UPDATE"));
         let manifest = &bundle.files["build_manifest.json"];
         assert!(manifest.contains("\"target\":\"rust\""));
+        assert!(lib_rs.contains("/livez"));
+        assert!(lib_rs.contains("/readyz"));
+        assert!(lib_rs.contains("/metrics"));
+        assert!(lib_rs.contains("traceparent"));
+
+        // Expressiveness parity fixture: policy, transitions, emit/outbox, queries, workflow, cron
+        let exp_src = r#"
+system AxumFull {
+  principal Operator {
+    id: UUID
+    orgId: UUID
+    role: Enum(Member, Admin)
+  }
+  entity Account {
+    id: UUID
+    orgId: UUID
+    balance: Quantity
+    status: Enum(Open, Frozen)
+    transitions status {
+      Open -> Frozen
+    }
+    invariant nonneg: balance >= 0
+  }
+  store Db: Relational<Account>
+  stream Events: Event<String>
+  policy tenant on update Account: actor.orgId == row.orgId || actor.role == Admin
+  contract Debit(actor: Operator, id: UUID, amount: Quantity) {
+    guarantee: Atomic, ExactlyOnce
+    onExecute {
+      a = Db.get(Account, id) else reject("NO_ACCT")
+      ensure a.balance >= amount else reject("LOW_BAL")
+      a.balance = a.balance - amount
+      Db.save(a)
+      Events.emit("debited")
+    }
+  }
+  contract Refund(actor: Operator, id: UUID, amount: Quantity) {
+    guarantee: Atomic
+    onExecute {
+      a = Db.get(Account, id) else reject("NO_ACCT")
+      a.balance = a.balance + amount
+      Db.save(a)
+    }
+  }
+  contract Freeze(actor: Operator, id: UUID) {
+    guarantee: Atomic
+    onExecute {
+      a = Db.get(Account, id) else reject("NO_ACCT")
+      a.status = Frozen
+      Db.save(a)
+    }
+  }
+  query ListAccounts(orgId: UUID) -> Page<Account, 2> {
+    rows = Db.where(Account, a => a.orgId == orgId)
+    return rows
+  }
+  query CountAccounts(orgId: UUID) -> Quantity {
+    n = Db.count(Account, a => a.orgId == orgId)
+    return n
+  }
+  workflow SafeDebit(actor: Operator, fromId: UUID, toId: UUID, amount: Quantity) {
+    step1: invoke Debit(id: fromId, amount: amount) compensate Refund(id: fromId, amount: amount)
+    step2: invoke Debit(id: toId, amount: amount)
+  }
+}
+"#;
+        let exp_prog = parse_source(exp_src).expect("parse AxumFull");
+        let exp_bundle = crate::emit::build::emit_build_bundle_for_target(
+            &exp_prog,
+            None,
+            crate::emit::build::BuildTarget::Rust,
+        )
+        .expect("emit AxumFull");
+        let exp_lib = &exp_bundle.files["src/lib.rs"];
+        assert!(exp_lib.contains("FORBIDDEN"));
+        assert!(exp_lib.contains("INVALID_TRANSITION"));
+        assert!(exp_lib.contains("lx_outbox"));
+        assert!(exp_lib.contains("next_cursor"));
+        assert!(exp_lib.contains("COUNT(*)::BIGINT"));
+        assert!(exp_lib.contains("lx_workflow_runs"));
+        assert!(exp_lib.contains("lx_workflow_steps"));
+        assert!(exp_lib.contains("compensated"));
     }
 
     #[test]
