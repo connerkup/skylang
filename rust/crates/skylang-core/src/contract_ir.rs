@@ -88,7 +88,13 @@ pub fn stmt_ir(st: &Stmt) -> JsonValue {
         Stmt::Save { .. } => arr(vec![s("save")]), // filtered out by `body`
         Stmt::Return { value, .. } => arr(vec![s("return"), expr_ir(value)]),
         Stmt::Outcome { .. } => arr(vec![s("outcome")]),
-        Stmt::For { .. } | Stmt::While { .. } | Stmt::Emit { .. } | Stmt::Other { .. } => arr(vec![s("other")]),
+        Stmt::For { .. }
+        | Stmt::While { .. }
+        | Stmt::Emit { .. }
+        | Stmt::Delete { .. }
+        | Stmt::Where { .. }
+        | Stmt::Aggregate { .. }
+        | Stmt::Other { .. } => arr(vec![s("other")]),
     }
 }
 
@@ -102,8 +108,23 @@ fn obj(pairs: Vec<(&str, JsonValue)>) -> JsonValue {
     JsonValue::Object(pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect::<BTreeMap<_, _>>())
 }
 
+/// Fallible contract IR emission that runs idempotent ergonomics desugaring first so
+/// certificates bind to canonical Loom nodes (matching Python `compile.py`).
+pub fn try_contract_ir(prog: &Program) -> Result<Option<JsonValue>, crate::ergonomics::ErgonomicsError> {
+    if crate::ergonomics::needs_ergonomics_desugar(prog) {
+        let mut desugared = prog.clone();
+        crate::ergonomics::desugar_ergonomics(&mut desugared)?;
+        return Ok(contract_ir_inner(&desugared));
+    }
+    Ok(contract_ir_inner(prog))
+}
+
 /// IR of the first system (the one both E3 provers analyse), or `None` without a system.
 pub fn contract_ir(prog: &Program) -> Option<JsonValue> {
+    try_contract_ir(prog).ok().flatten()
+}
+
+fn contract_ir_inner(prog: &Program) -> Option<JsonValue> {
     let sys = prog.systems.first()?;
     let entities = sys
         .entities

@@ -565,7 +565,8 @@ fn completions(doc: &DocState) -> JsonValue {
         "system", "dof", "entity", "invariant", "store", "contract", "guarantee",
         "require", "ensure", "workflow", "surface", "view", "fabric", "forge",
         "import", "Atomic", "Idempotent", "ReadOnly", "Relational", "UUID",
-        "Quantity", "Int", "String",
+        "Quantity", "Int", "String", "Text", "error", "guard", "uses",
+        "default", "retry_policy", "cron", "screen", "when",
     ];
     let mut items = Vec::new();
     for kw in keywords {

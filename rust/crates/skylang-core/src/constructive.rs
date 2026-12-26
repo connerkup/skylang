@@ -397,6 +397,18 @@ fn exec_paths(
                     needs_z3.push("EmitStatement".to_string());
                     nxt.push(env);
                 }
+                Stmt::Delete { .. } => {
+                    needs_z3.push("DeleteStatement".to_string());
+                    nxt.push(env);
+                }
+                Stmt::Where { .. } => {
+                    needs_z3.push("WhereStatement".to_string());
+                    nxt.push(env);
+                }
+                Stmt::Aggregate { .. } => {
+                    needs_z3.push("AggregateStatement".to_string());
+                    nxt.push(env);
+                }
                 Stmt::Save { bindings, .. } => {
                     let targets: Vec<_> = if bindings.is_empty() {
                         env.bindings.keys().collect()
@@ -915,7 +927,66 @@ fn non_vacuity_entry(sys_name: &str, ent_name: &str, inv: &str, rows: BTreeMap<S
     ])
 }
 
+fn is_valid_cron_segment(seg: &str) -> bool {
+    if let Some(rest) = seg.strip_prefix('*') {
+        if rest.is_empty() {
+            return true;
+        }
+        return rest
+            .strip_prefix('/')
+            .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()));
+    }
+    seg.split(',').all(|p| {
+        let (base, step) = match p.split_once('/') {
+            Some((b, s)) => (b, Some(s)),
+            None => (p, None),
+        };
+        if let Some(s) = step {
+            if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+        }
+        match base.split_once('-') {
+            Some((a, b)) => {
+                !a.is_empty()
+                    && !b.is_empty()
+                    && a.bytes().all(|c| c.is_ascii_digit())
+                    && b.bytes().all(|c| c.is_ascii_digit())
+            }
+            None => !base.is_empty() && base.bytes().all(|c| c.is_ascii_digit()),
+        }
+    })
+}
+
+fn is_valid_cron_schedule(schedule: &str) -> bool {
+    let fields: Vec<&str> = schedule.split_whitespace().collect();
+    fields.len() == 5 && fields.iter().all(|f| is_valid_cron_segment(f))
+}
+
 pub fn verify_program_constructive(prog: &Program) -> NativeCheckReport {
+    let desugared_owned;
+    let prog = if crate::ergonomics::needs_ergonomics_desugar(prog) {
+        let mut cloned = prog.clone();
+        if let Err(err) = crate::ergonomics::desugar_ergonomics(&mut cloned) {
+            return NativeCheckReport {
+                passed: false,
+                halted: true,
+                obligations_count: 0,
+                diagnostics: vec![Diagnostic {
+                    code: err.code,
+                    message: err.message,
+                    line: err.span.line,
+                    col: err.span.col,
+                }],
+                proof_certificate: None,
+                obligations: Vec::new(),
+            };
+        }
+        desugared_owned = cloned;
+        &desugared_owned
+    } else {
+        prog
+    };
     // Fail closed: never report a pass for input the native subset skipped. Contracts
     // are still analysed below so per-obligation results stay visible, but any
     // unsupported construct forces `passed = false` and withholds the certificate.
@@ -1047,6 +1118,78 @@ pub fn verify_program_constructive(prog: &Program) -> NativeCheckReport {
                 ),
                 line: st.span.line,
                 col: st.span.col,
+            });
+        }
+    }
+    let mut seen_crons: BTreeSet<&str> = BTreeSet::new();
+    let contracts_by_name: BTreeMap<&str, &Contract> =
+        sys.contracts.iter().map(|c| (c.name.as_str(), c)).collect();
+    for cr in &sys.crons {
+        if !seen_crons.insert(cr.name.as_str()) {
+            all_ok = false;
+            diags.push(Diagnostic {
+                code: "LXR001".to_string(),
+                message: format!("duplicate cron '{}'", cr.name),
+                line: cr.span.line,
+                col: cr.span.col,
+            });
+            continue;
+        }
+        if !is_valid_cron_schedule(&cr.schedule) {
+            all_ok = false;
+            diags.push(Diagnostic {
+                code: "LXR008".to_string(),
+                message: format!("cron '{}' has invalid 5-field schedule '{}'", cr.name, cr.schedule),
+                line: cr.span.line,
+                col: cr.span.col,
+            });
+            continue;
+        }
+        if cr.action_kind == "invoke" {
+            let Some(target) = contracts_by_name.get(cr.target.as_str()) else {
+                all_ok = false;
+                diags.push(Diagnostic {
+                    code: "LXR002".to_string(),
+                    message: format!("cron '{}' invokes unknown contract '{}'", cr.name, cr.target),
+                    line: cr.span.line,
+                    col: cr.span.col,
+                });
+                continue;
+            };
+            if let Some(pp) = target.params.iter().find(|p| principals.contains_key(&p.type_name)) {
+                all_ok = false;
+                diags.push(Diagnostic {
+                    code: "LXR008".to_string(),
+                    message: format!(
+                        "cron '{}' cannot target principal-gated '{}' (requires {}: {})",
+                        cr.name, cr.target, pp.name, pp.type_name
+                    ),
+                    line: cr.span.line,
+                    col: cr.span.col,
+                });
+                continue;
+            }
+            let expected: BTreeSet<&str> = target.params.iter().map(|p| p.name.as_str()).collect();
+            let got: BTreeSet<&str> = cr.args.iter().map(|(k, _)| k.as_str()).collect();
+            if expected != got {
+                all_ok = false;
+                diags.push(Diagnostic {
+                    code: "LXR008".to_string(),
+                    message: format!(
+                        "cron '{}' args mismatch for '{}': expected {:?}, got {:?}",
+                        cr.name, cr.target, expected, got
+                    ),
+                    line: cr.span.line,
+                    col: cr.span.col,
+                });
+            }
+        } else if !sys.workflows.iter().any(|w| w == &cr.target) {
+            all_ok = false;
+            diags.push(Diagnostic {
+                code: "LXR002".to_string(),
+                message: format!("cron '{}' triggers unknown workflow '{}'", cr.name, cr.target),
+                line: cr.span.line,
+                col: cr.span.col,
             });
         }
     }

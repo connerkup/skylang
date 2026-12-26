@@ -168,8 +168,18 @@ fn cmd_parse(args: &[String]) -> i32 {
         Ok(prog) => {
             if args.iter().any(|a| a == "--ir") {
                 // Canonical contract IR (E3 v2 source binding); `null` without a system.
-                let ir = skylang_core::contract_ir::contract_ir(&prog).unwrap_or(JsonValue::Null);
-                println!("{}", to_canonical_json(&ir));
+                match skylang_core::contract_ir::try_contract_ir(&prog) {
+                    Ok(ir) => {
+                        println!("{}", to_canonical_json(&ir.unwrap_or(JsonValue::Null)));
+                    }
+                    Err(e) => {
+                        let perr = ProjectError::new(e.code, e.message, Some(path.clone()), e.span);
+                        let mut top = BTreeMap::new();
+                        top.insert("error".to_string(), error_diag_json(&perr));
+                        println!("{}", to_canonical_json(&JsonValue::Object(top)));
+                        return 2;
+                    }
+                }
             } else {
                 println!("{}", to_canonical_json(&frontend_summary(&prog)));
             }

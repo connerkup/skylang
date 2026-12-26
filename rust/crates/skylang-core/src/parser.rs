@@ -1,9 +1,10 @@
 //! Zero-dependency Loom parser supporting both brace (`{ }`) and Pythonic indentation (`:`) syntax.
 
 use crate::ast::{
-    Contract, Entity, Expr, Field, Invariant, Param, Principal, Program, Span, Stmt, Store, Stream,
-    Stitch, Seam, System, Unsupported, Adt, Def, FnSig, Policy, Record, Refinement, Relation,
-    StateTransitions, INVALID_SAVE_ARGUMENTS,
+    Contract, CronDecl, Entity, ErrorDecl, Expr, Field, GuardCall, GuardDecl, Invariant, Param,
+    Principal, Program, RetryPolicyDecl, Span, Stmt, Store, Stream, Stitch, Seam, System,
+    Unsupported, Adt, Def, FnSig, Policy, Record, Refinement, Relation, StateTransitions,
+    INVALID_SAVE_ARGUMENTS,
 };
 
 #[derive(Debug, Clone)]
@@ -35,6 +36,61 @@ struct Token {
     col: usize,
 }
 
+/// Replace `/* ... */` block comments with spaces so columns remain accurate and
+/// string literals / line comments (`//`, `#`) are left untouched.
+fn strip_block_comments(raw_line: &str, in_block: &mut bool) -> String {
+    if !*in_block && !raw_line.contains("/*") {
+        return raw_line.to_string();
+    }
+    let mut out = String::with_capacity(raw_line.len());
+    let mut chars = raw_line.chars().peekable();
+    let mut in_str = false;
+    while let Some(ch) = chars.next() {
+        if *in_block {
+            if ch == '*' && chars.peek() == Some(&'/') {
+                chars.next();
+                out.push(' ');
+                out.push(' ');
+                *in_block = false;
+            } else {
+                out.push(if ch == '\t' { '\t' } else { ' ' });
+            }
+            continue;
+        }
+        if in_str {
+            out.push(ch);
+            if ch == '\\' {
+                if let Some(esc) = chars.next() {
+                    out.push(esc);
+                }
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        if ch == '"' {
+            in_str = true;
+            out.push(ch);
+        } else if ch == '#' {
+            out.push(ch);
+            out.extend(chars);
+            break;
+        } else if ch == '/' && chars.peek() == Some(&'/') {
+            out.push(ch);
+            out.extend(chars);
+            break;
+        } else if ch == '/' && chars.peek() == Some(&'*') {
+            chars.next();
+            out.push(' ');
+            out.push(' ');
+            *in_block = true;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 fn tokenize(source: &str) -> Result<Vec<Token>, ParseError> {
     let mut tokens = Vec::new();
     let mut indent_stack: Vec<usize> = vec![0];
@@ -42,8 +98,11 @@ fn tokenize(source: &str) -> Result<Vec<Token>, ParseError> {
     // Open `(` / `[` count: inside them newlines and indentation are insignificant,
     // so multi-line calls and constructions lex as one logical line.
     let mut paren_depth: usize = 0;
+    let mut in_block_comment = false;
 
-    for (idx, raw_line) in source.lines().enumerate() {
+    for (idx, orig_line) in source.lines().enumerate() {
+        let stripped_storage = strip_block_comments(orig_line, &mut in_block_comment);
+        let raw_line = stripped_storage.as_str();
         let line_no = idx + 1;
         let trimmed = raw_line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
@@ -390,11 +449,21 @@ impl Cursor {
         if self.eat_sym("<") {
             let mut inner = Vec::new();
             while !self.at_sym(">") && !matches!(self.peek().kind, TokKind::Eof) {
-                match self.next().kind {
-                    TokKind::Ident(s) => inner.push(s),
-                    TokKind::Int(i) => inner.push(i.to_string()),
-                    TokKind::Sym(s) if s == "," => {}
-                    _ => {}
+                if let TokKind::Int(i) = self.peek().kind {
+                    self.next();
+                    inner.push(i.to_string());
+                } else {
+                    let arg = self.parse_type_name()?;
+                    // Python `type_optional`/`type_list`/`type_map` keep inner `(...)` args out of the formatted type name.
+                    let norm = if matches!(base.as_str(), "Optional" | "List" | "Map") {
+                        arg.split('(').next().unwrap_or(&arg).to_string()
+                    } else {
+                        arg
+                    };
+                    inner.push(norm);
+                }
+                if !self.eat_sym(",") {
+                    break;
                 }
             }
             let _ = self.eat_sym(">");
@@ -753,6 +822,7 @@ impl Cursor {
             systems,
             transitions,
             unsupported: std::mem::take(&mut self.unsupported),
+            ergonomics_desugared: false,
         })
     }
 
@@ -788,6 +858,13 @@ impl Cursor {
             fabrics: Vec::new(),
             forges: Vec::new(),
             functions: Vec::new(),
+            errors: Vec::new(),
+            guards: Vec::new(),
+            caller_principal: None,
+            retry_policies: Vec::new(),
+            crons: Vec::new(),
+            abstract_contracts: Vec::new(),
+            collapses: Vec::new(),
             span: Span {
                 line: sys_tok.line,
                 col: sys_tok.col,
@@ -854,6 +931,100 @@ impl Cursor {
                     span: sm.span,
                 });
                 sys.seams.push(sm);
+            } else if self.at_ident("error")
+                && matches!(self.toks.get(self.pos + 1).map(|t| &t.kind), Some(TokKind::Ident(_)))
+            {
+                let tok = self.next();
+                let (ename, _) = self.expect_ident()?;
+                let code = if self.eat_sym("=") {
+                    let ct = self.next();
+                    match ct.kind {
+                        TokKind::Str(s) => s,
+                        other => {
+                            return Err(ParseError {
+                                code: "LXP001".to_string(),
+                                message: format!("expected string error code for `{ename}`, got {other:?}"),
+                                line: ct.line,
+                                col: ct.col,
+                            });
+                        }
+                    }
+                } else {
+                    ename.clone()
+                };
+                self.skip_line();
+                sys.errors.push(ErrorDecl {
+                    name: ename,
+                    code,
+                    span: Self::tok_span(&tok, 5),
+                });
+            } else if self.at_ident("guard") {
+                sys.guards.push(self.parse_guard()?);
+            } else if self.at_ident("default")
+                && matches!(self.toks.get(self.pos + 1).map(|t| &t.kind), Some(TokKind::Ident(s)) if s == "principal")
+            {
+                let tok = self.next();
+                self.next(); // 'principal'
+                let (pname, _) = self.expect_ident()?;
+                if let Some(ref prev) = sys.caller_principal {
+                    if prev != &pname {
+                        return Err(ParseError {
+                            code: "LXR001".to_string(),
+                            message: format!("conflicting default principal declarations ('{prev}' vs '{pname}')"),
+                            line: tok.line,
+                            col: tok.col,
+                        });
+                    }
+                }
+                sys.caller_principal = Some(pname);
+            } else if self.at_ident("retry_policy") {
+                sys.retry_policies.push(self.parse_retry_policy()?);
+            } else if self.at_ident("cron") {
+                sys.crons.push(self.parse_cron()?);
+            } else if self.at_ident("abstract")
+                && matches!(self.toks.get(self.pos + 1).map(|t| &t.kind), Some(TokKind::Ident(s)) if s == "contract")
+            {
+                let tok = self.next();
+                self.next(); // 'contract'
+                let (aname, _) = self.expect_ident()?;
+                self.push_unverified(format!("abstract contract `{aname}`"), &tok);
+                sys.abstract_contracts.push(aname);
+                self.skip_block_or_line()?;
+            } else if self.at_ident("collapse") {
+                let tok = self.next();
+                let (cname, _) = self.expect_ident()?;
+                if !self.eat_ident("using") {
+                    let t = self.peek();
+                    return Err(ParseError {
+                        code: "LXP001".to_string(),
+                        message: format!("expected `using` in collapse `{cname}`, got {:?}", t.kind),
+                        line: t.line,
+                        col: t.col,
+                    });
+                }
+                let (target, _) = self.expect_ident()?;
+                self.skip_line();
+                sys.collapses.push((cname, target, Self::tok_span(&tok, 8)));
+            } else if self.at_ident("@unsafe") || self.at_ident("@override") || self.at_ident("@target") {
+                let mut modifiers = Vec::new();
+                while self.at_ident("@unsafe") || self.at_ident("@override") || self.at_ident("@target") {
+                    let (m, _) = self.expect_ident()?;
+                    if m == "@target" {
+                        self.expect_sym("(")?;
+                        let (tgt, _) = self.expect_ident()?;
+                        self.expect_sym(")")?;
+                        modifiers.push(format!("@target({tgt})"));
+                    } else {
+                        modifiers.push(m);
+                    }
+                    self.skip_newlines();
+                }
+                if self.at_ident("contract") {
+                    sys.contracts.push(self.parse_contract_with_modifiers(modifiers)?);
+                } else {
+                    self.record_unsupported("system member");
+                    self.skip_block_or_line()?;
+                }
             } else if self.at_ident("contract") {
                 sys.contracts.push(self.parse_contract()?);
             } else if self.eat_ident("workflow") {
@@ -1522,24 +1693,189 @@ impl Cursor {
         })
     }
 
-    fn parse_contract(&mut self) -> Result<Contract, ParseError> {
-        let tok = self.next(); // 'contract'
-        let (name, _) = self.expect_ident()?;
-        self.expect_sym("(")?;
-        let mut params = Vec::new();
-        while !self.at_sym(")") && !matches!(self.peek().kind, TokKind::Eof) {
-            let (pname, _) = self.expect_ident()?;
-            self.expect_sym(":")?;
-            let pt = self.parse_type_name()?;
-            params.push(Param {
-                name: pname,
-                type_name: pt,
+    fn parse_optional_guard_uses(&mut self) -> Result<Vec<GuardCall>, ParseError> {
+        if !self.eat_ident("uses") {
+            return Ok(Vec::new());
+        }
+        let mut calls = Vec::new();
+        loop {
+            let (gname, gspan) = self.expect_ident()?;
+            self.expect_sym("(")?;
+            let mut positional_args = Vec::new();
+            let mut named_args = Vec::new();
+            while !self.at_sym(")") && !matches!(self.peek().kind, TokKind::Eof) {
+                if matches!(self.peek().kind, TokKind::Ident(_))
+                    && matches!(self.toks.get(self.pos + 1).map(|t| &t.kind), Some(TokKind::Sym(s)) if s == ":")
+                {
+                    let (aname, _) = self.expect_ident()?;
+                    self.next(); // ':'
+                    named_args.push((aname, self.parse_expr()?));
+                } else {
+                    positional_args.push(self.parse_expr()?);
+                }
+                if !self.eat_sym(",") {
+                    break;
+                }
+            }
+            self.expect_sym(")")?;
+            calls.push(GuardCall {
+                name: gname,
+                positional_args,
+                named_args,
+                span: gspan,
             });
             if !self.eat_sym(",") {
                 break;
             }
         }
+        Ok(calls)
+    }
+
+    fn parse_guard(&mut self) -> Result<GuardDecl, ParseError> {
+        let tok = self.next(); // 'guard'
+        let (name, _) = self.expect_ident()?;
+        let params = self.parse_param_list()?;
+        let guards = self.parse_optional_guard_uses()?;
+        let brace = self.parse_block_start()?;
+        let mut body = Vec::new();
+        while !self.at_block_end(brace) {
+            self.skip_newlines();
+            if self.at_block_end(brace) {
+                break;
+            }
+            body.push(self.parse_stmt()?);
+        }
+        self.eat_block_end(brace)?;
+        Ok(GuardDecl {
+            name,
+            params,
+            guards,
+            body,
+            span: Self::tok_span(&tok, 5),
+        })
+    }
+
+    fn parse_retry_policy(&mut self) -> Result<RetryPolicyDecl, ParseError> {
+        let tok = self.next(); // 'retry_policy'
+        let (name, _) = self.expect_ident()?;
+        let brace = self.parse_block_start()?;
+        let mut retries: Option<i64> = None;
+        let mut timeout_ms: Option<i64> = None;
+        while !self.at_block_end(brace) {
+            self.skip_newlines();
+            if self.at_block_end(brace) {
+                break;
+            }
+            let (opt, ospan) = self.expect_ident()?;
+            let _ = self.eat_sym(":");
+            let vt = self.next();
+            let TokKind::Int(v) = vt.kind else {
+                return Err(ParseError {
+                    code: "LXP001".to_string(),
+                    message: format!("expected integer for retry_policy `{name}.{opt}`, got {:?}", vt.kind),
+                    line: vt.line,
+                    col: vt.col,
+                });
+            };
+            match opt.as_str() {
+                "retries" => {
+                    if retries.is_some() {
+                        return Err(ParseError {
+                            code: "LXP001".to_string(),
+                            message: format!("duplicate retries option in retry_policy '{name}'"),
+                            line: ospan.line,
+                            col: ospan.col,
+                        });
+                    }
+                    retries = Some(v as i64);
+                }
+                "timeout" => {
+                    if timeout_ms.is_some() {
+                        return Err(ParseError {
+                            code: "LXP001".to_string(),
+                            message: format!("duplicate timeout option in retry_policy '{name}'"),
+                            line: ospan.line,
+                            col: ospan.col,
+                        });
+                    }
+                    timeout_ms = Some(v as i64);
+                }
+                other => {
+                    return Err(ParseError {
+                        code: "LXP001".to_string(),
+                        message: format!("unknown retry_policy option '{other}'"),
+                        line: ospan.line,
+                        col: ospan.col,
+                    });
+                }
+            }
+            self.skip_line();
+        }
+        self.eat_block_end(brace)?;
+        Ok(RetryPolicyDecl {
+            name,
+            retries,
+            timeout_ms,
+            span: Self::tok_span(&tok, 12),
+        })
+    }
+
+    fn parse_cron(&mut self) -> Result<CronDecl, ParseError> {
+        let tok = self.next(); // 'cron'
+        let (name, _) = self.expect_ident()?;
+        let st = self.next();
+        let TokKind::Str(schedule) = st.kind else {
+            return Err(ParseError {
+                code: "LXP001".to_string(),
+                message: format!("expected schedule string for cron `{name}`, got {:?}", st.kind),
+                line: st.line,
+                col: st.col,
+            });
+        };
+        let brace = self.parse_block_start()?;
+        let (action_kind, kspan) = self.expect_ident()?;
+        if !matches!(action_kind.as_str(), "invoke" | "workflow") {
+            return Err(ParseError {
+                code: "LXP001".to_string(),
+                message: format!("expected `invoke` or `workflow` in cron `{name}`, got `{action_kind}`"),
+                line: kspan.line,
+                col: kspan.col,
+            });
+        }
+        let (target, _) = self.expect_ident()?;
+        self.expect_sym("(")?;
+        let mut args = Vec::new();
+        while !self.at_sym(")") && !matches!(self.peek().kind, TokKind::Eof) {
+            let (aname, _) = self.expect_ident()?;
+            self.expect_sym(":")?;
+            let val = self.parse_expr()?;
+            args.push((aname, val));
+            if !self.eat_sym(",") {
+                break;
+            }
+        }
         self.expect_sym(")")?;
+        self.skip_line();
+        self.eat_block_end(brace)?;
+        Ok(CronDecl {
+            name,
+            schedule,
+            action_kind,
+            target,
+            args,
+            span: Self::tok_span(&tok, 4),
+        })
+    }
+
+    fn parse_contract(&mut self) -> Result<Contract, ParseError> {
+        self.parse_contract_with_modifiers(Vec::new())
+    }
+
+    fn parse_contract_with_modifiers(&mut self, modifiers: Vec<String>) -> Result<Contract, ParseError> {
+        let tok = self.next(); // 'contract'
+        let (name, _) = self.expect_ident()?;
+        let params = self.parse_param_list()?;
+        let guards = self.parse_optional_guard_uses()?;
         let brace = self.parse_block_start()?;
         let mut guarantees = Vec::new();
         let mut outcomes = Vec::new();
@@ -1557,9 +1893,22 @@ impl Cursor {
                     self.peek().kind,
                     TokKind::Newline | TokKind::Dedent | TokKind::Eof
                 ) && !self.at_sym("}")
+                    && !self.at_sym("{")
+                    && !self.at_ident("onExecute")
+                    && !self.at_ident("outcomes")
+                    && !self.at_ident("ensures")
+                    && !self.at_ident("dof")
+                    && !self.at_ident("idempotency")
                 {
-                    if let TokKind::Ident(g) = self.next().kind {
-                        guarantees.push(g);
+                    if self.eat_sym(",") {
+                        continue;
+                    }
+                    if matches!(self.peek().kind, TokKind::Ident(_)) {
+                        if let TokKind::Ident(g) = self.next().kind {
+                            guarantees.push(g);
+                        }
+                    } else {
+                        break;
                     }
                 }
                 self.skip_newlines();
@@ -1599,7 +1948,9 @@ impl Cursor {
         self.eat_block_end(brace)?;
         Ok(Contract {
             name,
+            modifiers,
             params,
+            guards,
             guarantees,
             outcomes,
             ensures,
@@ -1613,18 +1964,122 @@ impl Cursor {
         })
     }
 
-    fn parse_optional_reject(&mut self) -> Option<String> {
-        if !self.eat_ident("else") {
-            return None;
+    fn parse_optional_reject(&mut self) -> (Option<String>, bool) {
+        if !self.at_ident("else") {
+            return (None, false);
         }
-        let _ = self.eat_ident("reject");
-        let _ = self.eat_sym("(");
-        if let TokKind::Str(s) = self.peek().kind.clone() {
-            self.next();
-            Some(s)
-        } else {
-            None
+        let next1 = self.toks.get(self.pos + 1).map(|t| &t.kind);
+        if !matches!(next1, Some(TokKind::Str(_)) | Some(TokKind::Ident(_))) {
+            return (None, false);
         }
+        self.next(); // 'else'
+        let ate_reject = self.eat_ident("reject");
+        let ate_paren = ate_reject && self.eat_sym("(");
+        let res = match self.peek().kind.clone() {
+            TokKind::Str(s) => {
+                self.next();
+                (Some(s), false)
+            }
+            TokKind::Ident(id) => {
+                self.next();
+                (Some(id), true)
+            }
+            _ => (None, false),
+        };
+        if ate_paren {
+            let _ = self.eat_sym(")");
+        }
+        res
+    }
+
+    fn parse_where_stmt(
+        &mut self,
+        binding: String,
+        store: String,
+        span: Span,
+    ) -> Result<Stmt, ParseError> {
+        let (entity, _) = self.expect_ident()?;
+        self.expect_sym(",")?;
+        let (row_var, _) = self.expect_ident()?;
+        self.expect_sym("=>")?;
+        let predicate = self.parse_expr()?;
+        let mut limit: Option<i128> = None;
+        let mut includes: Vec<String> = Vec::new();
+        let mut order_by: Vec<(String, String)> = Vec::new();
+        while self.eat_sym(",") {
+            if self.at_sym(")") {
+                break;
+            }
+            let (opt, ospan) = self.expect_ident()?;
+            self.expect_sym(":")?;
+            match opt.as_str() {
+                "limit" => {
+                    let vt = self.next();
+                    if let TokKind::Int(n) = vt.kind {
+                        limit = Some(n);
+                    } else {
+                        return Err(ParseError {
+                            code: "LXP001".to_string(),
+                            message: "Db.where limit must be an integer".to_string(),
+                            line: vt.line,
+                            col: vt.col,
+                        });
+                    }
+                }
+                "include" => {
+                    self.expect_sym("[")?;
+                    while !self.at_sym("]") && !matches!(self.peek().kind, TokKind::Eof) {
+                        let (fld, _) = self.expect_ident()?;
+                        includes.push(fld);
+                        if !self.eat_sym(",") {
+                            break;
+                        }
+                    }
+                    self.expect_sym("]")?;
+                }
+                "order_by" => {
+                    self.expect_sym("[")?;
+                    while !self.at_sym("]") && !matches!(self.peek().kind, TokKind::Eof) {
+                        let (fld, _) = self.expect_ident()?;
+                        let (dir, dspan) = self.expect_ident()?;
+                        if !matches!(dir.as_str(), "asc" | "desc") {
+                            return Err(ParseError {
+                                code: "LXP001".to_string(),
+                                message: format!("Db.where order_by direction must be `asc` or `desc`, got `{dir}`"),
+                                line: dspan.line,
+                                col: dspan.col,
+                            });
+                        }
+                        order_by.push((fld, dir));
+                        if !self.eat_sym(",") {
+                            break;
+                        }
+                    }
+                    self.expect_sym("]")?;
+                }
+                other => {
+                    return Err(ParseError {
+                        code: "LXP001".to_string(),
+                        message: format!("unknown Db.where option '{other}'"),
+                        line: ospan.line,
+                        col: ospan.col,
+                    });
+                }
+            }
+        }
+        self.expect_sym(")")?;
+        self.skip_line();
+        Ok(Stmt::Where {
+            binding,
+            store,
+            entity,
+            row_var,
+            predicate,
+            limit,
+            includes,
+            order_by,
+            span,
+        })
     }
 
     fn parse_stream(&mut self) -> Result<Stream, ParseError> {
@@ -1792,12 +2247,13 @@ impl Cursor {
         if self.eat_ident("require") || self.eat_ident("ensure") {
             let cond = self.parse_expr()?;
             let source = cond.to_source();
-            let reject = self.parse_optional_reject();
+            let (reject, reject_is_ident) = self.parse_optional_reject();
             self.skip_line();
             return Ok(Stmt::Ensure {
                 condition: cond,
                 source,
                 reject,
+                reject_is_ident,
                 span,
             });
         }
@@ -1909,11 +2365,55 @@ impl Cursor {
                 TokKind::Sym(s) => s,
                 _ => unreachable!(),
             };
-            // Check for `b = Db.get(Entity, ...)`
+            // Check for `b = Db.where(...)`, `b = Db.get(Entity, ...)`, `b = Db.count/...`, or `b = Entity(...)`
             if op == "=" {
                 if let Expr::Name(ref binding) = expr {
+                    if let (
+                        Some(TokKind::Ident(store)),
+                        Some(TokKind::Sym(dot)),
+                        Some(TokKind::Ident(method)),
+                        Some(TokKind::Sym(lparen)),
+                    ) = (
+                        self.toks.get(self.pos).map(|t| &t.kind),
+                        self.toks.get(self.pos + 1).map(|t| &t.kind),
+                        self.toks.get(self.pos + 2).map(|t| &t.kind),
+                        self.toks.get(self.pos + 3).map(|t| &t.kind),
+                    ) {
+                        if dot == "." && method == "where" && lparen == "(" {
+                            let store_name = store.clone();
+                            self.pos += 4;
+                            return self.parse_where_stmt(binding.clone(), store_name, span);
+                        }
+                    }
                     let rhs = self.parse_expr()?;
                     if let Expr::Call(ref cname, ref args) = rhs {
+                        if let Some((store_name, method)) = cname.rsplit_once('.') {
+                            if matches!(method, "count" | "sum" | "min" | "max" | "group") {
+                                self.skip_line();
+                                let pred_idx = if matches!(method, "sum" | "min" | "max") { 2 } else { 1 };
+                                if let (Some(Expr::Name(ent_name)), Some(pred_arg)) = (args.first(), args.get(pred_idx)) {
+                                    if let Expr::Binary(ref lv, ref arrow, ref pred) = pred_arg {
+                                        if arrow == "=>" {
+                                            if let Expr::Name(ref row_var) = **lv {
+                                                return Ok(Stmt::Aggregate {
+                                                    binding: binding.clone(),
+                                                    store: store_name.to_string(),
+                                                    method: method.to_string(),
+                                                    entity: ent_name.clone(),
+                                                    row_var: row_var.clone(),
+                                                    predicate: (**pred).clone(),
+                                                    span,
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                                return Ok(Stmt::Other {
+                                    kind: "AggregateStatement".to_string(),
+                                    span,
+                                });
+                            }
+                        }
                         if cname.ends_with(".where") {
                             self.skip_line();
                             return Ok(Stmt::Other {
@@ -1922,13 +2422,14 @@ impl Cursor {
                             });
                         } else if cname.ends_with(".get") && args.len() == 2 {
                             if let (Some(Expr::Name(ent_name)), Some(key)) = (args.first(), args.get(1)) {
-                                let reject = self.parse_optional_reject();
+                                let (reject, reject_is_ident) = self.parse_optional_reject();
                                 self.skip_line();
                                 return Ok(Stmt::Lookup {
                                     binding: binding.clone(),
                                     entity: ent_name.clone(),
                                     key: key.clone(),
                                     reject,
+                                    reject_is_ident,
                                     span,
                                 });
                             }
@@ -1985,6 +2486,14 @@ impl Cursor {
                 return Ok(Stmt::Emit {
                     stream: cname.trim_end_matches(".emit").to_string(),
                     value: args[0].clone(),
+                    span,
+                });
+            }
+            if cname.ends_with(".delete") && !args.is_empty() {
+                self.skip_line();
+                return Ok(Stmt::Delete {
+                    store: cname.trim_end_matches(".delete").to_string(),
+                    targets: args.clone(),
                     span,
                 });
             }

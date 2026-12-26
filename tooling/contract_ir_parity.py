@@ -22,8 +22,11 @@ from frontend_parity import NATIVE_BIN, NATIVE_TIMEOUT_S, example_files  # noqa:
 def python_ir(path: Path) -> str:
     from skylang.loom.ir.contract_ir import canonical_json, contract_ir
     from skylang.loom.parser import parse_source
+    from skylang.loom.semantics.ergonomics import desugar_ergonomics
 
-    ir = contract_ir(parse_source(path.read_text(encoding="utf-8")))
+    prog = parse_source(path.read_text(encoding="utf-8"))
+    desugar_ergonomics(prog)
+    ir = contract_ir(prog)
     return "null" if ir is None else canonical_json(ir)
 
 
@@ -37,9 +40,11 @@ def rust_ir(path: Path, native_bin: Path = NATIVE_BIN) -> str:
 
 def python_project_ir(path: Path) -> str:
     from skylang.loom.ir.contract_ir import canonical_json, contract_ir
+    from skylang.loom.semantics.ergonomics import desugar_ergonomics
     from skylang.project import load_project
 
     lp = load_project(path)
+    desugar_ergonomics(lp.program)
     ir = contract_ir(lp.program)
     return "null" if ir is None else canonical_json(ir)
 

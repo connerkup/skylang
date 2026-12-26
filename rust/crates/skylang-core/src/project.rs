@@ -559,6 +559,13 @@ fn empty_system(name: String, span: Span) -> System {
         fabrics: Vec::new(),
         forges: Vec::new(),
         functions: Vec::new(),
+        errors: Vec::new(),
+        guards: Vec::new(),
+        caller_principal: None,
+        retry_policies: Vec::new(),
+        crons: Vec::new(),
+        abstract_contracts: Vec::new(),
+        collapses: Vec::new(),
         span,
     }
 }
@@ -704,6 +711,42 @@ fn merge_systems(
         target.forges.push((name.clone(), path.clone(), *span));
     }
     target.functions.extend(addition.functions.iter().cloned());
+    for err in &addition.errors {
+        claim_decl(claimed, origin_file, symbol_spans, sys_name, "error", &err.name, rel_file, err.span)?;
+        target.errors.push(err.clone());
+    }
+    for gd in &addition.guards {
+        claim_decl(claimed, origin_file, symbol_spans, sys_name, "guard", &gd.name, rel_file, gd.span)?;
+        target.guards.push(gd.clone());
+    }
+    if let Some(ref add_caller) = addition.caller_principal {
+        if let Some(ref cur_caller) = target.caller_principal {
+            if cur_caller != add_caller {
+                return Err(ProjectError::new(
+                    "LXR001",
+                    format!(
+                        "conflicting default principal declarations ('{cur_caller}' vs '{add_caller}') in {rel_file}"
+                    ),
+                    Some(rel_file.to_string()),
+                    addition.span,
+                ));
+            }
+        }
+        target.caller_principal = Some(add_caller.clone());
+    }
+    for rp in &addition.retry_policies {
+        claim_decl(claimed, origin_file, symbol_spans, sys_name, "retry_policy", &rp.name, rel_file, rp.span)?;
+        target.retry_policies.push(rp.clone());
+    }
+    for cr in &addition.crons {
+        claim_decl(claimed, origin_file, symbol_spans, sys_name, "cron", &cr.name, rel_file, cr.span)?;
+        target.crons.push(cr.clone());
+    }
+    for ac in &addition.abstract_contracts {
+        claim_decl(claimed, origin_file, symbol_spans, sys_name, "abstract_contract", ac, rel_file, addition.span)?;
+        target.abstract_contracts.push(ac.clone());
+    }
+    target.collapses.extend(addition.collapses.iter().cloned());
     Ok(())
 }
 
@@ -765,6 +808,7 @@ fn merge_ordered_modules(
         systems,
         transitions: all_transitions,
         unsupported: all_unsupported,
+        ergonomics_desugared: false,
     };
 
     Ok(LoadedProject {

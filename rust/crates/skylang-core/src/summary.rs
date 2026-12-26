@@ -21,10 +21,6 @@ fn arr(v: Vec<JsonValue>) -> JsonValue {
     JsonValue::Array(v)
 }
 
-fn empty() -> JsonValue {
-    JsonValue::Array(Vec::new())
-}
-
 /// Type names compare with all whitespace removed (`List<T, 20>` == `List<T,20>`).
 fn ty(name: &str) -> JsonValue {
     JsonValue::Str(name.chars().filter(|c| !c.is_whitespace()).collect())
@@ -141,7 +137,10 @@ fn system_summary(sys: &System) -> JsonValue {
         })
         .collect();
     m.insert("contracts".into(), arr(contracts));
-    m.insert("abstract_contracts".into(), empty());
+    m.insert(
+        "abstract_contracts".into(),
+        arr(sys.abstract_contracts.iter().map(|a| s(a)).collect()),
+    );
     m.insert(
         "workflows".into(),
         arr(sys.workflows.iter().map(|w| s(w)).collect()),
