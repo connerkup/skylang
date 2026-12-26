@@ -8,6 +8,7 @@ pub mod ergonomics;
 pub mod lsp;
 pub mod parser;
 pub mod project;
+pub mod smt;
 pub mod summary;
 
 #[cfg(test)]
@@ -1778,6 +1779,55 @@ system FullStackApp {
         let err = crate::emit::build::emit_build_bundle(&parse_source(open_src).expect("parse"), None)
             .expect_err("expected LXD002");
         assert_eq!(err.code, "LXD002");
+    }
+
+    #[test]
+    fn r3_smt2_encoding_and_model_parser() {
+        let old_src = r#"
+system S {
+  entity Vault {
+    id: UUID
+    balance: Int
+    invariant floor: balance >= 100
+  }
+}
+"#;
+        let new_src = r#"
+system S {
+  entity Vault {
+    id: UUID
+    balance: Int
+    invariant floor: balance >= 0
+  }
+}
+"#;
+        let old_p = parse_source(old_src).expect("old");
+        let new_p = parse_source(new_src).expect("new");
+        let empty_refs = std::collections::BTreeMap::new();
+        let script = crate::smt::encode_entity_entailment_smt2(
+            &old_p.systems[0].entities[0],
+            &new_p.systems[0].entities[0],
+            &empty_refs,
+            5000,
+        )
+        .expect("smt2");
+        assert!(script.contains("(declare-const balance Int)"), "{script}");
+        assert!(script.contains("(check-sat)"), "{script}");
+        assert!(script.contains("(get-model)"), "{script}");
+
+        assert_eq!(crate::smt::parse_z3_output("unsat\n"), crate::smt::SmtStatus::Unsat);
+        let sat = crate::smt::parse_z3_output(
+            "sat\r\n(\r\n  (define-fun balance () Int (- 5))\r\n  (define-fun status () String \"Open\")\r\n  (define-fun active () Bool true)\r\n)\r\n",
+        );
+        match sat {
+            crate::smt::SmtStatus::Sat(m) => {
+                assert_eq!(m.get("balance").map(String::as_str), Some("-5"));
+                assert_eq!(m.get("status").map(String::as_str), Some("Open"));
+                assert_eq!(m.get("active").map(String::as_str), Some("true"));
+            }
+            other => panic!("expected Sat, got {other:?}"),
+        }
+        assert!(matches!(crate::smt::parse_z3_output("unknown\n"), crate::smt::SmtStatus::Unknown(_)));
     }
 }
 

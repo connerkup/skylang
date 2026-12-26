@@ -154,10 +154,30 @@ fn field_base_head(f: &Field) -> &str {
 
 /// Diff two Loom systems for schema evolution, synthesizing additive PG16 SQL
 /// or failing closed with `LXM001` on non-trivial / narrowing changes.
+/// Pure Rust / Wasm default fails closed when unscoped invariants change.
 pub fn diff_systems_for_migration(
     old_sys: &System,
     new_sys: &System,
     rev: u64,
+) -> Result<SchemaDiffReport, String> {
+    let mut fail_closed = |_old: &Entity, _new: &Entity| {
+        let mut cex = BTreeMap::new();
+        cex.insert(
+            "reason".to_string(),
+            "invariant entailment requires Z3".to_string(),
+        );
+        (false, cex)
+    };
+    diff_systems_for_migration_with_entailment(old_sys, new_sys, rev, &mut fail_closed)
+}
+
+/// Diff two Loom systems using a caller-supplied invariant entailment checker
+/// (e.g., `skylang_core::smt::native::check_entity_entailment_z3`).
+pub fn diff_systems_for_migration_with_entailment(
+    old_sys: &System,
+    new_sys: &System,
+    rev: u64,
+    entail_fn: &mut dyn FnMut(&Entity, &Entity) -> (bool, BTreeMap<String, String>),
 ) -> Result<SchemaDiffReport, String> {
     let old_ents: BTreeMap<&str, &Entity> =
         old_sys.entities.iter().map(|e| (e.name.as_str(), e)).collect();
@@ -298,12 +318,9 @@ pub fn diff_systems_for_migration(
         let mut entailed = true;
         let mut cex: BTreeMap<String, String> = BTreeMap::new();
         if inv_changed {
-            // Fail closed in pure Rust until R3 external Z3 entailment bridge lands.
-            entailed = false;
-            cex.insert(
-                "reason".to_string(),
-                "invariant entailment requires Z3".to_string(),
-            );
+            let (ok, inv_cex) = entail_fn(e_old, e_new);
+            entailed = ok;
+            cex = inv_cex;
         }
         for (fname, removed) in &narrowed_enums {
             cex.entry(fname.clone())
