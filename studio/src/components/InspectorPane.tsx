@@ -27,12 +27,7 @@ export function InspectorPane({ project, busy, onApplyMigration }: InspectorPane
 
   async function runCollapse(mode: "plan" | "defaults") {
     try {
-      const resp = await fetch("/api/collapse", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ mode }),
-      });
-      setCollapseOut(JSON.stringify(await resp.json(), null, 2));
+      setCollapseOut(JSON.stringify(await studioApi.collapse(mode), null, 2));
     } catch (err: any) {
       setCollapseOut(JSON.stringify({ ok: false, error: err.message }, null, 2));
     }

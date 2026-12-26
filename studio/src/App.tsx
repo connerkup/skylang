@@ -4,24 +4,30 @@ import { CommandBar } from "./components/CommandBar";
 import { ControlTowerRunner } from "./components/ControlTowerRunner";
 import { FileExplorerEditor } from "./components/FileExplorerEditor";
 import { InspectorPane } from "./components/InspectorPane";
+import { WorkbenchScreen, useScreen } from "./generated/screens";
 import type { RuntimeState, StudioProjectPayload } from "./types";
+
+const workbenchStore = WorkbenchScreen.createScreen({});
 
 export default function App() {
   const [project, setProject] = useState<StudioProjectPayload | null>(null);
   const [runtime, setRuntime] = useState<RuntimeState | null>(null);
-  const [activeScenario, setActiveScenario] = useState<string>("01_baseline");
-  const [sseConnected, setSseConnected] = useState<boolean>(false);
-  const [busy, setBusy] = useState<boolean>(false);
-  const [bannerError, setBannerError] = useState<string | null>(null);
+  const { state: ui, dispatch } = useScreen(workbenchStore);
+  const activeScenario = ui.activeScenario;
+  const sseConnected = ui.sseConnected;
+  const busy = ui.busy;
+  const bannerError = ui.bannerError;
 
   useEffect(() => {
     studioApi
       .getProject()
       .then((p) => {
         setProject(p);
-        if (p.scenarios.length > 0) setActiveScenario(p.scenarios[0].id);
+        if (p.scenarios.length > 0) {
+          dispatch({ type: "SelectScenario", scenarioId: p.scenarios[0].id });
+        }
       })
-      .catch((err) => setBannerError(err.message));
+      .catch((err) => dispatch({ type: "SetBannerError", msg: err.message }));
 
     studioApi
       .getRuntimeState()
@@ -29,8 +35,8 @@ export default function App() {
       .catch(() => {});
 
     const es = new EventSource("/api/events");
-    es.onopen = () => setSseConnected(true);
-    es.onerror = () => setSseConnected(false);
+    es.onopen = () => dispatch({ type: "SetSseConnected", connected: true });
+    es.onerror = () => dispatch({ type: "SetSseConnected", connected: false });
     es.addEventListener("state_update", (ev: MessageEvent) => {
       try {
         const next = JSON.parse(ev.data) as StudioProjectPayload;
@@ -40,87 +46,87 @@ export default function App() {
       }
     });
     return () => es.close();
-  }, []);
+  }, [dispatch]);
 
   async function handleSaveFile(path: string, content: string) {
-    setBusy(true);
-    setBannerError(null);
+    dispatch({ type: "SetBusy", isBusy: true });
+    dispatch({ type: "ClearBannerError" });
     try {
       const next = await studioApi.saveFile(path, content);
       setProject(next);
     } catch (err: any) {
-      setBannerError(err.message);
+      dispatch({ type: "SetBannerError", msg: err.message });
     } finally {
-      setBusy(false);
+      dispatch({ type: "SetBusy", isBusy: false });
     }
   }
 
   async function handleSelectScenario(id: string) {
-    setBusy(true);
-    setBannerError(null);
-    setActiveScenario(id);
+    dispatch({ type: "SetBusy", isBusy: true });
+    dispatch({ type: "ClearBannerError" });
+    dispatch({ type: "SelectScenario", scenarioId: id });
     try {
       const next = await studioApi.applyScenario(id);
       setProject(next);
     } catch (err: any) {
-      setBannerError(err.message);
+      dispatch({ type: "SetBannerError", msg: err.message });
     } finally {
-      setBusy(false);
+      dispatch({ type: "SetBusy", isBusy: false });
     }
   }
 
   async function handleReset() {
-    setBusy(true);
-    setBannerError(null);
+    dispatch({ type: "SetBusy", isBusy: true });
+    dispatch({ type: "ClearBannerError" });
     try {
       const next = await studioApi.resetProject();
       setProject(next);
-      setActiveScenario(next.scenarios[0]?.id ?? "01_baseline");
+      dispatch({ type: "SelectScenario", scenarioId: next.scenarios[0]?.id ?? "01_baseline" });
       const rt = await studioApi.getRuntimeState();
       setRuntime(rt);
     } catch (err: any) {
-      setBannerError(err.message);
+      dispatch({ type: "SetBannerError", msg: err.message });
     } finally {
-      setBusy(false);
+      dispatch({ type: "SetBusy", isBusy: false });
     }
   }
 
   async function handleApplyMigration() {
-    setBusy(true);
-    setBannerError(null);
+    dispatch({ type: "SetBusy", isBusy: true });
+    dispatch({ type: "ClearBannerError" });
     try {
       const res = await studioApi.applyMigration();
       setProject(res.project);
     } catch (err: any) {
-      setBannerError(err.message);
+      dispatch({ type: "SetBannerError", msg: err.message });
     } finally {
-      setBusy(false);
+      dispatch({ type: "SetBusy", isBusy: false });
     }
   }
 
   async function handleSeed() {
-    setBusy(true);
-    setBannerError(null);
+    dispatch({ type: "SetBusy", isBusy: true });
+    dispatch({ type: "ClearBannerError" });
     try {
       const rt = await studioApi.seedRuntime();
       setRuntime(rt);
     } catch (err: any) {
-      setBannerError(err.message);
+      dispatch({ type: "SetBannerError", msg: err.message });
     } finally {
-      setBusy(false);
+      dispatch({ type: "SetBusy", isBusy: false });
     }
   }
 
   async function handleExecute(operation: string, payload: Record<string, any>) {
-    setBusy(true);
-    setBannerError(null);
+    dispatch({ type: "SetBusy", isBusy: true });
+    dispatch({ type: "ClearBannerError" });
     try {
       const rt = await studioApi.executeRuntime(operation, payload);
       setRuntime(rt);
     } catch (err: any) {
-      setBannerError(err.message);
+      dispatch({ type: "SetBannerError", msg: err.message });
     } finally {
-      setBusy(false);
+      dispatch({ type: "SetBusy", isBusy: false });
     }
   }
 

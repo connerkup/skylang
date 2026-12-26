@@ -56,4 +56,9 @@ export const studioApi = {
       method: "POST",
       body: JSON.stringify({ operation, payload }),
     }),
+  collapse: (mode: "plan" | "defaults") =>
+    jsonReq<Record<string, any>>("/api/collapse", {
+      method: "POST",
+      body: JSON.stringify({ mode }),
+    }),
 };

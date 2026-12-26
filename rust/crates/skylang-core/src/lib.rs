@@ -19,6 +19,8 @@ pub mod merge;
 pub mod parser;
 pub mod project;
 pub mod smt;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod studio;
 pub mod summary;
 pub mod ui_audit;
 
