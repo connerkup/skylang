@@ -46,7 +46,7 @@ Commands:\n\
   worlds       Classify semantic WorldDiff across entities via optional Z3\n\
   collapse     Inspect (--plan) or collapse an open-DoF spec into a verified refinement\n\
   init         Scaffold a starter SkyLang project (--template e3|loom-forge)\n\
-  import       Import SQL DDL, Prisma schema, or Express routes into .lx + lift plan\n\
+  import       Import SQL, Prisma, Express, or full project dir into .lx + lift plan\n\
   doctor       Check skylang, E3 kernel, and optional Z3/Node/PostgreSQL tools\n\
   lsp          Run JSON-RPC 2.0 Language Server over stdio\n\
   mcp          Run zero-dependency MCP guardrail server over stdio\n\
@@ -1542,6 +1542,52 @@ fn cmd_build(args: &[String]) -> i32 {
     0
 }
 
+const IMPORT_SKIP_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "dist",
+    "build",
+    "target",
+    ".next",
+    "coverage",
+    "__tests__",
+];
+
+pub(crate) fn collect_files_recursive(dir: &Path, exts: &[&str], out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    children.sort();
+    for path in children {
+        if path.is_dir() {
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                if IMPORT_SKIP_DIRS.contains(&name) {
+                    continue;
+                }
+            }
+            collect_files_recursive(&path, exts, out);
+        } else if path.is_file() {
+            if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+                if exts.contains(&ext.to_ascii_lowercase().as_str()) {
+                    out.push(path);
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn read_files_concat(files: &[PathBuf]) -> Result<String, String> {
+    let mut combined = String::new();
+    for f in files {
+        let text = fs::read_to_string(f)
+            .map_err(|e| format!("failed to read {}: {e}", f.display()))?;
+        combined.push_str(&text);
+        combined.push('\n');
+    }
+    Ok(combined)
+}
+
 fn read_import_source(kind: &str, path_str: &str) -> Result<String, String> {
     let p = Path::new(path_str);
     if !p.exists() {
@@ -1554,32 +1600,55 @@ fn read_import_source(kind: &str, path_str: &str) -> Result<String, String> {
         "sql" => &["sql"],
         "prisma" => &["prisma"],
         "express" => &["ts", "js", "mjs", "cjs"],
-        other => return Err(format!("unknown import kind '{other}' (expected sql, prisma, or express)")),
+        other => {
+            return Err(format!(
+                "unknown import kind '{other}' (expected sql, prisma, express, or project)"
+            ));
+        }
     };
     let mut files: Vec<PathBuf> = Vec::new();
-    let entries = fs::read_dir(p).map_err(|e| format!("failed to read directory {path_str}: {e}"))?;
-    for entry in entries.flatten() {
-        let ep = entry.path();
-        if ep.is_file() {
-            if let Some(ext) = ep.extension().and_then(|e| e.to_str()) {
-                if exts.contains(&ext.to_ascii_lowercase().as_str()) {
-                    files.push(ep);
-                }
-            }
-        }
-    }
+    collect_files_recursive(p, exts, &mut files);
     files.sort();
     if files.is_empty() {
         return Err(format!("no matching {kind} files found in {path_str}"));
     }
-    let mut combined = String::new();
-    for f in files {
-        let text = fs::read_to_string(&f)
-            .map_err(|e| format!("failed to read {}: {e}", f.display()))?;
-        combined.push_str(&text);
-        combined.push('\n');
+    read_files_concat(&files)
+}
+
+pub(crate) fn run_import_project(path_str: &str, sys_name: Option<&str>) -> Result<crate::import::ImportResult, String> {
+    let p = Path::new(path_str);
+    if !p.exists() {
+        return Err(format!("import path not found: {path_str}"));
     }
-    Ok(combined)
+    let mut prisma_files = Vec::new();
+    let mut sql_files = Vec::new();
+    let mut exp_files = Vec::new();
+    if p.is_dir() {
+        collect_files_recursive(p, &["prisma"], &mut prisma_files);
+        collect_files_recursive(p, &["sql"], &mut sql_files);
+        collect_files_recursive(p, &["ts", "js", "mjs", "cjs"], &mut exp_files);
+    }
+    let prisma_src = if prisma_files.is_empty() {
+        None
+    } else {
+        Some(read_files_concat(&prisma_files)?)
+    };
+    let sql_src = if sql_files.is_empty() {
+        None
+    } else {
+        Some(read_files_concat(&sql_files)?)
+    };
+    let exp_src = if exp_files.is_empty() {
+        None
+    } else {
+        Some(read_files_concat(&exp_files)?)
+    };
+    crate::import::import_project(
+        sql_src.as_deref(),
+        prisma_src.as_deref(),
+        exp_src.as_deref(),
+        sys_name,
+    )
 }
 
 fn cmd_import(args: &[String]) -> i32 {
@@ -1616,23 +1685,29 @@ fn cmd_import(args: &[String]) -> i32 {
         i += 1;
     }
     if pos.len() < 2 {
-        eprintln!("Usage: skylang import <sql|prisma|express> <file|dir> [--name <System>] [--out <file.lx>] [--plan-out <plan.json>] [--json]");
+        eprintln!("Usage: skylang import <sql|prisma|express|project> <file|dir> [--name <System>] [--out <file.lx>] [--plan-out <plan.json>] [--json]");
         return 2;
     }
     let kind = pos[0].to_ascii_lowercase();
     let src_path = &pos[1];
-    let source = match read_import_source(&kind, src_path) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("import error: {e}");
-            return 2;
+    let report = if kind == "project" {
+        run_import_project(src_path, sys_name.as_deref())
+    } else {
+        let source = match read_import_source(&kind, src_path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("import error: {e}");
+                return 2;
+            }
+        };
+        match kind.as_str() {
+            "sql" => crate::import::sql::import_sql(&source, sys_name.as_deref()),
+            "prisma" => crate::import::prisma::import_prisma(&source, sys_name.as_deref()),
+            "express" => crate::import::express::import_express(&source, sys_name.as_deref()),
+            other => Err(format!(
+                "unknown import kind '{other}' (expected sql, prisma, express, or project)"
+            )),
         }
-    };
-    let report = match kind.as_str() {
-        "sql" => crate::import::sql::import_sql(&source, sys_name.as_deref()),
-        "prisma" => crate::import::prisma::import_prisma(&source, sys_name.as_deref()),
-        "express" => crate::import::express::import_express(&source, sys_name.as_deref()),
-        other => Err(format!("unknown import kind '{other}' (expected sql, prisma, or express)")),
     };
     let rep = match report {
         Ok(r) => r,

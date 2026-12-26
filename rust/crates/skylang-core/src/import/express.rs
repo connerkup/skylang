@@ -43,45 +43,95 @@ fn detect_external_io(body: &str) -> Vec<&'static str> {
     found
 }
 
-fn extract_body_fields(body: &str) -> Vec<String> {
+fn extract_request_fields(body: &str) -> Vec<String> {
     let mut fields = BTreeSet::new();
-    // Pattern: const { a, b } = req.body
-    let mut pos = 0;
-    while let Some(rel) = body[pos..].find("req.body") {
-        let abs = pos + rel;
-        let after = &body[abs + "req.body".len()..];
-        if let Some(rest) = after.strip_prefix('.') {
-            let ident: String = rest
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                .collect();
-            if !ident.is_empty() {
-                fields.insert(sanitize_field_name(&ident));
+    for needle in ["req.body", "req.params", "req.query"] {
+        let mut pos = 0;
+        while let Some(rel) = body[pos..].find(needle) {
+            let abs = pos + rel;
+            let after = &body[abs + needle.len()..];
+            if let Some(rest) = after.strip_prefix('.') {
+                let ident: String = rest
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                if !ident.is_empty() && ident != "id" {
+                    fields.insert(sanitize_field_name(&ident));
+                }
             }
-        }
-        // Look backward on the same line for `{ a, b } =`
-        let line_start = body[..abs].rfind('\n').map(|i| i + 1).unwrap_or(0);
-        let prefix = &body[line_start..abs];
-        if let (Some(ob), Some(cb)) = (prefix.rfind('{'), prefix.rfind('}')) {
-            if ob < cb {
-                for item in prefix[ob + 1..cb].split(',') {
-                    let key = item
-                        .split(':')
-                        .next()
-                        .unwrap_or("")
-                        .split('=')
-                        .next()
-                        .unwrap_or("")
-                        .trim();
-                    if !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-                        fields.insert(sanitize_field_name(key));
+            if needle == "req.body" {
+                let line_start = body[..abs].rfind('\n').map(|i| i + 1).unwrap_or(0);
+                let prefix = &body[line_start..abs];
+                if let (Some(ob), Some(cb)) = (prefix.rfind('{'), prefix.rfind('}')) {
+                    if ob < cb {
+                        for item in prefix[ob + 1..cb].split(',') {
+                            let key = item
+                                .split(':')
+                                .next()
+                                .unwrap_or("")
+                                .split('=')
+                                .next()
+                                .unwrap_or("")
+                                .trim();
+                            if !key.is_empty()
+                                && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                            {
+                                fields.insert(sanitize_field_name(key));
+                            }
+                        }
                     }
                 }
             }
+            pos = abs + needle.len();
         }
-        pos = abs + "req.body".len();
     }
     fields.into_iter().collect()
+}
+
+fn extract_controller_hint(rest_args: &str) -> Option<String> {
+    let mut best: Option<String> = None;
+    for part in rest_args.split(',') {
+        let t = part.trim();
+        if t.starts_with("async") || t.starts_with('(') || t.starts_with("function") {
+            break;
+        }
+        let inner = if let Some(p) = t.find('(') {
+            if let Some(end) = t.rfind(')') {
+                t[p + 1..end].trim()
+            } else {
+                t
+            }
+        } else {
+            t
+        };
+        if inner.contains('.')
+            && !is_auth_middleware(inner)
+            && inner
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+        {
+            best = Some(inner.to_string());
+        }
+    }
+    best
+}
+
+fn extract_mount_prefixes(source: &str) -> Vec<String> {
+    let mut prefixes = Vec::new();
+    let mut pos = 0;
+    while let Some(rel) = source[pos..].find(".use(") {
+        let abs = pos + rel;
+        let open_paren = abs + 4;
+        if let Some((args, _)) = scan_balanced_call(source, open_paren) {
+            if let Some((prefix, _)) = parse_route_string(&args) {
+                if prefix.starts_with('/') && prefix != "/" && !prefixes.contains(&prefix) {
+                    prefixes.push(prefix);
+                }
+            }
+        }
+        pos = abs + 5;
+    }
+    prefixes
 }
 
 fn infer_entity_and_contract(method: &str, route_path: &str) -> (String, String, ContractAction) {
@@ -164,8 +214,17 @@ fn parse_route_string(args: &str) -> Option<(String, usize)> {
     Some((rest[..end].to_string(), trimmed_start + 1 + end + 1))
 }
 
-/// Import Express/TypeScript route registrations into a verified starter `.lx` spec and lift plan.
-pub fn import_express(source: &str, system_name: Option<&str>) -> Result<ImportResult, String> {
+/// Extract Express entities, contracts, auth presence, and lift tasks (Wasm-safe).
+pub(crate) fn extract_express_routes(
+    source: &str,
+) -> (
+    Vec<ImportedEntity>,
+    Vec<ImportedContract>,
+    bool,
+    Vec<LiftTask>,
+    Vec<String>,
+    usize,
+) {
     let mut entities_map: BTreeMap<String, ImportedEntity> = BTreeMap::new();
     let mut contracts: Vec<ImportedContract> = Vec::new();
     let mut used_contract_names: BTreeSet<String> = BTreeSet::new();
@@ -173,6 +232,14 @@ pub fn import_express(source: &str, system_name: Option<&str>) -> Result<ImportR
     let mut warnings: Vec<String> = Vec::new();
     let mut any_auth = false;
     let mut route_count = 0usize;
+
+    let mount_prefixes = extract_mount_prefixes(source);
+    if !mount_prefixes.is_empty() {
+        warnings.push(format!(
+            "detected router mount prefix(es): {}",
+            mount_prefixes.join(", ")
+        ));
+    }
 
     let methods = [
         (".get(", "GET"),
@@ -182,31 +249,63 @@ pub fn import_express(source: &str, system_name: Option<&str>) -> Result<ImportR
         (".delete(", "DELETE"),
     ];
 
-    // Scan char positions safely.
-    let mut hits: Vec<(usize, usize, &'static str)> = Vec::new();
+    // Collect direct `.get('/path', ...)` calls plus chained `.route('/path').get(...).post(...)`.
+    let mut raw_routes: Vec<(usize, &'static str, String, String)> = Vec::new();
     for (pat, verb) in methods {
         let mut search_from = 0;
         while let Some(rel) = source[search_from..].find(pat) {
             let abs = search_from + rel;
-            hits.push((abs, abs + pat.len() - 1, verb));
+            let open_paren = abs + pat.len() - 1;
+            if let Some((call_args, _end)) = scan_balanced_call(source, open_paren) {
+                if let Some((route_path, after_path)) = parse_route_string(&call_args) {
+                    if route_path.starts_with('/') {
+                        raw_routes.push((abs, verb, route_path, call_args[after_path..].to_string()));
+                    }
+                }
+            }
             search_from = abs + pat.len();
         }
     }
-    hits.sort_by_key(|h| h.0);
 
-    for (_start, open_paren, verb) in hits {
-        let Some((call_args, _end)) = scan_balanced_call(source, open_paren) else {
-            continue;
-        };
-        let Some((route_path, after_path)) = parse_route_string(&call_args) else {
-            continue;
-        };
-        if !route_path.starts_with('/') {
-            continue;
+    let mut rsearch = 0;
+    while let Some(rel) = source[rsearch..].find(".route(") {
+        let abs = rsearch + rel;
+        let open_paren = abs + 6;
+        if let Some((route_args, end_paren)) = scan_balanced_call(source, open_paren) {
+            if let Some((route_path, _)) = parse_route_string(&route_args) {
+                if route_path.starts_with('/') {
+                    let mut chain_pos = end_paren + 1;
+                    while chain_pos < source.len() {
+                        let tail = source[chain_pos..].trim_start();
+                        let ws = source[chain_pos..].len() - tail.len();
+                        let mut matched_verb: Option<(&str, &'static str)> = None;
+                        for (pat, verb) in methods {
+                            if tail.starts_with(pat) {
+                                matched_verb = Some((pat, verb));
+                                break;
+                            }
+                        }
+                        let Some((pat, verb)) = matched_verb else {
+                            break;
+                        };
+                        let m_open = chain_pos + ws + pat.len() - 1;
+                        let Some((m_args, m_end)) = scan_balanced_call(source, m_open) else {
+                            break;
+                        };
+                        raw_routes.push((m_open, verb, route_path.clone(), m_args));
+                        chain_pos = m_end + 1;
+                    }
+                }
+            }
         }
-        route_count += 1;
+        rsearch = abs + 7;
+    }
 
-        let rest_args = call_args[after_path..].trim_start();
+    raw_routes.sort_by_key(|r| r.0);
+
+    for (_pos, verb, route_path, after_path_raw) in raw_routes {
+        route_count += 1;
+        let rest_args = after_path_raw.trim_start();
         let rest_args = rest_args.strip_prefix(',').unwrap_or(rest_args);
         let handler_start = rest_args
             .find("async")
@@ -215,13 +314,14 @@ pub fn import_express(source: &str, system_name: Option<&str>) -> Result<ImportR
             .unwrap_or(rest_args.len());
         let middleware_slice = &rest_args[..handler_start];
         let body_slice = &rest_args[handler_start..];
+        let controller_hint = extract_controller_hint(rest_args);
         let has_auth = middleware_slice
             .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
             .any(|tok| !tok.is_empty() && is_auth_middleware(tok));
         if has_auth {
             any_auth = true;
         }
-        let body_fields = extract_body_fields(body_slice);
+        let body_fields = extract_request_fields(body_slice);
         let ext_io = detect_external_io(body_slice);
         let (entity_name, base_contract, action) = infer_entity_and_contract(verb, &route_path);
 
@@ -268,15 +368,13 @@ pub fn import_express(source: &str, system_name: Option<&str>) -> Result<ImportR
                 "Quantity"
             } else if lower.ends_with("id") {
                 "UUID"
-            } else if lower.contains("email") {
-                "String"
             } else {
                 "String"
             };
             ent.fields.push(ImportedField {
                 name: bf.clone(),
                 loom_type: loom_ty.to_string(),
-                original_type: "req.body".to_string(),
+                original_type: "req".to_string(),
                 nullable: false,
                 is_primary_key: false,
                 is_unique: false,
@@ -316,12 +414,16 @@ pub fn import_express(source: &str, system_name: Option<&str>) -> Result<ImportR
         }
 
         if verb == "GET" {
+            let reason = match controller_hint {
+                Some(ref h) => format!("Read route handled by `{h}`; mapped to lift_plan because constructive E3 defers verified queries to Z3."),
+                None => "Read route mapped to lift_plan because constructive E3 defers verified queries to Z3.".to_string(),
+            };
             extra_tasks.push(LiftTask {
                 id: String::new(),
                 category: "query".to_string(),
                 priority: "medium".to_string(),
                 target: format!("GET {route_path}"),
-                reason: "Read route mapped to lift_plan because constructive E3 defers verified queries to Z3.".to_string(),
+                reason,
                 suggested_lx: format!(
                     "query List{entity_name}s() -> Page<{entity_name}, 20> {{ from Db.{entity_name} }}"
                 ),
@@ -329,20 +431,24 @@ pub fn import_express(source: &str, system_name: Option<&str>) -> Result<ImportR
             continue;
         }
 
-        let mut cname = base_contract;
+        let mut cname = base_contract.clone();
         let mut suffix = 2usize;
         while used_contract_names.contains(&cname) {
-            cname = format!("{cname}{suffix}");
+            cname = format!("{base_contract}{suffix}");
             suffix += 1;
         }
         used_contract_names.insert(cname.clone());
 
+        let reason = match controller_hint {
+            Some(ref h) => format!("Starter contract preserves route shape for handler `{h}`; port validation guards and state transitions."),
+            None => "Starter contract preserves route shape only; port validation guards and state transitions from handler body.".to_string(),
+        };
         extra_tasks.push(LiftTask {
             id: String::new(),
             category: "contract_logic".to_string(),
             priority: "high".to_string(),
             target: format!("{cname} ({verb} {route_path})"),
-            reason: "Starter contract preserves route shape only; port validation guards and state transitions from handler body.".to_string(),
+            reason,
             suggested_lx: format!("contract {cname}(...) {{ guarantee: Atomic; onExecute {{ ... }} }}"),
         });
 
@@ -358,11 +464,23 @@ pub fn import_express(source: &str, system_name: Option<&str>) -> Result<ImportR
         });
     }
 
+    (
+        entities_map.into_values().collect(),
+        contracts,
+        any_auth,
+        extra_tasks,
+        warnings,
+        route_count,
+    )
+}
+
+/// Import Express/TypeScript route registrations into a verified starter `.lx` spec and lift plan.
+pub fn import_express(source: &str, system_name: Option<&str>) -> Result<ImportResult, String> {
+    let (mut entities, contracts, any_auth, extra_tasks, mut warnings, route_count) =
+        extract_express_routes(source);
     if route_count == 0 {
         return Err("no Express route registrations (.get/.post/.put/.patch/.delete) found".to_string());
     }
-
-    let mut entities: Vec<ImportedEntity> = entities_map.into_values().collect();
     if entities.is_empty() {
         warnings.push("no entity inferred from routes; synthesized Resource placeholder".to_string());
         entities.push(ImportedEntity {

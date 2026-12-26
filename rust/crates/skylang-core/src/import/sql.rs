@@ -7,12 +7,47 @@ use super::{
     singularize, to_pascal_case, ImportResult, ImportedEntity, ImportedField, LiftTask,
 };
 
+fn match_dollar_tag(chars: &[char], idx: usize) -> Option<String> {
+    if chars.get(idx) != Some(&'$') {
+        return None;
+    }
+    let mut j = idx + 1;
+    if j < chars.len() && chars[j] == '$' {
+        return Some("$$".to_string());
+    }
+    if j >= chars.len() || !(chars[j].is_ascii_alphabetic() || chars[j] == '_') {
+        return None;
+    }
+    j += 1;
+    while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
+        j += 1;
+    }
+    if j < chars.len() && chars[j] == '$' {
+        Some(chars[idx..=j].iter().collect())
+    } else {
+        None
+    }
+}
+
 fn strip_sql_comments(input: &str) -> String {
     let chars: Vec<char> = input.chars().collect();
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
     let mut in_str = false;
+    let mut dollar_tag: Option<String> = None;
     while i < chars.len() {
+        if let Some(ref tag) = dollar_tag {
+            let tlen = tag.len();
+            if i + tlen <= chars.len() && chars[i..i + tlen].iter().collect::<String>() == *tag {
+                out.push_str(tag);
+                i += tlen;
+                dollar_tag = None;
+                continue;
+            }
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
         let c = chars[i];
         if in_str {
             out.push(c);
@@ -31,6 +66,12 @@ fn strip_sql_comments(input: &str) -> String {
             in_str = true;
             out.push(c);
             i += 1;
+            continue;
+        }
+        if let Some(tag) = match_dollar_tag(&chars, i) {
+            out.push_str(&tag);
+            i += tag.len();
+            dollar_tag = Some(tag);
             continue;
         }
         if c == '-' && i + 1 < chars.len() && chars[i + 1] == '-' {
@@ -58,9 +99,22 @@ fn split_sql_statements(src: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut in_str = false;
+    let mut dollar_tag: Option<String> = None;
     let chars: Vec<char> = src.chars().collect();
     let mut i = 0;
     while i < chars.len() {
+        if let Some(ref tag) = dollar_tag {
+            let tlen = tag.len();
+            if i + tlen <= chars.len() && chars[i..i + tlen].iter().collect::<String>() == *tag {
+                cur.push_str(tag);
+                i += tlen;
+                dollar_tag = None;
+                continue;
+            }
+            cur.push(chars[i]);
+            i += 1;
+            continue;
+        }
         let c = chars[i];
         if in_str {
             cur.push(c);
@@ -79,6 +133,12 @@ fn split_sql_statements(src: &str) -> Vec<String> {
             in_str = true;
             cur.push(c);
             i += 1;
+            continue;
+        }
+        if let Some(tag) = match_dollar_tag(&chars, i) {
+            cur.push_str(&tag);
+            i += tag.len();
+            dollar_tag = Some(tag);
             continue;
         }
         if c == ';' {
@@ -309,8 +369,24 @@ fn try_lift_simple_check(
     col_map: &BTreeMap<String, String>,
 ) -> Option<String> {
     let trimmed = check_body.trim();
-    // Reject function calls, subqueries, regexes, casts, IS NULL, BETWEEN, LIKE, IN.
     let upper = trimmed.to_ascii_uppercase();
+    // Handle `col BETWEEN lo AND hi` -> `col >= lo && col <= hi`.
+    if let Some(bpos) = upper.find(" BETWEEN ") {
+        let lhs_raw = unquote_ident(trimmed[..bpos].trim().trim_matches(|c| c == '(' || c == ')'));
+        if let Some(field) = col_map.get(&lhs_raw.to_ascii_lowercase()) {
+            let rhs = trimmed[bpos + " BETWEEN ".len()..].trim().trim_end_matches(')').trim();
+            let rup = rhs.to_ascii_uppercase();
+            if let Some(apos) = rup.find(" AND ") {
+                let lo = rhs[..apos].trim();
+                let hi = rhs[apos + " AND ".len()..].trim();
+                if lo.parse::<i64>().is_ok() && hi.parse::<i64>().is_ok() {
+                    return Some(format!("{field} >= {lo} && {field} <= {hi}"));
+                }
+            }
+        }
+        return None;
+    }
+    // Reject function calls, subqueries, regexes, casts, IS NULL, LIKE, IN.
     for banned in [
         "SELECT ", "EXISTS", "LENGTH(", "CHAR_LENGTH(", "LOWER(", "UPPER(", "COALESCE(",
         "REGEX", "~", "::", "LIKE ", "ILIKE ", "BETWEEN ", " IN ", "CASE ", "WHEN ",
@@ -462,17 +538,70 @@ fn parse_column_type_phrase(tokens: &[&str]) -> (String, usize) {
     (tokens[0].to_string(), 1)
 }
 
-/// Import PostgreSQL DDL text into a verified starter Loom `.lx` spec and lift plan.
-pub fn import_sql(source: &str, system_name: Option<&str>) -> Result<ImportResult, String> {
+fn parse_index_target_and_cols(stmt: &str, upper: &str) -> Option<(String, Vec<String>)> {
+    let on_pos = upper.find(" ON ")?;
+    let mut after_on = stmt[on_pos + 4..].trim_start();
+    let aup = after_on.to_ascii_uppercase();
+    if aup.starts_with("ONLY ") {
+        after_on = after_on[5..].trim_start();
+    }
+    let paren_pos = after_on.find('(')?;
+    let before_paren = after_on[..paren_pos].trim();
+    // Strip optional `USING <method>` before column list.
+    let tbl_part = if let Some(upos) = before_paren.to_ascii_uppercase().find(" USING ") {
+        before_paren[..upos].trim()
+    } else {
+        before_paren
+    };
+    let tbl = unquote_ident(tbl_part).to_ascii_lowercase();
+    let (cols_raw, _) = extract_balanced_parens(after_on, paren_pos)?;
+    // Skip functional/expression indexes like `(lower(email))`.
+    if cols_raw.contains('(') || cols_raw.contains(')') {
+        return None;
+    }
+    let cols: Vec<String> = cols_raw
+        .split(',')
+        .map(|c| {
+            let first = c.trim().split_whitespace().next().unwrap_or("");
+            sanitize_field_name(&unquote_ident(first))
+        })
+        .filter(|c| !c.is_empty())
+        .collect();
+    if tbl.is_empty() || cols.is_empty() {
+        None
+    } else {
+        Some((tbl, cols))
+    }
+}
+
+fn parse_table_fk(item: &str) -> Option<(String, String)> {
+    let upper = item.to_ascii_uppercase();
+    let fk_pos = upper.find("FOREIGN KEY")?;
+    let (fk_cols, _) = find_keyword_paren(&item[fk_pos..], "FOREIGN KEY")?;
+    let first_col = fk_cols.split(',').next()?.trim();
+    let col_name = sanitize_field_name(&unquote_ident(first_col));
+    let target = find_references_table(&item[fk_pos..])?;
+    if col_name.is_empty() {
+        None
+    } else {
+        Some((col_name, target))
+    }
+}
+
+/// Extract entities, inferred checks, and lift tasks from PostgreSQL DDL (Wasm-safe).
+pub(crate) fn extract_sql_entities(
+    source: &str,
+) -> Result<(Vec<ImportedEntity>, bool, Vec<LiftTask>, Vec<String>), String> {
     let stripped = strip_sql_comments(source);
     let stmts = split_sql_statements(&stripped);
     let mut enums: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut entities: Vec<ImportedEntity> = Vec::new();
     let mut entity_idx: BTreeMap<String, usize> = BTreeMap::new();
     let mut extra_tasks: Vec<LiftTask> = Vec::new();
-    let warnings: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
     let mut pending_indexes: Vec<(String, bool, Vec<String>)> = Vec::new();
     let mut pending_checks: Vec<(usize, String, String)> = Vec::new();
+    let mut pending_fks: Vec<(usize, String, String)> = Vec::new();
 
     for stmt in &stmts {
         let upper = stmt.to_ascii_uppercase();
@@ -482,23 +611,133 @@ pub fn import_sql(source: &str, system_name: Option<&str>) -> Result<ImportResul
         }
         if upper.starts_with("CREATE INDEX ") || upper.starts_with("CREATE UNIQUE INDEX ") {
             let is_unique = upper.starts_with("CREATE UNIQUE INDEX ");
-            if let Some(on_pos) = upper.find(" ON ") {
-                let after_on = stmt[on_pos + 4..].trim_start();
-                if let Some(paren_pos) = after_on.find('(') {
-                    let tbl = unquote_ident(&after_on[..paren_pos]).to_ascii_lowercase();
-                    if let Some((cols_raw, _)) = extract_balanced_parens(after_on, paren_pos) {
-                        let cols: Vec<String> = cols_raw
+            if let Some((tbl, cols)) = parse_index_target_and_cols(stmt, &upper) {
+                pending_indexes.push((tbl, is_unique, cols));
+            }
+            continue;
+        }
+        if upper.starts_with("ALTER TABLE ") {
+            let mut rest = stmt["ALTER TABLE ".len()..].trim();
+            if rest.to_ascii_uppercase().starts_with("IF EXISTS ") {
+                rest = rest["IF EXISTS ".len()..].trim();
+            }
+            if rest.to_ascii_uppercase().starts_with("ONLY ") {
+                rest = rest["ONLY ".len()..].trim();
+            }
+            let tbl_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            let tbl = unquote_ident(&rest[..tbl_end]).to_ascii_lowercase();
+            let Some(&eidx) = entity_idx.get(&tbl) else {
+                continue;
+            };
+            let actions_raw = rest[tbl_end..].trim();
+            for action in split_top_level_commas(actions_raw) {
+                let aup = action.to_ascii_uppercase();
+                if aup.starts_with("ADD CONSTRAINT ") || aup.starts_with("ADD CHECK") || aup.starts_with("ADD UNIQUE") || aup.starts_with("ADD FOREIGN KEY") {
+                    if let Some((col, target)) = parse_table_fk(&action) {
+                        pending_fks.push((eidx, col, target));
+                    } else if let Some((chk, _)) = find_keyword_paren(&action, "CHECK") {
+                        let cname = if aup.starts_with("ADD CONSTRAINT ") {
+                            action.split_whitespace().nth(2).map(unquote_ident).unwrap_or_else(|| "alterCheck".to_string())
+                        } else {
+                            "alterCheck".to_string()
+                        };
+                        pending_checks.push((eidx, cname, chk));
+                    } else if let Some((uq_cols, _)) = find_keyword_paren(&action, "UNIQUE") {
+                        let cols: Vec<String> = uq_cols
                             .split(',')
-                            .map(|c| {
-                                let first = c.trim().split_whitespace().next().unwrap_or("");
-                                sanitize_field_name(&unquote_ident(first))
-                            })
+                            .map(|c| sanitize_field_name(&unquote_ident(c)))
                             .filter(|c| !c.is_empty())
                             .collect();
-                        if !cols.is_empty() {
-                            pending_indexes.push((tbl, is_unique, cols));
+                        if !cols.is_empty() && !entities[eidx].uniques.contains(&cols) {
+                            entities[eidx].uniques.push(cols);
                         }
                     }
+                    continue;
+                }
+                if aup.starts_with("DROP COLUMN ") || aup.starts_with("DROP ") {
+                    let mut drest = action.split_whitespace().skip(1).collect::<Vec<_>>();
+                    if drest.first().map(|s| s.eq_ignore_ascii_case("COLUMN")).unwrap_or(false) {
+                        drest.remove(0);
+                    }
+                    if drest.len() >= 2 && drest[0].eq_ignore_ascii_case("IF") && drest[1].eq_ignore_ascii_case("EXISTS") {
+                        drest.drain(0..2);
+                    }
+                    if let Some(col_tok) = drest.first() {
+                        let col_name = sanitize_field_name(&unquote_ident(col_tok));
+                        if col_name != "id" {
+                            entities[eidx].fields.retain(|f| f.name != col_name);
+                        }
+                    }
+                    continue;
+                }
+                if aup.starts_with("ALTER COLUMN ") || aup.starts_with("ALTER ") {
+                    let mut arest = action.split_whitespace().skip(1).collect::<Vec<_>>();
+                    if arest.first().map(|s| s.eq_ignore_ascii_case("COLUMN")).unwrap_or(false) {
+                        arest.remove(0);
+                    }
+                    if let Some(col_tok) = arest.first() {
+                        let col_name = sanitize_field_name(&unquote_ident(col_tok));
+                        if let Some(f) = entities[eidx].fields.iter_mut().find(|f| f.name == col_name) {
+                            if aup.contains("SET NOT NULL") {
+                                f.nullable = false;
+                                if let Some(inner) = f.loom_type.strip_prefix("Optional<").and_then(|s| s.strip_suffix('>')) {
+                                    f.loom_type = inner.to_string();
+                                }
+                            } else if aup.contains("DROP NOT NULL") {
+                                f.nullable = true;
+                                if !f.loom_type.starts_with("Optional<") {
+                                    f.loom_type = format!("Optional<{}>", f.loom_type);
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if aup.starts_with("ADD ") {
+                    let mut tokens: Vec<&str> = action.split_whitespace().skip(1).collect();
+                    if tokens.first().map(|s| s.eq_ignore_ascii_case("COLUMN")).unwrap_or(false) {
+                        tokens.remove(0);
+                    }
+                    if tokens.len() >= 3
+                        && tokens[0].eq_ignore_ascii_case("IF")
+                        && tokens[1].eq_ignore_ascii_case("NOT")
+                        && tokens[2].eq_ignore_ascii_case("EXISTS")
+                    {
+                        tokens.drain(0..3);
+                    }
+                    if tokens.len() < 2 {
+                        continue;
+                    }
+                    let field_name = sanitize_field_name(&unquote_ident(tokens[0]));
+                    if entities[eidx].fields.iter().any(|f| f.name == field_name) {
+                        continue;
+                    }
+                    let (raw_ty, consumed) = parse_column_type_phrase(&tokens[1..]);
+                    let col_rest = tokens[1 + consumed..].join(" ");
+                    let col_rest_up = col_rest.to_ascii_uppercase();
+                    let is_not_null = col_rest_up.contains("NOT NULL");
+                    let fk_target = find_references_table(&col_rest);
+                    let (mut loom_ty, mut enum_vals, _) = map_sql_type(&raw_ty, &enums);
+                    if let Some(ref target) = fk_target {
+                        loom_ty = format!("Ref<{target}>");
+                        enum_vals.clear();
+                    }
+                    if !is_not_null {
+                        loom_ty = format!("Optional<{loom_ty}>");
+                    }
+                    if let Some((chk, _)) = find_keyword_paren(&col_rest, "CHECK") {
+                        pending_checks.push((eidx, format!("{field_name}Check"), chk));
+                    }
+                    entities[eidx].fields.push(ImportedField {
+                        name: field_name,
+                        loom_type: loom_ty,
+                        original_type: raw_ty,
+                        nullable: !is_not_null,
+                        is_primary_key: false,
+                        is_unique: col_rest_up.contains("UNIQUE"),
+                        fk_target,
+                        enum_values: enum_vals,
+                    });
                 }
             }
             continue;
@@ -517,6 +756,11 @@ pub fn import_sql(source: &str, system_name: Option<&str>) -> Result<ImportResul
             header
         };
         let raw_table = unquote_ident(header_clean);
+        let tbl_key = raw_table.to_ascii_lowercase();
+        if entity_idx.contains_key(&tbl_key) {
+            warnings.push(format!("skipped duplicate CREATE TABLE for {raw_table}"));
+            continue;
+        }
         let entity_name = to_pascal_case(&singularize(&raw_table));
         let Some((body, _)) = extract_balanced_parens(stmt, open) else {
             continue;
@@ -525,15 +769,26 @@ pub fn import_sql(source: &str, system_name: Option<&str>) -> Result<ImportResul
         let mut fields: Vec<ImportedField> = Vec::new();
         let mut uniques: Vec<Vec<String>> = Vec::new();
         let mut table_checks: Vec<(String, String)> = Vec::new();
+        let mut table_fks: Vec<(String, String)> = Vec::new();
         let mut col_map: BTreeMap<String, String> = BTreeMap::new();
         let mut enum_overrides: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
         for item in split_top_level_commas(&body) {
             let iup = item.to_ascii_uppercase();
-            if iup.starts_with("PRIMARY KEY") || iup.starts_with("FOREIGN KEY") {
+            if iup.starts_with("PRIMARY KEY") {
+                continue;
+            }
+            if iup.starts_with("FOREIGN KEY") {
+                if let Some((col, target)) = parse_table_fk(&item) {
+                    table_fks.push((col, target));
+                }
                 continue;
             }
             if iup.starts_with("CONSTRAINT ") {
+                if let Some((col, target)) = parse_table_fk(&item) {
+                    table_fks.push((col, target));
+                    continue;
+                }
                 if let Some((uq_cols, _)) = find_keyword_paren(&item, "UNIQUE") {
                     let cols: Vec<String> = uq_cols
                         .split(',')
@@ -580,6 +835,9 @@ pub fn import_sql(source: &str, system_name: Option<&str>) -> Result<ImportResul
             }
             let raw_col = unquote_ident(tokens[0]);
             let field_name = sanitize_field_name(&raw_col);
+            if fields.iter().any(|f| f.name == field_name) {
+                continue;
+            }
             let (raw_ty, consumed) = parse_column_type_phrase(&tokens[1..]);
             let rest = tokens[1 + consumed..].join(" ");
             let rest_up = rest.to_ascii_uppercase();
@@ -651,7 +909,10 @@ pub fn import_sql(source: &str, system_name: Option<&str>) -> Result<ImportResul
         }
 
         let idx = entities.len();
-        entity_idx.insert(raw_table.to_ascii_lowercase(), idx);
+        entity_idx.insert(tbl_key, idx);
+        for (col, target) in table_fks {
+            pending_fks.push((idx, col, target));
+        }
         for (cname, chk) in table_checks {
             if let Some((ecol, vals)) = try_parse_in_enum_check(&chk) {
                 if let Some(f) = fields.iter_mut().find(|f| f.name == ecol) {
@@ -682,13 +943,25 @@ pub fn import_sql(source: &str, system_name: Option<&str>) -> Result<ImportResul
         return Err("no CREATE TABLE statements found in SQL input".to_string());
     }
 
+    for (eidx, col, target) in pending_fks {
+        if let Some(f) = entities[eidx].fields.iter_mut().find(|f| f.name == col) {
+            let base = format!("Ref<{target}>");
+            f.loom_type = if f.nullable {
+                format!("Optional<{base}>")
+            } else {
+                base
+            };
+            f.fk_target = Some(target);
+            f.enum_values.clear();
+        }
+    }
+
     // Lift simple CHECK constraints; emit complex ones into lift_plan.
     for (eidx, cname, chk) in pending_checks {
         let ent = &mut entities[eidx];
         let mut col_map = BTreeMap::new();
         for f in &ent.fields {
             col_map.insert(f.name.to_ascii_lowercase(), f.name.clone());
-            // Also map snake_case variant derived from camelCase field name.
             let snake = super::split_ident_words(&f.name)
                 .into_iter()
                 .map(|w| w.to_ascii_lowercase())
@@ -698,7 +971,9 @@ pub fn import_sql(source: &str, system_name: Option<&str>) -> Result<ImportResul
         }
         if let Some(expr) = try_lift_simple_check(&chk, &col_map) {
             let inv_name = sanitize_field_name(&cname);
-            ent.invariants.push((inv_name, expr));
+            if !ent.invariants.iter().any(|(n, _)| n == &inv_name) {
+                ent.invariants.push((inv_name, expr));
+            }
         } else {
             extra_tasks.push(LiftTask {
                 id: String::new(),
@@ -728,6 +1003,12 @@ pub fn import_sql(source: &str, system_name: Option<&str>) -> Result<ImportResul
     let include_principal = entities
         .iter()
         .any(|e| e.fields.iter().any(|f| is_tenant_or_owner_field(&f.name)));
+    Ok((entities, include_principal, extra_tasks, warnings))
+}
+
+/// Import PostgreSQL DDL text into a verified starter Loom `.lx` spec and lift plan.
+pub fn import_sql(source: &str, system_name: Option<&str>) -> Result<ImportResult, String> {
+    let (entities, include_principal, extra_tasks, warnings) = extract_sql_entities(source)?;
     let sys_name = system_name
         .map(to_pascal_case)
         .unwrap_or_else(|| "ImportedSqlSystem".to_string());

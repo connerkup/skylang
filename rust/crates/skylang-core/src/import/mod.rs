@@ -848,3 +848,95 @@ pub(crate) fn finalize_import(
         check_diagnostics,
     }
 }
+
+/// Combined brownfield project importer (Wasm-safe).
+///
+/// Prefers Prisma entities when available (falling back to SQL DDL) and binds
+/// Express route contracts directly onto real imported schema entities.
+pub fn import_project(
+    sql_source: Option<&str>,
+    prisma_source: Option<&str>,
+    express_source: Option<&str>,
+    system_name: Option<&str>,
+) -> Result<ImportResult, String> {
+    let mut entities: Vec<ImportedEntity> = Vec::new();
+    let mut include_principal = false;
+    let mut extra_tasks: Vec<LiftTask> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+
+    if let Some(psrc) = prisma_source {
+        if let Ok((ents, inc_p, tasks, warns)) = prisma::extract_prisma_entities(psrc) {
+            entities = ents;
+            include_principal = inc_p;
+            extra_tasks.extend(tasks);
+            warnings.extend(warns);
+        }
+    }
+    if entities.is_empty() {
+        if let Some(ssrc) = sql_source {
+            if let Ok((ents, inc_p, tasks, warns)) = sql::extract_sql_entities(ssrc) {
+                entities = ents;
+                include_principal = inc_p;
+                extra_tasks.extend(tasks);
+                warnings.extend(warns);
+            }
+        }
+    }
+
+    let mut contracts: Vec<ImportedContract> = Vec::new();
+    if let Some(esrc) = express_source {
+        let (exp_ents, mut exp_cons, exp_auth, exp_tasks, exp_warns, _route_count) =
+            express::extract_express_routes(esrc);
+        include_principal = include_principal || exp_auth;
+        extra_tasks.extend(exp_tasks);
+        warnings.extend(exp_warns);
+
+        if entities.is_empty() {
+            entities = exp_ents;
+            contracts = exp_cons;
+        } else {
+            let known_names: BTreeMap<String, String> = entities
+                .iter()
+                .map(|e| (e.name.to_ascii_lowercase(), e.name.clone()))
+                .collect();
+            let fallback = entities[0].name.clone();
+            for c in &mut exp_cons {
+                let key = c.entity.to_ascii_lowercase();
+                if let Some(real) = known_names.get(&key) {
+                    c.entity = real.clone();
+                } else if let Some(real) = known_names
+                    .iter()
+                    .find(|(k, _)| k.contains(&key) || key.contains(k.as_str()))
+                    .map(|(_, v)| v.clone())
+                {
+                    c.entity = real;
+                } else {
+                    warnings.push(format!(
+                        "bound Express contract {} ({}) to fallback entity {}",
+                        c.name, c.entity, fallback
+                    ));
+                    c.entity = fallback.clone();
+                }
+            }
+            contracts = exp_cons;
+        }
+    }
+
+    if entities.is_empty() {
+        return Err("no SQL tables, Prisma models, or Express routes found in project".to_string());
+    }
+
+    let sys_name = system_name
+        .map(to_pascal_case)
+        .unwrap_or_else(|| "ImportedProject".to_string());
+
+    Ok(finalize_import(
+        "project",
+        sys_name,
+        entities,
+        contracts,
+        include_principal,
+        extra_tasks,
+        warnings,
+    ))
+}

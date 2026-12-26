@@ -233,9 +233,9 @@ fn tools_list() -> JsonValue {
         ),
         tool_def(
             "skylang_import",
-            "Import PostgreSQL DDL (sql), Prisma schema (prisma), or Express routes (express) into a compilable .lx starter system plus deterministic lift_plan.",
+            "Import PostgreSQL DDL (sql), Prisma schema (prisma), Express routes (express), or a full project directory (project) into a compilable .lx starter system plus deterministic lift_plan.",
             vec![
-                ("kind", prop("string", "Source format: sql, prisma, or express.")),
+                ("kind", prop("string", "Source format: sql, prisma, express, or project.")),
                 ("path", prop("string", "Path to source file or directory inside workspace.")),
                 ("system_name", prop("string", "Optional Loom system identifier.")),
                 ("out_path", prop("string", "Optional output path to write generated .lx file.")),
@@ -699,53 +699,36 @@ fn call_import(args: &JsonValue, workspace_root: Option<&Path>) -> JsonValue {
         Ok(p) => p,
         Err(e) => return tool_err(e),
     };
-    let source = if src_p.is_file() {
-        match fs::read_to_string(&src_p) {
-            Ok(s) => s,
-            Err(e) => return tool_err(format!("failed to read {}: {e}", src_p.display())),
-        }
-    } else {
-        let exts: &[&str] = match kind.as_str() {
-            "sql" => &["sql"],
-            "prisma" => &["prisma"],
-            "express" => &["ts", "js", "mjs", "cjs"],
-            other => return tool_err(format!("unknown import kind: {other}")),
-        };
-        let mut files: Vec<PathBuf> = Vec::new();
-        match fs::read_dir(&src_p) {
-            Ok(entries) => {
-                for ent in entries.flatten() {
-                    let ep = ent.path();
-                    if ep.is_file() {
-                        if let Some(ext) = ep.extension().and_then(|e| e.to_str()) {
-                            if exts.contains(&ext.to_ascii_lowercase().as_str()) {
-                                files.push(ep);
-                            }
-                        }
-                    }
-                }
-            }
-            Err(e) => return tool_err(format!("failed to read directory {}: {e}", src_p.display())),
-        }
-        files.sort();
-        let mut combined = String::new();
-        for f in files {
-            match fs::read_to_string(&f) {
-                Ok(text) => {
-                    combined.push_str(&text);
-                    combined.push('\n');
-                }
-                Err(e) => return tool_err(format!("failed to read {}: {e}", f.display())),
-            }
-        }
-        combined
-    };
     let sys_name = args.get("system_name").and_then(JsonValue::as_str);
-    let rep = match kind.as_str() {
-        "sql" => crate::import::sql::import_sql(&source, sys_name),
-        "prisma" => crate::import::prisma::import_prisma(&source, sys_name),
-        "express" => crate::import::express::import_express(&source, sys_name),
-        other => Err(format!("unknown import kind: {other}")),
+    let rep = if kind == "project" {
+        crate::cli::run_import_project(&src_p.to_string_lossy(), sys_name)
+    } else {
+        let source = if src_p.is_file() {
+            match fs::read_to_string(&src_p) {
+                Ok(s) => s,
+                Err(e) => return tool_err(format!("failed to read {}: {e}", src_p.display())),
+            }
+        } else {
+            let exts: &[&str] = match kind.as_str() {
+                "sql" => &["sql"],
+                "prisma" => &["prisma"],
+                "express" => &["ts", "js", "mjs", "cjs"],
+                other => return tool_err(format!("unknown import kind: {other}")),
+            };
+            let mut files: Vec<PathBuf> = Vec::new();
+            crate::cli::collect_files_recursive(&src_p, exts, &mut files);
+            files.sort();
+            match crate::cli::read_files_concat(&files) {
+                Ok(s) => s,
+                Err(e) => return tool_err(e),
+            }
+        };
+        match kind.as_str() {
+            "sql" => crate::import::sql::import_sql(&source, sys_name),
+            "prisma" => crate::import::prisma::import_prisma(&source, sys_name),
+            "express" => crate::import::express::import_express(&source, sys_name),
+            other => Err(format!("unknown import kind: {other}")),
+        }
     };
     let report = match rep {
         Ok(r) => r,

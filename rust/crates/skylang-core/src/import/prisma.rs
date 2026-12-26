@@ -75,8 +75,10 @@ fn parse_relation_fk(line: &str) -> Option<String> {
     list.into_iter().next()
 }
 
-/// Import Prisma `schema.prisma` text into a verified starter Loom `.lx` spec and lift plan.
-pub fn import_prisma(source: &str, system_name: Option<&str>) -> Result<ImportResult, String> {
+/// Extract entities and lift tasks from Prisma schema text (Wasm-safe).
+pub(crate) fn extract_prisma_entities(
+    source: &str,
+) -> Result<(Vec<ImportedEntity>, bool, Vec<LiftTask>, Vec<String>), String> {
     let clean = strip_prisma_comments(source);
     let mut enums: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut raw_models: Vec<(String, Vec<String>)> = Vec::new();
@@ -133,27 +135,40 @@ pub fn import_prisma(source: &str, system_name: Option<&str>) -> Result<ImportRe
 
     let model_names: BTreeSet<String> = raw_models.iter().map(|(n, _)| to_pascal_case(n)).collect();
     let mut entities = Vec::new();
+    let mut seen_models: BTreeSet<String> = BTreeSet::new();
     let mut extra_tasks = Vec::new();
-    let warnings = Vec::new();
+    let mut warnings = Vec::new();
 
     for (raw_name, body) in raw_models {
         let ent_name = to_pascal_case(&raw_name);
+        if !seen_models.insert(ent_name.clone()) {
+            warnings.push(format!("skipped duplicate Prisma model {raw_name}"));
+            continue;
+        }
         let mut fields: Vec<ImportedField> = Vec::new();
+        let mut seen_fields: BTreeSet<String> = BTreeSet::new();
         let mut uniques: Vec<Vec<String>> = Vec::new();
         let mut indexes: Vec<Vec<String>> = Vec::new();
         let mut fk_upgrades: BTreeMap<String, String> = BTreeMap::new();
 
         for line in &body {
+            if line.starts_with("@@id") {
+                let cols = parse_bracket_ident_list(line);
+                if !cols.is_empty() && !uniques.contains(&cols) {
+                    uniques.push(cols);
+                }
+                continue;
+            }
             if line.starts_with("@@unique") {
                 let cols = parse_bracket_ident_list(line);
-                if !cols.is_empty() {
+                if !cols.is_empty() && !uniques.contains(&cols) {
                     uniques.push(cols);
                 }
                 continue;
             }
             if line.starts_with("@@index") {
                 let cols = parse_bracket_ident_list(line);
-                if !cols.is_empty() {
+                if !cols.is_empty() && !indexes.contains(&cols) {
                     indexes.push(cols);
                 }
                 continue;
@@ -168,14 +183,16 @@ pub fn import_prisma(source: &str, system_name: Option<&str>) -> Result<ImportRe
             }
             let raw_field = tokens[0];
             let raw_ty = tokens[1];
-            if raw_ty.ends_with("[]") {
+            let is_list = raw_ty.ends_with("[]");
+            let nullable = raw_ty.ends_with('?');
+            let base_ty = raw_ty.trim_end_matches('?').trim_end_matches("[]");
+
+            // Skip model relation list fields (e.g. `Order[]`).
+            if is_list && model_names.contains(&to_pascal_case(base_ty)) {
                 continue;
             }
-            let nullable = raw_ty.ends_with('?');
-            let base_ty = raw_ty.trim_end_matches('?');
-
             // Virtual relation fields point to another model name.
-            if model_names.contains(&to_pascal_case(base_ty)) {
+            if !is_list && model_names.contains(&to_pascal_case(base_ty)) {
                 if let Some(fk_field) = parse_relation_fk(line) {
                     fk_upgrades.insert(fk_field, to_pascal_case(base_ty));
                 }
@@ -183,12 +200,18 @@ pub fn import_prisma(source: &str, system_name: Option<&str>) -> Result<ImportRe
             }
 
             let field_name = sanitize_field_name(raw_field);
+            if !seen_fields.insert(field_name.clone()) {
+                continue;
+            }
             let is_id = line.contains("@id");
             let is_unique = line.contains("@unique") && !is_id;
             let is_uuid_default = line.contains("uuid()") || line.contains("cuid()");
 
-            let (mut loom_ty, enum_vals, needs_refinement) = if let Some(vars) = enums.get(base_ty)
-            {
+            let (mut loom_ty, enum_vals, needs_refinement) = if is_list {
+                ("Text".to_string(), Vec::new(), true)
+            } else if base_ty.starts_with("Unsupported(") {
+                ("Text".to_string(), Vec::new(), true)
+            } else if let Some(vars) = enums.get(base_ty) {
                 (format!("Enum({})", vars.join(", ")), vars.clone(), false)
             } else {
                 match base_ty {
@@ -266,6 +289,12 @@ pub fn import_prisma(source: &str, system_name: Option<&str>) -> Result<ImportRe
     let include_principal = entities
         .iter()
         .any(|e| e.fields.iter().any(|f| is_tenant_or_owner_field(&f.name)));
+    Ok((entities, include_principal, extra_tasks, warnings))
+}
+
+/// Import Prisma `schema.prisma` text into a verified starter Loom `.lx` spec and lift plan.
+pub fn import_prisma(source: &str, system_name: Option<&str>) -> Result<ImportResult, String> {
+    let (entities, include_principal, extra_tasks, warnings) = extract_prisma_entities(source)?;
     let sys_name = system_name
         .map(to_pascal_case)
         .unwrap_or_else(|| "ImportedPrismaSystem".to_string());

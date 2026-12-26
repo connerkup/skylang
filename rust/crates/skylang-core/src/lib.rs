@@ -1991,5 +1991,91 @@ router.post('/api/v1/orders/:id/approve', requireAdmin, async (req, res) => {
         assert!(e_rep.lift_plan.iter().any(|i| i.category == "policy"));
         assert!(e_rep.lift_plan.iter().any(|i| i.category == "fabric_boundary"));
     }
+
+    #[test]
+    fn r5_hardened_sql_prisma_express_and_project_import() {
+        // SQL: dollar-quoted function, ALTER TABLE replay, unnamed + CONCURRENTLY index, table FK, BETWEEN.
+        let sql = r#"
+CREATE FUNCTION gen_id() RETURNS TEXT AS $$
+BEGIN
+  RETURN 'id';
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TABLE wallets (
+  id UUID PRIMARY KEY,
+  balance BIGINT NOT NULL CHECK (balance >= 0),
+  score INTEGER NOT NULL CHECK (score BETWEEN 0 AND 100)
+);
+CREATE TABLE ledger_entries (
+  id UUID PRIMARY KEY,
+  wallet_id UUID NOT NULL,
+  amount BIGINT NOT NULL CHECK (amount >= 0),
+  FOREIGN KEY (wallet_id) REFERENCES wallets(id)
+);
+CREATE INDEX ON ledger_entries (wallet_id);
+CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS uq_wallet_score ON wallets USING btree (id, score);
+ALTER TABLE wallets ADD COLUMN memo TEXT;
+ALTER TABLE wallets ADD COLUMN org_id UUID NOT NULL;
+"#;
+        let srep = crate::import::sql::import_sql(sql, Some("HardSql")).expect("hard sql import");
+        assert!(srep.verified_e3, "{:?}\n{}", srep.check_diagnostics, srep.source_lx);
+        assert!(srep.source_lx.contains("Ref<Wallet>"));
+        assert!(srep.source_lx.contains("score >= 0 && score <= 100"));
+        assert!(srep.source_lx.contains("memo: Optional<Text>"));
+        assert!(srep.source_lx.contains("orgId: UUID"));
+        assert!(srep.source_lx.contains("index(walletId)"));
+        assert!(srep.source_lx.contains("unique(id, score)"));
+
+        // Prisma: @@id, scalar array String[], Unsupported, multi-file duplicate model dedup.
+        let prisma = r#"
+model Member {
+  orgId  String
+  userId String
+  tags   String[]
+  geo    Unsupported("geometry")?
+  @@id([orgId, userId])
+}
+model Member {
+  orgId String
+}
+"#;
+        let prep = crate::import::prisma::import_prisma(prisma, Some("HardPrisma")).expect("hard prisma import");
+        assert!(prep.verified_e3, "{:?}\n{}", prep.check_diagnostics, prep.source_lx);
+        assert_eq!(prep.entities_imported, 1);
+        assert!(prep.source_lx.contains("tags: Text"));
+        assert!(prep.source_lx.contains("unique(orgId, userId)"));
+
+        // Express: router.route() chaining, mount prefix, controller symbol hint, req.params/req.query.
+        let express = r#"
+app.use('/v1', router);
+router.route('/articles/:slug')
+  .get(auth.optional, articleController.getArticle)
+  .patch(auth.required, (req, res) => {
+    const { title } = req.body;
+    return res.json({ slug: req.params.slug, title });
+  })
+  .delete(auth.required, articleController.deleteArticle);
+"#;
+        let erep = crate::import::express::import_express(express, Some("HardExpress")).expect("hard express import");
+        assert!(erep.verified_e3, "{:?}\n{}", erep.check_diagnostics, erep.source_lx);
+        assert!(erep.contracts_imported >= 2);
+        assert!(erep.lift_plan.iter().any(|t| t.reason.contains("articleController")));
+
+        // Combined project import: Prisma schema + Express routes bound onto real entities.
+        let proj_prisma = r#"
+model Article {
+  id    String @id @default(uuid())
+  title String
+}
+"#;
+        let proj_rep = crate::import::import_project(None, Some(proj_prisma), Some(express), Some("FullProj"))
+            .expect("project import");
+        assert!(proj_rep.verified_e3, "{:?}\n{}", proj_rep.check_diagnostics, proj_rep.source_lx);
+        assert_eq!(proj_rep.entities_imported, 1);
+        assert!(proj_rep.source_lx.contains("entity Article"));
+        assert!(proj_rep.source_lx.contains("contract UpdateArticle"));
+        assert!(proj_rep.source_lx.contains("contract DeleteArticle"));
+    }
 }
 
