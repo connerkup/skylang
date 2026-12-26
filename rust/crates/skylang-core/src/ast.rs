@@ -770,6 +770,7 @@ pub enum Stmt {
         span: Span,
     },
     Outcome {
+        name: String,
         span: Span,
     },
     Patch {

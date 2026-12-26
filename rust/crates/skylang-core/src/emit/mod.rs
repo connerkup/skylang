@@ -8,6 +8,7 @@ pub mod migrate;
 pub mod openapi;
 pub mod screens;
 pub mod sql;
+pub mod typescript;
 
 use std::collections::BTreeMap;
 

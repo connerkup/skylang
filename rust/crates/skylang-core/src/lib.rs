@@ -1602,5 +1602,78 @@ system App {
         assert!(!nrep.migration_safe);
         assert_eq!(nrep.migration_diagnostics[0].code, "LXM001");
     }
+
+    #[test]
+    fn r2c1_emit_ts_routers_queries_workflows_seams_outbox_terraform() {
+        let src = r#"
+system ShopApp {
+  entity Order {
+    id: UUID
+    title: String
+    total: Currency(USD)
+    paid: Bool
+  }
+  store Db: Relational<Order>
+  stream Events: Queue<String>
+  contract Pay(reqId: UUID, orderId: UUID, amt: Currency(USD)) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: reqId
+    outcomes: Paid, Skipped
+    onExecute {
+      o = Db.get(Order, orderId) else reject("NO_ORDER")
+      ensure amt > 0 else reject("BAD_AMT")
+      o.paid = true
+      Db.save(o)
+      Events.emit("paid")
+      outcome Paid
+    }
+  }
+  contract Cancel(orderId: UUID) {
+    guarantee: Atomic
+    onExecute {
+      o = Db.get(Order, orderId) else reject("NO_ORDER")
+      Db.delete(o)
+    }
+  }
+  query ListOrders(q: String) -> List<Order, 20> {
+    rows = Db.where(Order, r => contains(r.title, q), limit: 20, order_by: [id asc])
+    return rows
+  }
+  workflow PayFlow(reqId: UUID, orderId: UUID, amt: Currency(USD)) {
+    s1: invoke Pay(reqId: reqId, orderId: orderId, amt: amt) on outcome {
+      Paid => invoke Cancel(orderId: orderId)
+      Skipped => invoke Cancel(orderId: orderId)
+    }
+  }
+  stitch OrderUi {
+    Trigger(reqId: UUID, orderId: UUID, amt: Currency(USD))
+  }
+  seam OrderSeam(reqId: UUID, orderId: UUID, amt: Currency(USD)) binds OrderUi {
+    onRun {
+      invoke Pay(reqId: reqId, orderId: orderId, amt: amt)
+    }
+  }
+}
+"#;
+        let mut prog = parse_source(src).expect("parse");
+        crate::ergonomics::desugar_ergonomics(&mut prog).expect("desugar");
+        let sys = &prog.systems[0];
+        let ts = crate::emit::typescript::emit_typescript_system(sys).expect("emit ts");
+        assert!(ts.contains("export const payRouter = Router();"), "{ts}");
+        assert!(ts.contains("lx_contract_executions"), "{ts}");
+        assert!(ts.contains("lx_outbox"), "{ts}");
+        assert!(ts.contains("_lxOutcome = \"Paid\";"), "{ts}");
+        assert!(ts.contains(".delete();"), "{ts}");
+        assert!(ts.contains("export const listOrdersRouter = Router();"), "{ts}");
+        assert!(ts.contains("export async function runPayFlowWorkflow("), "{ts}");
+        assert!(ts.contains("export async function resumePendingWorkflows("), "{ts}");
+        assert!(ts.contains("export class OrderSeamRunner"), "{ts}");
+
+        let disp = crate::emit::typescript::emit_outbox_dispatcher(sys);
+        assert!(disp.contains("export async function dispatchOutboxBatch("), "{disp}");
+        let tf = crate::emit::typescript::emit_terraform(sys);
+        assert!(tf.contains("resource \"aws_db_instance\" \"db\""), "{tf}");
+        assert!(tf.contains("resource \"aws_sqs_queue\" \"events\""), "{tf}");
+    }
 }
 

@@ -329,7 +329,7 @@ fn validate_guard_body(stmts: &[Stmt], guard_name: &str) -> Result<(), Ergonomic
             Stmt::Save { span, .. }
             | Stmt::Delete { span, .. }
             | Stmt::Emit { span, .. }
-            | Stmt::Outcome { span }
+            | Stmt::Outcome { span, .. }
             | Stmt::Return { span, .. }
             | Stmt::Patch { span, .. } => {
                 return Err(ErgonomicsError::new(
@@ -607,7 +607,7 @@ fn rename_guard_stmts(
                     | Stmt::Delete { span, .. }
                     | Stmt::Emit { span, .. }
                     | Stmt::Return { span, .. }
-                    | Stmt::Outcome { span }
+                    | Stmt::Outcome { span, .. }
                     | Stmt::Patch { span, .. }
                     | Stmt::Other { span, .. } => *span,
                     _ => Span::zero(),
