@@ -84,11 +84,17 @@ fn cmd_check(args: &[String]) -> i32 {
     let mut emit_cert: Option<String> = None;
     let mut json_out = false;
     let mut no_imports = false;
+    let mut use_z3 = false;
+    let mut no_z3 = false;
+    let mut strict_no_oracle = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--json" => json_out = true,
             "--no-imports" => no_imports = true,
+            "--z3" => use_z3 = true,
+            "--no-z3" => no_z3 = true,
+            "--strict-no-oracle" => strict_no_oracle = true,
             "--emit-cert" => {
                 i += 1;
                 if i < args.len() {
@@ -101,7 +107,7 @@ fn cmd_check(args: &[String]) -> i32 {
         i += 1;
     }
     let Some(path) = file_path else {
-        eprintln!("Usage: skylang-native check <file.lx|dir> [--no-imports] [--json] [--emit-cert <path>]");
+        eprintln!("Usage: skylang-native check <file.lx|dir> [--no-imports] [--json] [--emit-cert <path>] [--z3|--no-z3] [--strict-no-oracle]");
         return 2;
     };
     let loaded = if no_imports {
@@ -127,7 +133,142 @@ fn cmd_check(args: &[String]) -> i32 {
             2
         }
         Ok(prog) => {
-            let rep = verify_program_constructive(&prog);
+            let mut rep = verify_program_constructive(&prog);
+            let can_use_z3 = use_z3 && !no_z3 && !strict_no_oracle;
+            let has_hard_err = rep.diagnostics.iter().any(|d| d.code != "LXE301");
+            let has_needs_z3 = rep
+                .obligations
+                .iter()
+                .any(|o| o.status == "needs_z3" || o.proof_tier == "requires_z3");
+            let has_constructive_sat = rep
+                .obligations
+                .iter()
+                .any(|o| o.status == "sat" && o.proof_tier != "requires_z3");
+            if can_use_z3 && rep.halted && !has_hard_err && !has_constructive_sat && has_needs_z3 {
+                if let Some(sys) = prog.systems.first() {
+                    let mut z3_failed = false;
+                    let mut z3_unavail: Option<String> = None;
+                    let mut z3_diags = Vec::new();
+                    let mut z3_obs = Vec::new();
+                    let mut z3_covered: Vec<(String, String, String)> = Vec::new();
+                    for con in &sys.contracts {
+                        match skylang_core::smt::native::verify_contract_obligations_z3(sys, con, 5000) {
+                            Ok(results) => {
+                                for r in results {
+                                    let status_s = r.status.as_str().to_string();
+                                    z3_covered.push((
+                                        r.obligation.contract.clone(),
+                                        r.obligation.entity.clone(),
+                                        r.obligation.invariant.clone(),
+                                    ));
+                                    let mut om = BTreeMap::new();
+                                    om.insert("system".to_string(), JsonValue::Str(r.obligation.system.clone()));
+                                    om.insert("contract".to_string(), JsonValue::Str(r.obligation.contract.clone()));
+                                    om.insert("entity".to_string(), JsonValue::Str(r.obligation.entity.clone()));
+                                    om.insert("invariant".to_string(), JsonValue::Str(r.obligation.invariant.clone()));
+                                    om.insert("status".to_string(), JsonValue::Str(status_s));
+                                    om.insert("tier".to_string(), JsonValue::Str("z3_smtlib".to_string()));
+                                    match r.status {
+                                        skylang_core::smt::SmtStatus::Unsat => {
+                                            z3_obs.push(JsonValue::Object(om));
+                                        }
+                                        skylang_core::smt::SmtStatus::Sat(model) => {
+                                            z3_failed = true;
+                                            let cex_str = model
+                                                .iter()
+                                                .map(|(k, v)| format!("{k}={v}"))
+                                                .collect::<Vec<_>>()
+                                                .join(", ");
+                                            let mut dm = BTreeMap::new();
+                                            dm.insert("code".to_string(), JsonValue::Str("LXV001".to_string()));
+                                            dm.insert(
+                                                "message".to_string(),
+                                                JsonValue::Str(format!(
+                                                    "Z3 refuted {}.{} ({}): counterexample {{{cex_str}}}",
+                                                    r.obligation.entity, r.obligation.invariant, r.obligation.contract
+                                                )),
+                                            );
+                                            let mut cm = BTreeMap::new();
+                                            for (k, v) in model {
+                                                cm.insert(k, JsonValue::Str(v));
+                                            }
+                                            dm.insert("counterexample".to_string(), JsonValue::Object(cm));
+                                            z3_diags.push(JsonValue::Object(dm));
+                                            z3_obs.push(JsonValue::Object(om));
+                                        }
+                                        skylang_core::smt::SmtStatus::Unknown(reason) => {
+                                            z3_failed = true;
+                                            let mut dm = BTreeMap::new();
+                                            dm.insert("code".to_string(), JsonValue::Str("LXE303".to_string()));
+                                            dm.insert("message".to_string(), JsonValue::Str(reason));
+                                            z3_diags.push(JsonValue::Object(dm));
+                                            z3_obs.push(JsonValue::Object(om));
+                                        }
+                                        skylang_core::smt::SmtStatus::Unavailable(msg) => {
+                                            z3_unavail = Some(msg);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                z3_unavail = Some(e);
+                                break;
+                            }
+                        }
+                        if z3_unavail.is_some() {
+                            break;
+                        }
+                    }
+                    if z3_unavail.is_none() && !z3_obs.is_empty() {
+                        for ob in &rep.obligations {
+                            if ob.status != "needs_z3" && ob.proof_tier != "requires_z3" {
+                                continue;
+                            }
+                            let prefix = format!("{}#path", ob.invariant);
+                            let covered = z3_covered.iter().any(|(c, e, inv)| {
+                                c == &ob.contract
+                                    && e == &ob.entity
+                                    && (inv == &ob.invariant || inv.starts_with(&prefix))
+                            });
+                            if !covered {
+                                z3_failed = true;
+                                let mut dm = BTreeMap::new();
+                                dm.insert("code".to_string(), JsonValue::Str("LXE301".to_string()));
+                                dm.insert(
+                                    "message".to_string(),
+                                    JsonValue::Str(format!(
+                                        "Obligation {} ({}.{}) was not discharged by Z3 bridge",
+                                        ob.contract, ob.entity, ob.invariant
+                                    )),
+                                );
+                                z3_diags.push(JsonValue::Object(dm));
+                            }
+                        }
+                        if json_out {
+                            let mut out = BTreeMap::new();
+                            out.insert("passed".to_string(), JsonValue::Bool(!z3_failed));
+                            out.insert("halted".to_string(), JsonValue::Bool(z3_failed));
+                            out.insert("tier".to_string(), JsonValue::Str("z3_smtlib".to_string()));
+                            out.insert("proof_certificate".to_string(), JsonValue::Null);
+                            out.insert("obligations".to_string(), JsonValue::Array(z3_obs));
+                            out.insert("diagnostics".to_string(), JsonValue::Array(z3_diags));
+                            println!("{}", to_canonical_json(&JsonValue::Object(out)));
+                        } else {
+                            println!("halted={z3_failed} passed={} tier=z3_smtlib", !z3_failed);
+                        }
+                        return if z3_failed { 2 } else { 0 };
+                    }
+                    if let Some(msg) = z3_unavail {
+                        rep.diagnostics.push(skylang_core::constructive::Diagnostic {
+                            code: "LXE303".to_string(),
+                            message: msg,
+                            line: 1,
+                            col: 1,
+                        });
+                    }
+                }
+            }
             if let (Some(cert_out), Some(cert)) = (emit_cert, &rep.proof_certificate) {
                 if let Err(e) = fs::write(&cert_out, to_canonical_json(cert)) {
                     eprintln!("failed to write cert {cert_out}: {e}");
@@ -499,10 +640,11 @@ fn cmd_diff_schema(args: &[String]) -> i32 {
     let mut positional: Vec<String> = Vec::new();
     let mut revision: u64 = 1;
     let resolve_project = args.iter().any(|a| a == "--project");
+    let use_z3 = args.iter().any(|a| a == "--z3") && !args.iter().any(|a| a == "--no-z3");
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--project" => {}
+            "--project" | "--z3" | "--no-z3" => {}
             "--revision" => {
                 i += 1;
                 if i < args.len() {
@@ -515,7 +657,7 @@ fn cmd_diff_schema(args: &[String]) -> i32 {
         i += 1;
     }
     if positional.len() < 2 {
-        eprintln!("Usage: skylang-native diff-schema <old.lx|lock.json> <new.lx|dir> [--project] [--revision N]");
+        eprintln!("Usage: skylang-native diff-schema <old.lx|lock.json> <new.lx|dir> [--project] [--revision N] [--z3|--no-z3]");
         return 2;
     }
     let old_path = &positional[0];
@@ -585,13 +727,73 @@ fn cmd_diff_schema(args: &[String]) -> i32 {
         eprintln!("diff-schema requires at least one system in both old and new sources");
         return 2;
     };
-    match skylang_core::emit::migrate::diff_systems_for_migration(old_sys, new_sys, revision) {
+    let res = if use_z3 {
+        let mut refs: BTreeMap<String, skylang_core::ast::Refinement> = BTreeMap::new();
+        for r in old_sys.refinements.iter().chain(new_sys.refinements.iter()) {
+            refs.insert(r.name.clone(), r.clone());
+        }
+        let mut entail = |oe: &skylang_core::ast::Entity, ne: &skylang_core::ast::Entity| {
+            skylang_core::smt::native::check_entity_entailment_z3(oe, ne, &refs, 5000)
+        };
+        skylang_core::emit::migrate::diff_systems_for_migration_with_entailment(
+            old_sys,
+            new_sys,
+            revision,
+            &mut entail,
+        )
+    } else {
+        skylang_core::emit::migrate::diff_systems_for_migration(old_sys, new_sys, revision)
+    };
+    match res {
         Ok(report) => {
             println!("{}", to_canonical_json(&report.to_json()));
             if report.migration_safe { 0 } else { 2 }
         }
         Err(e) => {
             eprintln!("diff-schema error: {e}");
+            2
+        }
+    }
+}
+
+fn cmd_worlds(args: &[String]) -> i32 {
+    let json_out = args.iter().any(|a| a == "--json");
+    let pos: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
+    if pos.len() < 2 {
+        eprintln!("Usage: skylang-native worlds <old.lx> <new.lx> [--json]");
+        return 2;
+    }
+    let old_p = match load_single_file(pos[0]) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{}:{}: {}", e.code, pos[0], e.message);
+            return 2;
+        }
+    };
+    let new_p = match load_single_file(pos[1]) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{}:{}: {}", e.code, pos[1], e.message);
+            return 2;
+        }
+    };
+    let (Some(old_sys), Some(new_sys)) = (old_p.systems.first(), new_p.systems.first()) else {
+        eprintln!("worlds requires at least one system in both files");
+        return 2;
+    };
+    match skylang_core::smt::native::world_diff_systems_z3(old_sys, new_sys, 5000) {
+        Ok(rep) => {
+            if json_out {
+                println!("{}", to_canonical_json(&rep.to_json()));
+            } else {
+                for ent in &rep.entities {
+                    println!("{}: {}", ent.entity, ent.relation);
+                }
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("worlds error: {e}");
             2
         }
     }
@@ -789,7 +991,7 @@ fn cmd_build(args: &[String]) -> i32 {
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
-        eprintln!("Usage: skylang-native <verify-cert|check|parse|emit-sql|emit-openapi|emit-screens|emit-ts|build|lock|diff-schema|lsp|bench> ...");
+        eprintln!("Usage: skylang-native <verify-cert|check|parse|emit-sql|emit-openapi|emit-screens|emit-ts|build|lock|diff-schema|worlds|lsp|bench> ...");
         process::exit(2);
     }
     let code = match args[0].as_str() {
@@ -803,6 +1005,7 @@ fn main() {
         "build" => cmd_build(&args[1..]),
         "lock" => cmd_lock(&args[1..]),
         "diff-schema" => cmd_diff_schema(&args[1..]),
+        "worlds" => cmd_worlds(&args[1..]),
         "lsp" => run_stdio_lsp(),
         "bench" => cmd_bench(&args[1..]),
         other => {
