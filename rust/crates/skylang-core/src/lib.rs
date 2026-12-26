@@ -1675,5 +1675,109 @@ system ShopApp {
         assert!(tf.contains("resource \"aws_db_instance\" \"db\""), "{tf}");
         assert!(tf.contains("resource \"aws_sqs_queue\" \"events\""), "{tf}");
     }
+
+    #[test]
+    fn r2c2_build_bundle_and_lxd002_fail_closed() {
+        let src = r#"
+system FullStackApp {
+  principal Admin {
+    id: UUID
+    orgId: UUID
+  }
+  entity Ticket {
+    id: UUID
+    orgId: UUID
+    title: String
+    closed: Bool
+  }
+  store Db: Relational<Ticket>
+  policy tenant on read Ticket: actor.orgId == row.orgId
+  contract CloseTicket(a: Admin, reqId: UUID, tid: UUID) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: reqId
+    outcomes: Closed, AlreadyClosed
+    onExecute {
+      t = Db.get(Ticket, tid) else reject("NO_TICKET")
+      ensure t.orgId == a.orgId else reject("FORBIDDEN")
+      t.closed = true
+      Db.save(t)
+      outcome Closed
+    }
+  }
+  contract Sweep() {
+    guarantee: Atomic
+    onExecute {
+      ensure true else reject("OK")
+    }
+  }
+  query ListTickets(a: Admin) -> Page<Ticket, 10> {
+    rows = Db.where(Ticket, r => r.orgId == a.orgId, limit: 10, order_by: [id asc])
+    return rows
+  }
+  workflow CloseFlow(a: Admin, reqId: UUID, tid: UUID) {
+    s1: invoke CloseTicket(a: a, reqId: reqId, tid: tid) on outcome {
+      Closed => invoke Sweep()
+      AlreadyClosed => invoke Sweep()
+    }
+  }
+  cron Nightly "0 3 * * *" {
+    invoke Sweep()
+  }
+  stitch TicketUi {
+    Close(reqId: UUID, tid: UUID)
+  }
+  screen TicketScreen via TicketUi {
+    state busy: Bool = false
+    on Close(reqId, tid) {
+      busy = true
+      send CloseTicket(reqId: reqId, tid: tid)
+    }
+    on accept CloseTicket(res) {
+      busy = false
+    }
+    on reject CloseTicket(code) {
+      busy = false
+    }
+  }
+}
+"#;
+        let prog = parse_source(src).expect("parse");
+        let bundle = crate::emit::build::emit_build_bundle(&prog, Some("{\"ok\":true}")).expect("build bundle");
+        for expected in [
+            "schema.sql",
+            "migrations/0001_initial.sql",
+            "migrations/skylang_workflow_step_results.sql",
+            "openapi.json",
+            "infrastructure.ts",
+            "routers.ts",
+            "auth.ts",
+            "migrate.ts",
+            "outbox_worker.ts",
+            "workflow_worker.ts",
+            "server.ts",
+            "client.ts",
+            "screens/TicketScreen.ts",
+            "screens/TicketScreen.hooks.json",
+            "screens/react.ts",
+            "screens/index.ts",
+            "package.json",
+            "tsconfig.json",
+            "Dockerfile",
+            "docker-compose.yml",
+            "proof_cert.json",
+            "build_manifest.json",
+        ] {
+            assert!(bundle.files.contains_key(expected), "missing {expected}");
+        }
+        assert!(bundle.files["server.ts"].contains("requirePrincipalMiddleware"));
+        assert!(bundle.files["server.ts"].contains("CRON_JOBS"));
+        assert!(bundle.files["client.ts"].contains("CloseTicketClientInput"));
+        assert!(bundle.files["client.ts"].contains("isCloseTicketReject"));
+
+        let open_src = "system OpenSys { dof: open\n entity Item { id: UUID }\n }";
+        let err = crate::emit::build::emit_build_bundle(&parse_source(open_src).expect("parse"), None)
+            .expect_err("expected LXD002");
+        assert_eq!(err.code, "LXD002");
+    }
 }
 

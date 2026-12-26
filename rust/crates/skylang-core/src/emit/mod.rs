@@ -4,6 +4,7 @@
 //! dependencies so every emitter works identically on native targets and
 //! `wasm32-unknown-unknown`.
 
+pub mod build;
 pub mod migrate;
 pub mod openapi;
 pub mod screens;
