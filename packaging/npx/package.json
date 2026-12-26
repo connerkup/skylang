@@ -1,0 +1,19 @@
+{
+  "name": "@skylang/cli",
+  "version": "1.7.0",
+  "description": "Zero-Python launcher for the static SkyLang CLI binary",
+  "license": "MIT",
+  "bin": {
+    "skylang": "bin/skylang.js"
+  },
+  "files": [
+    "bin/skylang.js"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/connerkup/skylang.git"
+  }
+}

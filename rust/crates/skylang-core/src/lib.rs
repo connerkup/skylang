@@ -1,11 +1,18 @@
 //! Zero-dependency native Rust Loom parser, E3 constructive prover, and LSP server.
 
 pub mod ast;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod cli;
+pub mod collapse;
 pub mod constructive;
 pub mod contract_ir;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod dx;
 pub mod emit;
 pub mod ergonomics;
 pub mod lsp;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod mcp;
 pub mod parser;
 pub mod project;
 pub mod smt;
@@ -1828,6 +1835,76 @@ system S {
             other => panic!("expected Sat, got {other:?}"),
         }
         assert!(matches!(crate::smt::parse_z3_output("unknown\n"), crate::smt::SmtStatus::Unknown(_)));
+    }
+
+    #[test]
+    fn r4_collapse_plan_and_program_roundtrip() {
+        let spec_src = r#"
+system OpenLedger {
+  dof: open
+  entity Account {
+    id: UUID
+    balance: Quantity
+    invariant nonneg: balance >= 0
+  }
+  store Db: Relational<Account>
+  abstract contract Credit(acctId: UUID, amount: Quantity) {
+    requires amount >= 1 && amount <= 100
+  }
+}
+"#;
+        let prog = parse_source(spec_src).expect("parse open spec");
+        let plan = crate::collapse::build_collapse_plan(&prog);
+        assert_eq!(plan.spec_system, "OpenLedger");
+        assert!(!plan.has_empty);
+        assert_eq!(plan.open_scopes.len(), 1);
+        let res = crate::collapse::collapse_program(&prog, None, Some("ConcreteLedger"));
+        assert!(res.ok, "{:?}", res.diagnostics);
+        assert!(res.refinement_passed);
+        assert!(res.source_lx.contains("system ConcreteLedger refines OpenLedger"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn r4_mcp_request_handler_and_path_confinement() {
+        use skylang_e3::json::{parse_json, JsonValue};
+
+        let root = std::env::temp_dir().join("skylang_r4_mcp_unit");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("mkdir");
+        let lx = root.join("ok.lx");
+        std::fs::write(
+            &lx,
+            "system Tiny {\n  entity Item {\n    id: UUID\n    qty: Quantity\n    invariant pos: qty >= 0\n  }\n  store Db: Relational<Item>\n}\n",
+        )
+        .expect("write lx");
+
+        let init_req = parse_json(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#).unwrap();
+        let init_resp = crate::mcp::handle_mcp_request(&init_req, Some(&root), true).unwrap();
+        assert_eq!(
+            init_resp.get("result").and_then(|r| r.get("protocolVersion")).and_then(JsonValue::as_str),
+            Some("2025-03-26")
+        );
+
+        let notif = parse_json(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).unwrap();
+        assert!(crate::mcp::handle_mcp_request(&notif, Some(&root), true).is_none());
+
+        let list_req = parse_json(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#).unwrap();
+        let list_resp = crate::mcp::handle_mcp_request(&list_req, Some(&root), true).unwrap();
+        let tools = list_resp.get("result").and_then(|r| r.get("tools")).and_then(JsonValue::as_array).unwrap();
+        assert_eq!(tools.len(), 5);
+
+        let check_req = parse_json(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"skylang_check","arguments":{"target":"ok.lx","no_z3":true}}}"#).unwrap();
+        let check_resp = crate::mcp::handle_mcp_request(&check_req, Some(&root), true).unwrap();
+        let sc = check_resp.get("result").and_then(|r| r.get("structuredContent")).unwrap();
+        assert_eq!(sc.get("passed").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(sc.get("repair").and_then(|r| r.get("schema")).and_then(JsonValue::as_str), Some("skylang.repair.v1"));
+
+        let esc_req = parse_json(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"skylang_check","arguments":{"target":"../escape.lx"}}}"#).unwrap();
+        let esc_resp = crate::mcp::handle_mcp_request(&esc_req, Some(&root), true).unwrap();
+        assert_eq!(esc_resp.get("result").and_then(|r| r.get("isError")).and_then(JsonValue::as_bool), Some(true));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 
