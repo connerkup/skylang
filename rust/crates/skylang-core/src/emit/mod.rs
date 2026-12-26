@@ -7,6 +7,7 @@
 pub mod build;
 pub mod migrate;
 pub mod openapi;
+pub mod rust_axum;
 pub mod screens;
 pub mod sql;
 pub mod typescript;

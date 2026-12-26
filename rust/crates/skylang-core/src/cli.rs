@@ -13,7 +13,6 @@ use crate::collapse::{build_collapse_plan, collapse_program};
 use crate::constructive::verify_program_constructive;
 use crate::contract_ir::try_contract_ir;
 use crate::dx::{format_doctor_report, init_project, run_doctor};
-use crate::emit::build::emit_build_bundle;
 use crate::emit::migrate::{
     build_lockfile_json, diff_systems_for_migration,
     diff_systems_for_migration_with_entailment,
@@ -1357,6 +1356,7 @@ fn cmd_emit_ts(args: &[String]) -> i32 {
 fn cmd_build(args: &[String]) -> i32 {
     let mut target: Option<String> = None;
     let mut out_dir: Option<String> = None;
+    let mut build_target_raw = "node".to_string();
     let mut json_out = false;
     let mut skip_verify = false;
     let mut use_z3 = false;
@@ -1374,13 +1374,26 @@ fn cmd_build(args: &[String]) -> i32 {
                     out_dir = Some(args[i].clone());
                 }
             }
+            "--target" => {
+                i += 1;
+                if i < args.len() {
+                    build_target_raw = args[i].clone();
+                }
+            }
             s if !s.starts_with('-') => target = Some(s.to_string()),
             _ => {}
         }
         i += 1;
     }
+    let build_target = match crate::emit::build::BuildTarget::parse(&build_target_raw) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("build error: {e}");
+            return 2;
+        }
+    };
     let (Some(path), Some(dest_str)) = (target, out_dir) else {
-        eprintln!("Usage: skylang build <file.lx|dir> --out <dir> [--project] [--json] [--z3] [--skip-verify]");
+        eprintln!("Usage: skylang build <file.lx|dir> --out <dir> [--target node|rust] [--project] [--json] [--z3] [--skip-verify]");
         return 2;
     };
     let prog = match load_target(&path, resolve_project) {
@@ -1461,7 +1474,7 @@ fn cmd_build(args: &[String]) -> i32 {
             rep.proof_certificate.as_ref().map(to_canonical_json)
         }
     };
-    let mut bundle = match emit_build_bundle(&prog, pretty_cert.as_deref()) {
+    let mut bundle = match crate::emit::build::emit_build_bundle_for_target(&prog, pretty_cert.as_deref(), build_target) {
         Ok(b) => b,
         Err(err) => {
             if json_out {
@@ -1530,6 +1543,7 @@ fn cmd_build(args: &[String]) -> i32 {
         let mut m = BTreeMap::new();
         m.insert("halted".to_string(), JsonValue::Bool(false));
         m.insert("system".to_string(), JsonValue::Str(bundle.system));
+        m.insert("target".to_string(), JsonValue::Str(build_target.as_str().to_string()));
         m.insert("out_dir".to_string(), JsonValue::Str(dest_str));
         m.insert(
             "files".to_string(),
