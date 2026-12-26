@@ -55,7 +55,10 @@ system Shop {
 }
 "#;
         let program = parse_source(src).expect("should parse fabric runtime options");
-        assert_eq!(program.systems[0].fabrics[0].1, "worker.py");
+        assert_eq!(program.systems[0].fabrics[0].path, "worker.py");
+        assert_eq!(program.systems[0].fabrics[0].max_payload_kb, Some(64));
+        assert_eq!(program.systems[0].fabrics[0].breaker_failures, Some(3));
+        assert_eq!(program.systems[0].fabrics[0].breaker_cooldown_ms, Some(500));
         let invalid = src.replace("max_payload_kb", "max_payload");
         let error = parse_source(&invalid).unwrap_err();
         assert_eq!(error.code, "LXF001");
@@ -343,7 +346,10 @@ system Shop refines ShopSpec {
         assert_eq!(sys.defs[0].return_type, "Int");
         let ent = &sys.entities[0];
         assert_eq!(ent.fields[1].type_name, "Ref<Order>");
-        assert_eq!(ent.uniques, vec![vec!["id".to_string(), "units".to_string()]]);
+        assert_eq!(
+            ent.uniques.iter().map(|u| u.fields.clone()).collect::<Vec<_>>(),
+            vec![vec!["id".to_string(), "units".to_string()]]
+        );
         assert_eq!(ent.indexes, vec![vec!["status".to_string()]]);
         assert!(prog.unsupported.is_empty(), "{:?}", prog.unsupported);
         let rep = verify_program_constructive(&prog);
@@ -416,7 +422,10 @@ transition V1toV2(from: Shop, to: Shop):
         assert_eq!(sys.policies[0].field.as_deref(), Some("status"));
         assert_eq!(sys.relations[0].bindings, vec![("id".to_string(), "Order".to_string())]);
         assert_eq!(sys.queries.iter().map(|q| q.name.as_str()).collect::<Vec<_>>(), vec!["Open", "Count", "Amounts"]);
-        assert_eq!(prog.transitions, vec!["V1toV2".to_string()]);
+        assert_eq!(
+            prog.transitions.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+            vec!["V1toV2"]
+        );
 
         let kinds: Vec<&str> = prog.unsupported.iter().map(|u| u.construct.as_str()).collect();
         assert_eq!(
@@ -989,7 +998,10 @@ system ModSys {
 }
 "#;
         let prog = parse_source(src).expect("parse");
-        assert_eq!(prog.systems[0].abstract_contracts, vec!["Template".to_string()]);
+        assert_eq!(
+            prog.systems[0].abstract_contracts.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
+            vec!["Template"]
+        );
         assert_eq!(prog.systems[0].contracts[0].modifiers, vec!["@override".to_string(), "@target(Postgres)".to_string()]);
         let summary = crate::summary::frontend_summary(&prog);
         let summary_json = skylang_e3::json::to_canonical_json(&summary);
@@ -1247,6 +1259,121 @@ system S {
 "#;
         let rep = verify_program_constructive(&parse_source(bad_pol).expect("parse"));
         assert!(rep.halted && rep.diagnostics.iter().any(|d| d.code == "LXR002"), "{:?}", rep.diagnostics);
+    }
+
+    #[test]
+    fn r1c_complete_ast_metadata_match_patch_and_seam_desugar() {
+        let src = r#"
+system Full {
+  dof: open
+  error BAD = "ERR_BAD"
+  type Mode = | Fast(w: Int) | Idle
+  def score(m: Mode) -> Int {
+    match m {
+      Fast(w) if w > 0 => w,
+      _ => 0,
+    }
+  }
+  import patch Helper { py "def h(): return 1" ts from "./h.ts" }
+  entity Slot {
+    id: UUID
+    a: Int
+    b: Int
+    status: Enum(Active, Closed)
+    unique (a, b) where status == Active
+    invariant disj pairwise (x, y): x.b <= y.a || y.b <= x.a
+  }
+  fabric Worker (python) from "./w.py" manifest "./m.json" timeout 2000 pool_size 2 memory_mb 256 max_payload_kb 64 breaker_failures 3 breaker_cooldown_ms 500 {
+    unbounded fn run(n: Int) -> Int
+    effect fn send(n: Int) -> Int
+  }
+  abstract contract Tpl(n: Int) {
+    requires n >= 0
+    ensures n >= 0
+    dof: open
+    outcomes: ok, err
+  }
+  stitch Ev { Ping(n: Int) }
+  contract Act(n: Int) {
+    guarantee: Atomic
+    idempotency: n
+    dof: 2
+    outcomes: ok, err
+    onExecute {
+      linear let hold: Int = n
+      p = patch { py "return n" }
+      outcome ok
+    }
+  }
+  seam Driver(limit: Int) binds Ev {
+    guarantee: Idempotent
+    idempotency: limit
+    decreases limit
+    @infinite
+    @unchecked
+    onRun {
+      ensure limit >= 0 else reject(BAD)
+      invoke Act(n: limit)
+    }
+    on stitch (ev) {
+      match ev {
+        Ping(k) => {
+          ensure k >= 0 else reject(BAD)
+          invoke Act(n: k)
+        }
+      }
+    }
+  }
+  surface Styles: CSS { path: "s.css" }
+  view Card binds Act {
+    layout: CardLayout
+    style: Styles.card
+    input n { label: "N" }
+    action go { label: "Go" }
+    onError(BAD) { display: "Bad" }
+    onOutcome(ok) { display: "OK" }
+  }
+}
+transition Mig(from: Full, to: Full) {
+  onMigrate {
+    for each Slot s { s.a += 1 }
+    patch { py "def m(): pass" }
+  }
+}
+"#;
+        let mut prog = parse_source(src).expect("parse");
+        assert!(crate::ergonomics::needs_ergonomics_desugar(&prog));
+        crate::ergonomics::desugar_ergonomics(&mut prog).expect("desugar");
+        let sys = &prog.systems[0];
+        assert!(sys.dof_open);
+        assert!(matches!(sys.defs[0].body, Some(crate::ast::Expr::Match { .. })));
+        assert_eq!(sys.import_patches.len(), 1);
+        assert!(sys.entities[0].uniques[0].where_expr.is_some());
+        assert_eq!(sys.entities[0].invariants[0].pairwise_vars, Some(("x".to_string(), "y".to_string())));
+        assert!(sys.fabrics[0].functions[0].is_unbounded);
+        assert!(sys.fabrics[0].functions[1].is_effect);
+        assert_eq!(sys.fabrics[0].manifest_path.as_deref(), Some("./m.json"));
+        assert_eq!(sys.fabrics[0].pool_size, Some(2));
+        assert_eq!(sys.fabrics[0].memory_mb, Some(256));
+        assert_eq!(sys.abstract_contracts[0].dof_spec, Some(crate::ast::DofSpec::Open));
+        assert_eq!(sys.contracts[0].idempotency.as_deref(), Some("n"));
+        assert_eq!(sys.contracts[0].dof_spec, Some(crate::ast::DofSpec::Bound(2)));
+        assert_eq!(sys.surfaces[0].media, "CSS");
+        assert_eq!(sys.views[0].layout.as_deref(), Some("CardLayout"));
+        assert_eq!(prog.transitions[0].from_system, "Full");
+        assert_eq!(prog.transitions[0].body.len(), 2);
+        match &sys.seams[0].body[0] {
+            crate::ast::SeamStmt::Ensure { reject, reject_is_ident, .. } => {
+                assert_eq!(reject, "ERR_BAD");
+                assert!(!reject_is_ident);
+            }
+            other => panic!("expected ensure, got {other:?}"),
+        }
+        let ir = crate::contract_ir::contract_ir(&prog).expect("ir");
+        let ir_json = skylang_e3::json::to_canonical_json(&ir);
+        assert!(ir_json.contains(r#"["other"]"#), "{ir_json}");
+        let rep = verify_program_constructive(&prog);
+        assert!(!rep.passed && rep.halted);
     }
 }
 

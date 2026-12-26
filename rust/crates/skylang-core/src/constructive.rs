@@ -42,7 +42,13 @@ fn body_writes_saved(stmts: &[Stmt], saved: &BTreeSet<String>) -> Option<String>
 fn is_opaque_expr(e: &Expr) -> bool {
     matches!(
         e,
-        Expr::Call(_, _) | Expr::IfExpr { .. } | Expr::Index(_, _) | Expr::Quantifier { .. } | Expr::Comprehension { .. }
+        Expr::Call(_, _)
+            | Expr::IfExpr { .. }
+            | Expr::Index(_, _)
+            | Expr::Quantifier { .. }
+            | Expr::Comprehension { .. }
+            | Expr::Match { .. }
+            | Expr::Patch { .. }
     )
 }
 
@@ -423,6 +429,10 @@ fn exec_paths(
                     nxt.push(env);
                 }
                 Stmt::Return { .. } | Stmt::Outcome { .. } => {
+                    nxt.push(env);
+                }
+                Stmt::Patch { .. } => {
+                    needs_z3.push("PatchStatement".to_string());
                     nxt.push(env);
                 }
                 Stmt::Other { kind, .. } => {

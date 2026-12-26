@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use crate::ast::{Program, Span, System, Unsupported};
+use crate::ast::{Program, Span, System, TransitionDecl, Unsupported};
 use crate::parser::{parse_source, ParseError};
 
 #[derive(Debug, Clone)]
@@ -540,6 +540,7 @@ fn empty_system(name: String, span: Span) -> System {
         name,
         refines: None,
         dof: None,
+        dof_open: false,
         entities: Vec::new(),
         records: Vec::new(),
         adts: Vec::new(),
@@ -557,6 +558,7 @@ fn empty_system(name: String, span: Span) -> System {
         workflows: Vec::new(),
         screens: Vec::new(),
         views: Vec::new(),
+        surfaces: Vec::new(),
         fabrics: Vec::new(),
         forges: Vec::new(),
         functions: Vec::new(),
@@ -566,6 +568,7 @@ fn empty_system(name: String, span: Span) -> System {
         retry_policies: Vec::new(),
         crons: Vec::new(),
         abstract_contracts: Vec::new(),
+        import_patches: Vec::new(),
         collapses: Vec::new(),
         span,
     }
@@ -622,7 +625,29 @@ fn merge_systems(
         }
         target.refines = Some(add_refines.clone());
     }
-    if let Some(add_dof) = addition.dof {
+    if addition.dof_open {
+        if let Some(cur_dof) = target.dof {
+            return Err(ProjectError::new(
+                "LXR001",
+                format!(
+                    "conflicting dof declarations ({cur_dof} vs open) in {rel_file}"
+                ),
+                Some(rel_file.to_string()),
+                addition.span,
+            ));
+        }
+        target.dof_open = true;
+    } else if let Some(add_dof) = addition.dof {
+        if target.dof_open {
+            return Err(ProjectError::new(
+                "LXR001",
+                format!(
+                    "conflicting dof declarations (open vs {add_dof}) in {rel_file}"
+                ),
+                Some(rel_file.to_string()),
+                addition.span,
+            ));
+        }
         if let Some(cur_dof) = target.dof {
             if cur_dof != add_dof {
                 return Err(ProjectError::new(
@@ -704,16 +729,20 @@ fn merge_systems(
         target.screens.push(sc.clone());
     }
     for vw in &addition.views {
-        claim_decl(claimed, origin_file, symbol_spans, sys_name, "view", vw, rel_file, addition.span)?;
+        claim_decl(claimed, origin_file, symbol_spans, sys_name, "view", &vw.name, rel_file, vw.span)?;
         target.views.push(vw.clone());
     }
-    for (name, path, span) in &addition.fabrics {
-        claim_decl(claimed, origin_file, symbol_spans, sys_name, "fabric", name, rel_file, *span)?;
-        target.fabrics.push((name.clone(), path.clone(), *span));
+    for sf in &addition.surfaces {
+        claim_decl(claimed, origin_file, symbol_spans, sys_name, "surface", &sf.name, rel_file, sf.span)?;
+        target.surfaces.push(sf.clone());
     }
-    for (name, path, span) in &addition.forges {
-        claim_decl(claimed, origin_file, symbol_spans, sys_name, "forge", name, rel_file, *span)?;
-        target.forges.push((name.clone(), path.clone(), *span));
+    for fb in &addition.fabrics {
+        claim_decl(claimed, origin_file, symbol_spans, sys_name, "fabric", &fb.name, rel_file, fb.span)?;
+        target.fabrics.push(fb.clone());
+    }
+    for fg in &addition.forges {
+        claim_decl(claimed, origin_file, symbol_spans, sys_name, "forge", &fg.name, rel_file, fg.span)?;
+        target.forges.push(fg.clone());
     }
     target.functions.extend(addition.functions.iter().cloned());
     for err in &addition.errors {
@@ -748,8 +777,12 @@ fn merge_systems(
         target.crons.push(cr.clone());
     }
     for ac in &addition.abstract_contracts {
-        claim_decl(claimed, origin_file, symbol_spans, sys_name, "abstract_contract", ac, rel_file, addition.span)?;
+        claim_decl(claimed, origin_file, symbol_spans, sys_name, "abstract_contract", &ac.name, rel_file, ac.span)?;
         target.abstract_contracts.push(ac.clone());
+    }
+    for ip in &addition.import_patches {
+        claim_decl(claimed, origin_file, symbol_spans, sys_name, "import_patch", &ip.name, rel_file, ip.span)?;
+        target.import_patches.push(ip.clone());
     }
     target.collapses.extend(addition.collapses.iter().cloned());
     Ok(())
@@ -763,7 +796,7 @@ fn merge_ordered_modules(
     let mut systems: Vec<System> = Vec::new();
     let mut sys_index: BTreeMap<String, usize> = BTreeMap::new();
     let mut all_fabrics: Vec<String> = Vec::new();
-    let mut all_transitions: Vec<String> = Vec::new();
+    let mut all_transitions: Vec<TransitionDecl> = Vec::new();
     let mut all_unsupported: Vec<Unsupported> = Vec::new();
     let mut claimed: BTreeMap<(String, &'static str, String), String> = BTreeMap::new();
     let mut origin_file: BTreeMap<String, String> = BTreeMap::new();

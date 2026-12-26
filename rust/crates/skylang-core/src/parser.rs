@@ -1,12 +1,14 @@
 //! Zero-dependency Loom parser supporting both brace (`{ }`) and Pythonic indentation (`:`) syntax.
 
 use crate::ast::{
-    Adt, Contract, CronDecl, Def, Entity, ErrorDecl, Expr, Field, FnSig, GuardCall, GuardDecl,
-    Invariant, OutcomeRoute, Param, Policy, Principal, Program, QueryDecl, Record, Refinement,
-    Relation, RetryPolicyDecl, ScreenCollection, ScreenDecl, ScreenHandler, ScreenRejectCase,
-    ScreenRoute, ScreenScope, ScreenStmt, ScreenValue, ScreenWhenBlock, ScreenWhenItem, Seam,
-    Span, StateTransitions, Stmt, Store, Stitch, Stream, System, Unsupported, WorkflowDecl,
-    WorkflowStep, INVALID_SAVE_ARGUMENTS,
+    AbstractContractDecl, Adt, Contract, CronDecl, Def, DofSpec, Entity, ErrorDecl, Expr,
+    FabricDecl, Field, FnSig, ForgeJointDecl, GuardCall, GuardDecl, ImportPatchDecl, Invariant,
+    MatchArm, MigrateStmt, OutcomeRoute, Param, PatchFabric, Pattern, Policy, Principal, Program,
+    QueryDecl, Record, Refinement, Relation, RetryPolicyDecl, ScreenCollection, ScreenDecl,
+    ScreenHandler, ScreenRejectCase, ScreenRoute, ScreenScope, ScreenStmt, ScreenValue,
+    ScreenWhenBlock, ScreenWhenItem, Seam, SeamMatchArm, SeamStmt, Span, StateTransitions, Stmt,
+    Store, Stitch, Stream, SurfaceDecl, System, TransitionDecl, UniqueConstraint, Unsupported,
+    ViewBlock, ViewDecl, WorkflowDecl, WorkflowStep, INVALID_SAVE_ARGUMENTS,
 };
 
 #[derive(Debug, Clone)]
@@ -735,6 +737,142 @@ impl Cursor {
         Ok((args, lambdas))
     }
 
+    fn parse_dof_bound(&mut self) -> Result<DofSpec, ParseError> {
+        let t = self.next();
+        match t.kind {
+            TokKind::Int(v) if v >= 0 => Ok(DofSpec::Bound(v as i64)),
+            TokKind::Ident(s) if s == "open" => Ok(DofSpec::Open),
+            other => Err(ParseError {
+                code: "LXP001".to_string(),
+                message: format!("dof must be a non-negative integer or 'open', got {other:?}"),
+                line: t.line,
+                col: t.col,
+            }),
+        }
+    }
+
+    fn parse_pattern(&mut self) -> Result<Pattern, ParseError> {
+        let t = self.next();
+        match t.kind {
+            TokKind::Int(i) => Ok(Pattern::IntLit(i)),
+            TokKind::Decimal(d) => Ok(Pattern::DecimalLit(d)),
+            TokKind::Str(s) => Ok(Pattern::StrLit(s)),
+            TokKind::Ident(s) if s == "_" => Ok(Pattern::Wildcard),
+            TokKind::Ident(name) => {
+                if self.eat_sym("(") {
+                    let mut args = Vec::new();
+                    while !self.at_sym(")") && !matches!(self.peek().kind, TokKind::Eof) {
+                        args.push(self.parse_pattern()?);
+                        if !self.eat_sym(",") {
+                            break;
+                        }
+                    }
+                    self.expect_sym(")")?;
+                    Ok(Pattern::Constructor { name, args })
+                } else {
+                    Ok(Pattern::Var(name))
+                }
+            }
+            other => Err(ParseError {
+                code: "LXP001".to_string(),
+                message: format!("unexpected token in match pattern: {other:?}"),
+                line: t.line,
+                col: t.col,
+            }),
+        }
+    }
+
+    fn parse_match_expr(&mut self) -> Result<Expr, ParseError> {
+        let subject = self.parse_expr()?;
+        self.skip_newlines();
+        let brace = self.parse_block_start()?;
+        let mut arms = Vec::new();
+        while !self.at_block_end(brace) {
+            self.skip_newlines();
+            if self.at_block_end(brace) {
+                break;
+            }
+            let atok = self.peek().clone();
+            let pattern = self.parse_pattern()?;
+            let guard = if self.eat_ident("if") {
+                Some(self.parse_expr()?)
+            } else {
+                None
+            };
+            self.expect_sym("=>")?;
+            let body = self.parse_expr()?;
+            let _ = self.eat_sym(",");
+            arms.push(MatchArm {
+                pattern,
+                guard,
+                body,
+                span: Self::tok_span(&atok, 1),
+            });
+        }
+        self.eat_block_end(brace)?;
+        Ok(Expr::Match {
+            expr: Box::new(subject),
+            arms,
+        })
+    }
+
+    fn parse_patch_fabrics_block(&mut self) -> Result<Vec<PatchFabric>, ParseError> {
+        self.skip_newlines();
+        let brace = self.parse_block_start()?;
+        let mut patches = Vec::new();
+        while !self.at_block_end(brace) {
+            self.skip_newlines();
+            if self.at_block_end(brace) {
+                break;
+            }
+            let (fabric, fspan) = self.expect_ident()?;
+            let (code, path) = if self.eat_ident("from") {
+                let pt = self.next();
+                match pt.kind {
+                    TokKind::Str(p) => (None, Some(p)),
+                    other => {
+                        return Err(ParseError {
+                            code: "LXP001".to_string(),
+                            message: format!("expected path string after `from` in patch `{fabric}`, got {other:?}"),
+                            line: pt.line,
+                            col: pt.col,
+                        });
+                    }
+                }
+            } else {
+                let ct = self.next();
+                match ct.kind {
+                    TokKind::Str(c) => (Some(c), None),
+                    other => {
+                        return Err(ParseError {
+                            code: "LXP001".to_string(),
+                            message: format!("expected code string or `from \"path\"` in patch `{fabric}`, got {other:?}"),
+                            line: ct.line,
+                            col: ct.col,
+                        });
+                    }
+                }
+            };
+            patches.push(PatchFabric {
+                fabric,
+                code,
+                path,
+                span: fspan,
+            });
+        }
+        self.eat_block_end(brace)?;
+        if patches.is_empty() {
+            let t = self.peek();
+            return Err(ParseError {
+                code: "LXP001".to_string(),
+                message: "patch block must declare at least one fabric implementation".to_string(),
+                line: t.line,
+                col: t.col,
+            });
+        }
+        Ok(patches)
+    }
+
     fn parse_primary(&mut self) -> Result<Expr, ParseError> {
         let t = self.next();
         match t.kind {
@@ -747,6 +885,30 @@ impl Cursor {
                 "true" => Ok(Expr::BoolLit(true)),
                 "false" => Ok(Expr::BoolLit(false)),
                 "none" => Ok(Expr::NullLit),
+                "match"
+                    if matches!(
+                        self.peek().kind,
+                        TokKind::Ident(_)
+                            | TokKind::Int(_)
+                            | TokKind::Decimal(_)
+                            | TokKind::Str(_)
+                    ) || self.at_sym("(")
+                        || self.at_sym("-")
+                        || self.at_sym("!") =>
+                {
+                    self.parse_match_expr()
+                }
+                "patch" if {
+                    let mut look = self.pos;
+                    while matches!(self.toks.get(look).map(|tok| &tok.kind), Some(TokKind::Newline)) {
+                        look += 1;
+                    }
+                    matches!(self.toks.get(look).map(|tok| &tok.kind), Some(TokKind::Sym(sym)) if sym == "{")
+                } =>
+                {
+                    let patches = self.parse_patch_fabrics_block()?;
+                    Ok(Expr::Patch { patches })
+                }
                 _ => Ok(Expr::Name(s)),
             },
             TokKind::Sym(s) if s == "(" => {
@@ -799,13 +961,7 @@ impl Cursor {
             } else if self.at_ident("system") {
                 systems.push(self.parse_system()?);
             } else if self.at_ident("transition") {
-                // `transition Name(from: A, to: B) { onMigrate { ... } }`: name only; the
-                // migration proof (V2 invariants after backfill) is Python-only.
-                let tok = self.next();
-                let (tname, _) = self.expect_ident()?;
-                self.push_unverified(format!("migration `transition {tname}`"), &tok);
-                transitions.push(tname);
-                self.skip_block_or_line()?;
+                transitions.push(self.parse_transition()?);
             } else {
                 // Top-level declarations outside the native subset (e.g. `transition`).
                 let before = self.pos;
@@ -841,6 +997,7 @@ impl Cursor {
             name,
             refines,
             dof: None,
+            dof_open: false,
             entities: Vec::new(),
             records: Vec::new(),
             adts: Vec::new(),
@@ -858,6 +1015,7 @@ impl Cursor {
             workflows: Vec::new(),
             screens: Vec::new(),
             views: Vec::new(),
+            surfaces: Vec::new(),
             fabrics: Vec::new(),
             forges: Vec::new(),
             functions: Vec::new(),
@@ -867,6 +1025,7 @@ impl Cursor {
             retry_policies: Vec::new(),
             crons: Vec::new(),
             abstract_contracts: Vec::new(),
+            import_patches: Vec::new(),
             collapses: Vec::new(),
             span: Span {
                 line: sys_tok.line,
@@ -883,11 +1042,17 @@ impl Cursor {
             }
             if self.eat_ident("dof") {
                 let _ = self.eat_sym(":");
-                if let TokKind::Int(v) = self.peek().kind {
-                    self.next();
-                    sys.dof = Some(v as i64);
+                match self.parse_dof_bound()? {
+                    DofSpec::Bound(v) => {
+                        sys.dof = Some(v);
+                        sys.dof_open = false;
+                    }
+                    DofSpec::Open => {
+                        sys.dof = None;
+                        sys.dof_open = true;
+                    }
                 }
-                self.skip_line();
+                self.skip_newlines();
             } else if self.at_ident("entity") {
                 sys.entities.push(self.parse_entity()?);
             } else if self.at_ident("record") {
@@ -981,12 +1146,11 @@ impl Cursor {
             } else if self.at_ident("abstract")
                 && matches!(self.toks.get(self.pos + 1).map(|t| &t.kind), Some(TokKind::Ident(s)) if s == "contract")
             {
-                let tok = self.next();
-                self.next(); // 'contract'
-                let (aname, _) = self.expect_ident()?;
-                self.push_unverified(format!("abstract contract `{aname}`"), &tok);
-                sys.abstract_contracts.push(aname);
-                self.skip_block_or_line()?;
+                sys.abstract_contracts.push(self.parse_abstract_contract()?);
+            } else if self.at_ident("import")
+                && matches!(self.toks.get(self.pos + 1).map(|t| &t.kind), Some(TokKind::Ident(s)) if s == "patch")
+            {
+                sys.import_patches.push(self.parse_import_patch()?);
             } else if self.at_ident("collapse") {
                 let tok = self.next();
                 let (cname, _) = self.expect_ident()?;
@@ -1026,16 +1190,28 @@ impl Cursor {
                 sys.contracts.push(self.parse_contract()?);
             } else if self.at_ident("workflow") {
                 sys.workflows.push(self.parse_workflow()?);
-            } else if self.eat_ident("view") || self.eat_ident("surface") {
-                if let Ok((vname, _)) = self.expect_ident() {
-                    sys.views.push(vname);
-                }
-                self.skip_block_or_line()?;
+            } else if self.at_ident("view") {
+                sys.views.push(self.parse_view()?);
+            } else if self.at_ident("surface") {
+                sys.surfaces.push(self.parse_surface()?);
             } else if self.eat_ident("fabric") {
                 let (name, span) = self.expect_ident()?;
-                let path = self.parse_fabric_header()?;
-                self.parse_fn_sigs(&name, &mut sys.functions)?;
-                sys.fabrics.push((name, path, span));
+                let opts = self.parse_fabric_header()?;
+                let functions = self.parse_fn_sigs(&name, &mut sys.functions)?;
+                sys.fabrics.push(FabricDecl {
+                    name,
+                    lang: opts.0,
+                    path: opts.1,
+                    timeout_ms: opts.2,
+                    manifest_path: opts.3,
+                    pool_size: opts.4,
+                    memory_mb: opts.5,
+                    max_payload_kb: opts.6,
+                    breaker_failures: opts.7,
+                    breaker_cooldown_ms: opts.8,
+                    functions,
+                    span,
+                });
             } else if self.eat_ident("forge") {
                 if let Ok((fname, fspan)) = self.expect_ident() {
                     let mut fpath = String::new();
@@ -1046,12 +1222,18 @@ impl Cursor {
                             }
                         }
                     }
-                    if self.at_sym("{") || self.at_sym(":") {
-                        self.parse_fn_sigs(&fname, &mut sys.functions)?;
+                    let functions = if self.at_sym("{") || self.at_sym(":") {
+                        self.parse_fn_sigs(&fname, &mut sys.functions)?
                     } else {
                         self.skip_newlines();
-                    }
-                    sys.forges.push((fname, fpath, fspan));
+                        Vec::new()
+                    };
+                    sys.forges.push(ForgeJointDecl {
+                        name: fname,
+                        path: fpath,
+                        functions,
+                        span: fspan,
+                    });
                 }
             } else {
                 self.record_unsupported("system member");
@@ -1369,36 +1551,73 @@ impl Cursor {
         })
     }
 
-    /// `def name(params) -> T: <body>` / `{ <body> }`; the body is skipped balanced.
+    /// `def name(params) -> T: <body>` / `{ <body> }`
     fn parse_def(&mut self) -> Result<Def, ParseError> {
         let tok = self.next(); // 'def'
         let (name, _) = self.expect_ident()?;
-        self.expect_sym("(")?;
-        let mut params = Vec::new();
-        while !self.at_sym(")") && !matches!(self.peek().kind, TokKind::Eof) {
-            let (pname, _) = self.expect_ident()?;
-            self.expect_sym(":")?;
-            let type_name = self.parse_type_name()?;
-            params.push(Param { name: pname, type_name });
-            if !self.eat_sym(",") {
-                break;
-            }
-        }
-        self.expect_sym(")")?;
+        let params = self.parse_param_list()?;
         self.expect_sym("->")?;
         let return_type = self.parse_type_name()?;
-        self.skip_block_or_line()?;
+        self.skip_newlines();
+        let body = if self.eat_sym("{") {
+            self.skip_newlines();
+            let expr = self.parse_expr()?;
+            self.skip_newlines();
+            self.expect_sym("}")?;
+            Some(expr)
+        } else if self.eat_sym(":") {
+            self.skip_newlines();
+            if matches!(self.peek().kind, TokKind::Indent) {
+                self.next();
+                self.skip_newlines();
+                let expr = self.parse_expr()?;
+                self.skip_newlines();
+                if matches!(self.peek().kind, TokKind::Dedent) {
+                    self.next();
+                }
+                Some(expr)
+            } else {
+                let expr = self.parse_expr()?;
+                self.skip_line();
+                Some(expr)
+            }
+        } else {
+            let t = self.peek();
+            return Err(ParseError {
+                code: "LXP001".to_string(),
+                message: format!("expected '{{' or ':' in def `{name}`, got {:?}", t.kind),
+                line: t.line,
+                col: t.col,
+            });
+        };
         Ok(Def {
             span: Self::tok_span(&tok, 3),
             name,
             params,
             return_type,
+            body,
         })
     }
 
-    fn parse_fabric_header(&mut self) -> Result<String, ParseError> {
+    #[allow(clippy::type_complexity)]
+    fn parse_fabric_header(
+        &mut self,
+    ) -> Result<
+        (
+            String,
+            String,
+            Option<i64>,
+            Option<String>,
+            Option<i64>,
+            Option<i64>,
+            Option<i64>,
+            Option<i64>,
+            Option<i64>,
+        ),
+        ParseError,
+    > {
         self.expect_sym("(")?;
-        self.expect_ident()?;
+        let (lang, _) = self.expect_ident()?;
         self.expect_sym(")")?;
         let from = self.next();
         if !matches!(from.kind, TokKind::Ident(ref s) if s == "from") {
@@ -1418,18 +1637,41 @@ impl Cursor {
                 col: path.col,
             });
         };
+        let mut timeout_ms = None;
+        let mut manifest_path = None;
+        let mut pool_size = None;
+        let mut memory_mb = None;
+        let mut max_payload_kb = None;
+        let mut breaker_failures = None;
+        let mut breaker_cooldown_ms = None;
         self.skip_newlines();
         while let TokKind::Ident(key) = self.peek().kind.clone() {
             let option = self.next();
             let value = self.next();
             let message = match key.as_str() {
-                "manifest" if matches!(value.kind, TokKind::Str(_)) => None,
-                "manifest" => Some(("LXP001", "fabric manifest must be a string".into())),
-                "timeout" | "pool_size" | "memory_mb" | "max_payload_kb" | "breaker_failures" | "breaker_cooldown_ms" => {
-                    if matches!(value.kind, TokKind::Int(n) if n > 0) {
+                "manifest" => match value.kind {
+                    TokKind::Str(s) => {
+                        manifest_path = Some(s);
                         None
-                    } else {
-                        Some(("LXP001", format!("fabric {key} must be a positive integer")))
+                    }
+                    _ => Some(("LXP001", "fabric manifest must be a string".into())),
+                },
+                "timeout" | "pool_size" | "memory_mb" | "max_payload_kb" | "breaker_failures" | "breaker_cooldown_ms" => {
+                    match value.kind {
+                        TokKind::Int(n) if n > 0 => {
+                            let v = Some(n as i64);
+                            match key.as_str() {
+                                "timeout" => timeout_ms = v,
+                                "pool_size" => pool_size = v,
+                                "memory_mb" => memory_mb = v,
+                                "max_payload_kb" => max_payload_kb = v,
+                                "breaker_failures" => breaker_failures = v,
+                                "breaker_cooldown_ms" => breaker_cooldown_ms = v,
+                                _ => {}
+                            }
+                            None
+                        }
+                        _ => Some(("LXP001", format!("fabric {key} must be a positive integer"))),
                     }
                 }
                 _ => Some(("LXF001", format!(
@@ -1441,23 +1683,36 @@ impl Cursor {
             }
             self.skip_newlines();
         }
-        Ok(source_path)
+        Ok((
+            lang,
+            source_path,
+            timeout_ms,
+            manifest_path,
+            pool_size,
+            memory_mb,
+            max_payload_kb,
+            breaker_failures,
+            breaker_cooldown_ms,
+        ))
     }
 
     /// The `fn` signatures of a `forge` / `fabric` block (brace or indented). A signature's
     /// `requires` / `ensures` clauses may continue on indented lines.
-    fn parse_fn_sigs(&mut self, module: &str, out: &mut Vec<FnSig>) -> Result<(), ParseError> {
+    fn parse_fn_sigs(&mut self, module: &str, out: &mut Vec<FnSig>) -> Result<Vec<FnSig>, ParseError> {
         let brace = self.parse_block_start()?;
+        let mut local = Vec::new();
         while !self.at_block_end(brace) {
             self.skip_newlines();
             if self.at_block_end(brace) {
                 break;
             }
-            self.eat_ident("unbounded");
-            if self.at_ident("effect") {
+            let is_unbounded = self.eat_ident("unbounded");
+            let is_effect = if self.at_ident("effect") {
                 self.record_unsupported("forge/fabric function modifier");
-                self.eat_ident("effect");
-            }
+                self.eat_ident("effect")
+            } else {
+                false
+            };
             if !self.eat_ident("fn") {
                 self.record_unsupported("forge/fabric member");
                 self.skip_block_or_line()?;
@@ -1496,9 +1751,27 @@ impl Cursor {
                 self.next();
                 depth -= 1;
             }
-            out.push(FnSig { name: format!("{module}.{name}"), params, return_type, requires, ensures });
+            local.push(FnSig {
+                name: name.clone(),
+                params: params.clone(),
+                return_type: return_type.clone(),
+                requires: requires.clone(),
+                ensures: ensures.clone(),
+                is_unbounded,
+                is_effect,
+            });
+            out.push(FnSig {
+                name: format!("{module}.{name}"),
+                params,
+                return_type,
+                requires,
+                ensures,
+                is_unbounded,
+                is_effect,
+            });
         }
-        self.eat_block_end(brace)
+        self.eat_block_end(brace)?;
+        Ok(local)
     }
 
     /// `transitions field { From -> To | To2 ... }` (brace or indented block)
@@ -1549,8 +1822,18 @@ impl Cursor {
                 transitions.push(st);
             } else if self.eat_ident("invariant") {
                 let (iname, ispan) = self.expect_ident()?;
+                let mut pairwise_vars = None;
                 let scope = if self.eat_ident("pairwise") {
-                    let _ = self.parse_ident_list()?;
+                    let vars = self.parse_ident_list()?;
+                    if vars.len() != 2 || vars[0] == vars[1] {
+                        return Err(ParseError {
+                            code: "LXP001".to_string(),
+                            message: format!("pairwise invariant {iname} requires two distinct variables"),
+                            line: ispan.line,
+                            col: ispan.col,
+                        });
+                    }
+                    pairwise_vars = Some((vars[0].clone(), vars[1].clone()));
                     self.push_unverified(format!("pairwise invariant {name}.{iname}"), &tok);
                     Some("pairwise".to_string())
                 } else if self.eat_ident("on") {
@@ -1575,6 +1858,7 @@ impl Cursor {
                     name: iname,
                     expr,
                     scope,
+                    pairwise_vars,
                     source,
                     span: ispan,
                 });
@@ -1582,8 +1866,18 @@ impl Cursor {
             } else if self.at_ident("unique")
                 && matches!(self.toks.get(self.pos + 1).map(|t| &t.kind), Some(TokKind::Sym(s)) if s == "(")
             {
-                self.next();
-                uniques.push(self.parse_ident_list()?);
+                let utok = self.next();
+                let ufields = self.parse_ident_list()?;
+                let where_expr = if self.eat_ident("where") {
+                    Some(self.parse_expr()?)
+                } else {
+                    None
+                };
+                uniques.push(UniqueConstraint {
+                    fields: ufields,
+                    where_expr,
+                    span: Self::tok_span(&utok, 6),
+                });
                 self.skip_line();
             } else if self.at_ident("index")
                 && matches!(self.toks.get(self.pos + 1).map(|t| &t.kind), Some(TokKind::Sym(s)) if s == "(")
@@ -2178,6 +2472,387 @@ impl Cursor {
         })
     }
 
+    fn parse_abstract_contract(&mut self) -> Result<AbstractContractDecl, ParseError> {
+        let tok = self.next(); // 'abstract'
+        self.next(); // 'contract'
+        let (name, _) = self.expect_ident()?;
+        let params = self.parse_param_list()?;
+        self.skip_newlines();
+        let brace = self.parse_block_start()?;
+        let mut requires = Vec::new();
+        let mut ensures = Vec::new();
+        let mut dof_spec = None;
+        let mut outcomes = Vec::new();
+        while !self.at_block_end(brace) {
+            self.skip_newlines();
+            if self.at_block_end(brace) {
+                break;
+            }
+            if self.eat_ident("requires") {
+                requires.push(self.parse_expr()?);
+            } else if self.eat_ident("ensures") {
+                ensures.push(self.parse_expr()?);
+            } else if self.eat_ident("dof") {
+                self.expect_sym(":")?;
+                dof_spec = Some(self.parse_dof_bound()?);
+            } else if self.eat_ident("outcomes") {
+                self.expect_sym(":")?;
+                while !matches!(
+                    self.peek().kind,
+                    TokKind::Newline | TokKind::Dedent | TokKind::Eof
+                ) && !self.at_sym("}")
+                    && !self.at_ident("requires")
+                    && !self.at_ident("ensures")
+                    && !self.at_ident("dof")
+                    && !self.at_ident("outcomes")
+                {
+                    if self.eat_sym(",") {
+                        continue;
+                    }
+                    if matches!(self.peek().kind, TokKind::Ident(_)) {
+                        outcomes.push(self.expect_ident()?.0);
+                    } else {
+                        break;
+                    }
+                }
+            } else {
+                let t = self.peek();
+                return Err(ParseError {
+                    code: "LXP001".to_string(),
+                    message: format!("unexpected clause in abstract contract `{name}`: {:?}", t.kind),
+                    line: t.line,
+                    col: t.col,
+                });
+            }
+        }
+        self.eat_block_end(brace)?;
+        self.push_unverified(format!("abstract contract `{name}`"), &tok);
+        Ok(AbstractContractDecl {
+            name,
+            params,
+            requires,
+            ensures,
+            dof_spec,
+            outcomes,
+            span: Self::tok_span(&tok, 8),
+        })
+    }
+
+    fn parse_import_patch(&mut self) -> Result<ImportPatchDecl, ParseError> {
+        let tok = self.next(); // 'import'
+        self.next(); // 'patch'
+        let (name, _) = self.expect_ident()?;
+        let patches = self.parse_patch_fabrics_block()?;
+        self.push_unverified(format!("import patch `{name}`"), &tok);
+        Ok(ImportPatchDecl {
+            name,
+            patches,
+            span: Self::tok_span(&tok, 6),
+        })
+    }
+
+    fn parse_surface(&mut self) -> Result<SurfaceDecl, ParseError> {
+        let tok = self.next(); // 'surface'
+        let (name, _) = self.expect_ident()?;
+        self.expect_sym(":")?;
+        let (media, _) = self.expect_ident()?;
+        self.skip_newlines();
+        let brace = self.parse_block_start()?;
+        let mut props = Vec::new();
+        while !self.at_block_end(brace) {
+            self.skip_newlines();
+            if self.at_block_end(brace) {
+                break;
+            }
+            let (k, _) = self.expect_ident()?;
+            self.expect_sym(":")?;
+            let vt = self.next();
+            let v = match vt.kind {
+                TokKind::Str(s) | TokKind::Ident(s) => s,
+                other => {
+                    return Err(ParseError {
+                        code: "LXP001".to_string(),
+                        message: format!("expected string or identifier for surface `{name}.{k}`, got {other:?}"),
+                        line: vt.line,
+                        col: vt.col,
+                    });
+                }
+            };
+            props.push((k, v));
+        }
+        self.eat_block_end(brace)?;
+        let get_prop = |key: &str| {
+            props
+                .iter()
+                .rev()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.clone())
+        };
+        let path = get_prop("path").unwrap_or_default();
+        let mode = get_prop("mode").unwrap_or_else(|| "ImportExport".to_string());
+        let authority = get_prop("authority").unwrap_or_else(|| "Shared".to_string());
+        Ok(SurfaceDecl {
+            name,
+            media,
+            path,
+            mode,
+            authority,
+            props,
+            span: Self::tok_span(&tok, 7),
+        })
+    }
+
+    fn parse_view_props(&mut self) -> Result<Vec<(String, Expr)>, ParseError> {
+        self.skip_newlines();
+        let brace = self.parse_block_start()?;
+        let mut props = Vec::new();
+        while !self.at_block_end(brace) {
+            self.skip_newlines();
+            if self.at_block_end(brace) {
+                break;
+            }
+            let (pname, _) = self.expect_ident()?;
+            self.expect_sym(":")?;
+            let val = self.parse_expr()?;
+            props.push((pname, val));
+        }
+        self.eat_block_end(brace)?;
+        Ok(props)
+    }
+
+    fn parse_view(&mut self) -> Result<ViewDecl, ParseError> {
+        let tok = self.next(); // 'view'
+        let (name, _) = self.expect_ident()?;
+        if !self.eat_ident("binds") {
+            let t = self.peek();
+            return Err(ParseError {
+                code: "LXP001".to_string(),
+                message: format!("expected `binds` in view `{name}`, got {:?}", t.kind),
+                line: t.line,
+                col: t.col,
+            });
+        }
+        let (binds, _) = self.expect_ident()?;
+        self.skip_newlines();
+        let brace = self.parse_block_start()?;
+        let mut layout = None;
+        let mut style = None;
+        let mut inputs = Vec::new();
+        let mut actions = Vec::new();
+        let mut errors = Vec::new();
+        let mut outcomes = Vec::new();
+        while !self.at_block_end(brace) {
+            self.skip_newlines();
+            if self.at_block_end(brace) {
+                break;
+            }
+            if self.eat_ident("layout") {
+                self.expect_sym(":")?;
+                layout = Some(self.expect_ident()?.0);
+            } else if self.eat_ident("style") {
+                self.expect_sym(":")?;
+                let (mut sname, _) = self.expect_ident()?;
+                while self.eat_sym(".") {
+                    let (seg, _) = self.expect_ident()?;
+                    sname.push('.');
+                    sname.push_str(&seg);
+                }
+                style = Some(sname);
+            } else if self.at_ident("input") {
+                let itok = self.next();
+                let (iname, _) = self.expect_ident()?;
+                let props = self.parse_view_props()?;
+                inputs.push(ViewBlock {
+                    name: iname,
+                    props,
+                    span: Self::tok_span(&itok, 5),
+                });
+            } else if self.at_ident("action") {
+                let atok = self.next();
+                let (aname, _) = self.expect_ident()?;
+                let props = self.parse_view_props()?;
+                actions.push(ViewBlock {
+                    name: aname,
+                    props,
+                    span: Self::tok_span(&atok, 6),
+                });
+            } else if self.at_ident("onError") {
+                let etok = self.next();
+                self.expect_sym("(")?;
+                let (code, _) = self.expect_ident()?;
+                self.expect_sym(")")?;
+                let props = self.parse_view_props()?;
+                errors.push(ViewBlock {
+                    name: code,
+                    props,
+                    span: Self::tok_span(&etok, 7),
+                });
+            } else if self.at_ident("onOutcome") {
+                let otok = self.next();
+                self.expect_sym("(")?;
+                let (oname, _) = self.expect_ident()?;
+                self.expect_sym(")")?;
+                let props = self.parse_view_props()?;
+                outcomes.push(ViewBlock {
+                    name: oname,
+                    props,
+                    span: Self::tok_span(&otok, 9),
+                });
+            } else {
+                let t = self.peek();
+                return Err(ParseError {
+                    code: "LXP001".to_string(),
+                    message: format!("unexpected item in view `{name}`: {:?}", t.kind),
+                    line: t.line,
+                    col: t.col,
+                });
+            }
+        }
+        self.eat_block_end(brace)?;
+        Ok(ViewDecl {
+            name,
+            binds,
+            layout,
+            style,
+            inputs,
+            actions,
+            errors,
+            outcomes,
+            span: Self::tok_span(&tok, 4),
+        })
+    }
+
+    fn parse_migrate_stmt(&mut self) -> Result<MigrateStmt, ParseError> {
+        let tok = self.peek().clone();
+        if self.eat_ident("for") {
+            if !self.eat_ident("each") {
+                let t = self.peek();
+                return Err(ParseError {
+                    code: "LXP001".to_string(),
+                    message: format!("expected `each` after `for` in transition, got {:?}", t.kind),
+                    line: t.line,
+                    col: t.col,
+                });
+            }
+            let (entity, _) = self.expect_ident()?;
+            let (binding, _) = self.expect_ident()?;
+            self.skip_newlines();
+            let brace = self.parse_block_start()?;
+            let mut body = Vec::new();
+            while !self.at_block_end(brace) {
+                self.skip_newlines();
+                if self.at_block_end(brace) {
+                    break;
+                }
+                body.push(self.parse_migrate_stmt()?);
+            }
+            self.eat_block_end(brace)?;
+            return Ok(MigrateStmt::ForEach {
+                entity,
+                binding,
+                body,
+                span: Self::tok_span(&tok, 3),
+            });
+        }
+        if self.eat_ident("patch") {
+            let patches = self.parse_patch_fabrics_block()?;
+            return Ok(MigrateStmt::Patch {
+                patches,
+                span: Self::tok_span(&tok, 5),
+            });
+        }
+        let (target, tspan) = self.expect_ident()?;
+        self.expect_sym(".")?;
+        let (field, _) = self.expect_ident()?;
+        let op_tok = self.next();
+        let op = match op_tok.kind {
+            TokKind::Sym(s) if matches!(s.as_str(), "=" | "+=" | "-=") => s,
+            other => {
+                return Err(ParseError {
+                    code: "LXP001".to_string(),
+                    message: format!("expected assignment operator in migration, got {other:?}"),
+                    line: op_tok.line,
+                    col: op_tok.col,
+                });
+            }
+        };
+        let value = self.parse_expr()?;
+        Ok(MigrateStmt::Assign {
+            target,
+            field,
+            op,
+            value,
+            span: tspan,
+        })
+    }
+
+    fn parse_transition(&mut self) -> Result<TransitionDecl, ParseError> {
+        let tok = self.next(); // 'transition'
+        let (name, _) = self.expect_ident()?;
+        self.expect_sym("(")?;
+        let (k1, _) = self.expect_ident()?;
+        if k1 != "from" {
+            return Err(ParseError {
+                code: "LXP001".to_string(),
+                message: format!("expected `from:` in transition `{name}`, got `{k1}`"),
+                line: tok.line,
+                col: tok.col,
+            });
+        }
+        self.expect_sym(":")?;
+        let (from_system, _) = self.expect_ident()?;
+        self.expect_sym(",")?;
+        let (k2, _) = self.expect_ident()?;
+        if k2 != "to" {
+            return Err(ParseError {
+                code: "LXP001".to_string(),
+                message: format!("expected `to:` in transition `{name}`, got `{k2}`"),
+                line: tok.line,
+                col: tok.col,
+            });
+        }
+        self.expect_sym(":")?;
+        let (to_system, _) = self.expect_ident()?;
+        self.expect_sym(")")?;
+        self.skip_newlines();
+        let brace = self.parse_block_start()?;
+        let mut body = Vec::new();
+        while !self.at_block_end(brace) {
+            self.skip_newlines();
+            if self.at_block_end(brace) {
+                break;
+            }
+            if !self.eat_ident("onMigrate") {
+                let t = self.peek();
+                return Err(ParseError {
+                    code: "LXP001".to_string(),
+                    message: format!("expected `onMigrate` in transition `{name}`, got {:?}", t.kind),
+                    line: t.line,
+                    col: t.col,
+                });
+            }
+            self.skip_newlines();
+            let mbrace = self.parse_block_start()?;
+            while !self.at_block_end(mbrace) {
+                self.skip_newlines();
+                if self.at_block_end(mbrace) {
+                    break;
+                }
+                body.push(self.parse_migrate_stmt()?);
+            }
+            self.eat_block_end(mbrace)?;
+        }
+        self.eat_block_end(brace)?;
+        self.push_unverified(format!("migration `transition {name}`"), &tok);
+        Ok(TransitionDecl {
+            name,
+            from_system,
+            to_system,
+            body,
+            span: Self::tok_span(&tok, 10),
+        })
+    }
+
     fn parse_contract(&mut self) -> Result<Contract, ParseError> {
         self.parse_contract_with_modifiers(Vec::new())
     }
@@ -2187,8 +2862,11 @@ impl Cursor {
         let (name, _) = self.expect_ident()?;
         let params = self.parse_param_list()?;
         let guards = self.parse_optional_guard_uses()?;
+        self.skip_newlines();
         let brace = self.parse_block_start()?;
         let mut guarantees = Vec::new();
+        let mut idempotency = None;
+        let mut dof_spec = None;
         let mut outcomes = Vec::new();
         let mut ensures = Vec::new();
         let mut body = Vec::new();
@@ -2229,9 +2907,20 @@ impl Cursor {
                     self.peek().kind,
                     TokKind::Newline | TokKind::Dedent | TokKind::Eof
                 ) && !self.at_sym("}")
+                    && !self.at_sym("{")
+                    && !self.at_ident("onExecute")
+                    && !self.at_ident("guarantee")
+                    && !self.at_ident("ensures")
+                    && !self.at_ident("dof")
+                    && !self.at_ident("idempotency")
                 {
+                    if self.eat_sym(",") {
+                        continue;
+                    }
                     if let TokKind::Ident(o) = self.next().kind {
                         outcomes.push(o);
+                    } else {
+                        break;
                     }
                 }
                 self.skip_newlines();
@@ -2240,6 +2929,14 @@ impl Cursor {
                 self.push_unverified(format!("contract {name} ensures"), &tok);
                 ensures.push(ens_expr);
                 self.skip_line();
+            } else if self.eat_ident("idempotency") {
+                let _ = self.eat_sym(":");
+                idempotency = Some(self.expect_ident()?.0);
+                self.skip_newlines();
+            } else if self.eat_ident("dof") {
+                let _ = self.eat_sym(":");
+                dof_spec = Some(self.parse_dof_bound()?);
+                self.skip_newlines();
             } else if self.eat_ident("onExecute") {
                 let obrace = self.parse_block_start()?;
                 while !self.at_block_end(obrace) {
@@ -2250,8 +2947,6 @@ impl Cursor {
                     body.push(self.parse_stmt()?);
                 }
                 self.eat_block_end(obrace)?;
-            } else if self.at_ident("dof") || self.at_ident("idempotency") {
-                self.skip_line();
             } else {
                 body.push(self.parse_stmt()?);
             }
@@ -2263,6 +2958,8 @@ impl Cursor {
             params,
             guards,
             guarantees,
+            idempotency,
+            dof_spec,
             outcomes,
             ensures,
             body,
@@ -2798,6 +3495,7 @@ impl Cursor {
                     name: iname,
                     expr,
                     scope: None,
+                    pairwise_vars: None,
                     source,
                     span: Self::tok_span(&st, 9),
                 });
@@ -2854,6 +3552,197 @@ impl Cursor {
         Ok(screen)
     }
 
+    fn parse_seam_block(&mut self) -> Result<Vec<SeamStmt>, ParseError> {
+        self.skip_newlines();
+        let brace = self.parse_block_start()?;
+        let mut stmts = Vec::new();
+        while !self.at_block_end(brace) {
+            self.skip_newlines();
+            if self.at_block_end(brace) {
+                break;
+            }
+            stmts.push(self.parse_seam_stmt()?);
+        }
+        self.eat_block_end(brace)?;
+        Ok(stmts)
+    }
+
+    fn parse_seam_if_tail(&mut self, span: Span) -> Result<SeamStmt, ParseError> {
+        let condition = self.parse_expr()?;
+        let then_body = self.parse_seam_block()?;
+        self.skip_newlines();
+        let mut else_body = Vec::new();
+        if self.eat_ident("elif") {
+            let etok = self.peek().clone();
+            else_body.push(self.parse_seam_if_tail(Self::tok_span(&etok, 4))?);
+        } else if self.eat_ident("else") {
+            if self.eat_ident("if") {
+                let etok = self.peek().clone();
+                else_body.push(self.parse_seam_if_tail(Self::tok_span(&etok, 2))?);
+            } else {
+                else_body = self.parse_seam_block()?;
+            }
+        }
+        Ok(SeamStmt::If {
+            condition,
+            then_body,
+            else_body,
+            span,
+        })
+    }
+
+    fn parse_seam_stmt(&mut self) -> Result<SeamStmt, ParseError> {
+        let tok = self.peek().clone();
+        let span = Self::tok_span(&tok, 1);
+        if self.eat_ident("invoke") {
+            let (contract, _) = self.expect_ident()?;
+            let args = self.parse_named_args()?;
+            self.skip_newlines();
+            return Ok(SeamStmt::Invoke {
+                contract,
+                args,
+                span: Self::tok_span(&tok, 6),
+            });
+        }
+        if self.eat_ident("while") {
+            let condition = self.parse_expr()?;
+            let body = self.parse_seam_block()?;
+            return Ok(SeamStmt::While {
+                condition,
+                body,
+                span: Self::tok_span(&tok, 5),
+            });
+        }
+        if self.eat_ident("if") {
+            return self.parse_seam_if_tail(Self::tok_span(&tok, 2));
+        }
+        if self.eat_ident("match") {
+            let subject = self.parse_expr()?;
+            self.skip_newlines();
+            let brace = self.parse_block_start()?;
+            let mut arms = Vec::new();
+            while !self.at_block_end(brace) {
+                self.skip_newlines();
+                if self.at_block_end(brace) {
+                    break;
+                }
+                let atok = self.peek().clone();
+                let (pattern_kind, name, bindings) = if self.eat_ident("_") {
+                    ("wildcard".to_string(), None, Vec::new())
+                } else {
+                    let (pname, _) = self.expect_ident()?;
+                    if self.eat_sym("(") {
+                        let mut bs = Vec::new();
+                        while !self.at_sym(")") && !matches!(self.peek().kind, TokKind::Eof) {
+                            bs.push(self.expect_ident()?.0);
+                            if !self.eat_sym(",") {
+                                break;
+                            }
+                        }
+                        self.expect_sym(")")?;
+                        ("ctor".to_string(), Some(pname), bs)
+                    } else {
+                        ("bare".to_string(), Some(pname), Vec::new())
+                    }
+                };
+                let body = if self.eat_sym("=>") {
+                    self.parse_seam_block()?
+                } else {
+                    self.parse_seam_block()?
+                };
+                arms.push(SeamMatchArm {
+                    pattern_kind,
+                    name,
+                    bindings,
+                    body,
+                    span: Self::tok_span(&atok, 1),
+                });
+            }
+            self.eat_block_end(brace)?;
+            return Ok(SeamStmt::Match {
+                subject,
+                arms,
+                span: Self::tok_span(&tok, 5),
+            });
+        }
+        if self.eat_ident("ensure") || self.eat_ident("require") {
+            let condition = self.parse_expr()?;
+            let (reject_opt, reject_is_ident) = self.parse_optional_reject();
+            let Some(reject) = reject_opt else {
+                let t = self.peek();
+                return Err(ParseError {
+                    code: "LXP001".to_string(),
+                    message: "expected `else reject(...)` in seam ensure".to_string(),
+                    line: t.line,
+                    col: t.col,
+                });
+            };
+            self.skip_line();
+            return Ok(SeamStmt::Ensure {
+                condition,
+                reject,
+                reject_is_ident,
+                span: Self::tok_span(&tok, 6),
+            });
+        }
+        let is_linear = self.at_ident("linear")
+            && matches!(self.toks.get(self.pos + 1).map(|t| &t.kind), Some(TokKind::Ident(s)) if s == "let");
+        if is_linear {
+            self.next();
+        }
+        if self.eat_ident("let") {
+            let (binding, _) = self.expect_ident()?;
+            let type_ref = if self.eat_sym(":") {
+                Some(
+                    self.parse_type_name()?
+                        .split('(')
+                        .next()
+                        .unwrap_or("")
+                        .to_string(),
+                )
+            } else {
+                None
+            };
+            self.expect_sym("=")?;
+            let value = self.parse_expr()?;
+            self.skip_line();
+            return Ok(SeamStmt::Let {
+                binding,
+                type_ref,
+                is_linear,
+                value,
+                span,
+            });
+        }
+        let is_set = self.at_ident("set")
+            && matches!(self.toks.get(self.pos + 1).map(|t| &t.kind), Some(TokKind::Ident(_)));
+        if is_set {
+            self.next();
+        }
+        let (target, tspan) = self.expect_ident()?;
+        let op_tok = self.next();
+        let op = match op_tok.kind {
+            TokKind::Sym(s) if matches!(s.as_str(), "=" | "+=" | "-=") => s,
+            other => {
+                return Err(ParseError {
+                    code: "LXP001".to_string(),
+                    message: format!("expected assignment operator in seam, got {other:?}"),
+                    line: op_tok.line,
+                    col: op_tok.col,
+                });
+            }
+        };
+        let value = self.parse_expr()?;
+        self.skip_line();
+        Ok(SeamStmt::Assign {
+            target,
+            op,
+            value,
+            is_set,
+            span: tspan,
+        })
+    }
+
     fn parse_seam(&mut self) -> Result<Seam, ParseError> {
         let tok = self.next(); // 'seam'
         let (name, _) = self.expect_ident()?;
@@ -2867,8 +3756,15 @@ impl Cursor {
         } else {
             None
         };
+        self.skip_newlines();
         let brace = self.parse_block_start()?;
         let mut guarantees = Vec::new();
+        let mut idempotency = None;
+        let mut decreases = None;
+        let mut waivers = Vec::new();
+        let mut body = Vec::new();
+        let mut stitch_param = None;
+        let mut on_stitch_body = Vec::new();
         let mut has_on_stitch = false;
         let mut has_on_run = false;
         while !self.at_block_end(brace) {
@@ -2878,21 +3774,63 @@ impl Cursor {
             }
             if self.eat_ident("guarantee") {
                 let _ = self.eat_sym(":");
-                while !matches!(self.peek().kind, TokKind::Newline | TokKind::Dedent | TokKind::Eof) && !self.at_sym("}") {
+                while !matches!(self.peek().kind, TokKind::Newline | TokKind::Dedent | TokKind::Eof)
+                    && !self.at_sym("}")
+                    && !self.at_ident("onRun")
+                    && !self.at_ident("on")
+                    && !self.at_ident("idempotency")
+                    && !self.at_ident("decreases")
+                    && !self.at_ident("@infinite")
+                    && !self.at_ident("@unchecked")
+                {
+                    if self.eat_sym(",") {
+                        continue;
+                    }
                     if let TokKind::Ident(g) = self.next().kind {
                         guarantees.push(g);
+                    } else {
+                        break;
                     }
                 }
                 self.skip_newlines();
+            } else if self.eat_ident("idempotency") {
+                let _ = self.eat_sym(":");
+                idempotency = Some(self.expect_ident()?.0);
+                self.skip_newlines();
+            } else if self.eat_ident("decreases") {
+                decreases = Some(self.expect_ident()?.0);
+                self.skip_newlines();
+            } else if self.eat_ident("@infinite") {
+                waivers.push("@infinite".to_string());
+                self.skip_newlines();
+            } else if self.eat_ident("@unchecked") {
+                waivers.push("@unchecked".to_string());
+                self.skip_newlines();
             } else if self.eat_ident("onRun") {
                 has_on_run = true;
-                self.skip_block_or_line()?;
+                body.extend(self.parse_seam_block()?);
             } else if self.at_ident("on")
                 && matches!(self.toks.get(self.pos + 1).map(|t| &t.kind), Some(TokKind::Ident(s)) if s == "stitch")
             {
+                let stok = self.next(); // 'on'
+                self.next(); // 'stitch'
+                if stitch_param.is_some() {
+                    return Err(ParseError {
+                        code: "LXP001".to_string(),
+                        message: format!("duplicate 'on stitch' handler in seam {name}"),
+                        line: stok.line,
+                        col: stok.col,
+                    });
+                }
+                self.expect_sym("(")?;
+                let (sparam, _) = self.expect_ident()?;
+                self.expect_sym(")")?;
                 has_on_stitch = true;
-                self.skip_block_or_line()?;
+                stitch_param = Some(sparam);
+                on_stitch_body.extend(self.parse_seam_block()?);
             } else {
+                // Allow indent-style metadata lines like `binds: Feeds` in legacy tests that
+                // are not part of the seam body syntax.
                 self.skip_block_or_line()?;
             }
         }
@@ -2902,6 +3840,12 @@ impl Cursor {
             params,
             binds,
             guarantees,
+            idempotency,
+            decreases,
+            waivers,
+            body,
+            stitch_param,
+            on_stitch_body,
             has_on_stitch,
             has_on_run,
             span: Self::tok_span(&tok, 4),
@@ -2929,6 +3873,11 @@ impl Cursor {
                 span,
             });
         }
+        let is_linear = self.at_ident("linear")
+            && matches!(self.toks.get(self.pos + 1).map(|t| &t.kind), Some(TokKind::Ident(s)) if s == "let");
+        if is_linear {
+            self.next();
+        }
         if self.eat_ident("let") {
             let (binding, _) = self.expect_ident()?;
             let type_ref = if self.eat_sym(":") {
@@ -2949,6 +3898,7 @@ impl Cursor {
             return Ok(Stmt::Let {
                 binding,
                 type_ref,
+                is_linear,
                 value: val,
                 source,
                 span,
@@ -3058,6 +4008,14 @@ impl Cursor {
                         }
                     }
                     let rhs = self.parse_expr()?;
+                    if let Expr::Patch { patches } = rhs {
+                        self.skip_line();
+                        return Ok(Stmt::Patch {
+                            binding: binding.clone(),
+                            patches,
+                            span,
+                        });
+                    }
                     if let Expr::Call(ref cname, ref args) = rhs {
                         if let Some((store_name, method)) = cname.rsplit_once('.') {
                             if matches!(method, "count" | "sum" | "min" | "max" | "group") {
