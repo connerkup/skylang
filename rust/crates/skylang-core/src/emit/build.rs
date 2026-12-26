@@ -675,6 +675,7 @@ pub fn emit_client_ts(system: &System) -> String {
 pub enum BuildTarget {
     Node,
     Rust,
+    Go,
 }
 
 impl BuildTarget {
@@ -682,7 +683,8 @@ impl BuildTarget {
         match raw.trim().to_ascii_lowercase().as_str() {
             "node" | "express" | "ts" | "typescript" => Ok(Self::Node),
             "rust" | "axum" => Ok(Self::Rust),
-            other => Err(format!("unknown build target '{other}' (expected node or rust)")),
+            "go" | "golang" | "pgx" => Ok(Self::Go),
+            other => Err(format!("unknown build target '{other}' (expected node, rust, or go)")),
         }
     }
 
@@ -690,6 +692,7 @@ impl BuildTarget {
         match self {
             Self::Node => "node",
             Self::Rust => "rust",
+            Self::Go => "go",
         }
     }
 }
@@ -702,7 +705,7 @@ pub fn emit_build_bundle(
     emit_build_bundle_for_target(program, proof_cert_pretty, BuildTarget::Node)
 }
 
-/// Assemble a deployable PG16 service bundle for the requested target (`node` or `rust`).
+/// Assemble a deployable PG16 service bundle for the requested target (`node`, `rust`, or `go`).
 pub fn emit_build_bundle_for_target(
     program: &Program,
     proof_cert_pretty: Option<&str>,
@@ -796,6 +799,11 @@ pub fn emit_build_bundle_for_target(
             let rust_files = super::rust_axum::emit_rust_axum_files(system, &openapi_str)
                 .map_err(|e| BuildError::new("LXE401", e))?;
             files.extend(rust_files);
+        }
+        BuildTarget::Go => {
+            let go_files = super::go_pgx::emit_go_pgx_files(system, &openapi_str)
+                .map_err(|e| BuildError::new("LXE401", e))?;
+            files.extend(go_files);
         }
     }
 

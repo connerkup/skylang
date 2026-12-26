@@ -194,7 +194,7 @@ fn tools_list() -> JsonValue {
             vec![
                 ("target", prop("string", "Path to .lx file or project directory.")),
                 ("out_dir", prop("string", "Output directory for emitted artifacts.")),
-                ("build_target", prop("string", "Deployment target: node (default) or rust.")),
+                ("build_target", prop("string", "Deployment target: node (default), rust, or go.")),
                 ("z3", prop("boolean", "Allow optional external Z3 fallback for LXE301 obligations.")),
             ],
             vec!["target", "out_dir"],

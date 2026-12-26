@@ -2144,5 +2144,79 @@ system AxumLedger {
         let manifest = &bundle.files["build_manifest.json"];
         assert!(manifest.contains("\"target\":\"rust\""));
     }
+
+    #[test]
+    fn r7_emit_go_pgx_target_bundle() {
+        let src = r#"
+system GoLedger {
+  principal Operator {
+    id: UUID
+    orgId: UUID
+    role: Enum(Member, Admin)
+  }
+  entity Account {
+    id: UUID
+    orgId: UUID
+    balance: Quantity
+    status: Enum(Open, Frozen)
+    invariant nonneg: balance >= 0
+  }
+  store Db: Relational<Account>
+  contract CreateAccount(actor: Operator, id: UUID, orgId: UUID, balance: Quantity) {
+    guarantee: Atomic
+    onExecute {
+      ensure balance >= 0 else reject("BAD_BAL")
+      a = Account(id: id, orgId: orgId, balance: balance, status: Open)
+      Db.save(a)
+    }
+  }
+  contract Transfer(actor: Operator, fromId: UUID, toId: UUID, amount: Quantity) {
+    guarantee: Atomic, Idempotent
+    onExecute {
+      ensure amount >= 1 && amount <= 100000 else reject("BAD_AMT")
+      src = Db.get(Account, fromId) else reject("NO_SRC")
+      dst = Db.get(Account, toId) else reject("NO_DST")
+      ensure src.balance >= amount else reject("INSUFFICIENT_FUNDS")
+      ensure dst.balance <= 1000000 else reject("BAL_CAP")
+      src.balance = src.balance - amount
+      dst.balance = dst.balance + amount
+      Db.save(src)
+      Db.save(dst)
+    }
+  }
+}
+"#;
+        let prog = parse_source(src).expect("parse GoLedger");
+        let rep = verify_program_constructive(&prog);
+        assert!(rep.passed, "{:?}", rep.diagnostics);
+        let cert = skylang_e3::json::to_canonical_json(&rep.proof_certificate.unwrap());
+        let bundle = crate::emit::build::emit_build_bundle_for_target(
+            &prog,
+            Some(&cert),
+            crate::emit::build::BuildTarget::Go,
+        )
+        .expect("emit go pgx bundle");
+        assert!(bundle.files.contains_key("go.mod"));
+        assert!(bundle.files.contains_key("main.go"));
+        assert!(bundle.files.contains_key("Dockerfile"));
+        assert!(bundle.files.contains_key("docker-compose.yml"));
+        assert!(bundle.files.contains_key("migrations/0001_initial.sql"));
+        assert!(bundle.files.contains_key("openapi.json"));
+        assert!(bundle.files.contains_key("client.ts"));
+        assert!(bundle.files.contains_key("proof_cert.json"));
+        let main_go = &bundle.files["main.go"];
+        assert!(main_go.contains("ALIASED_ROW_MUTATION"));
+        assert!(main_go.contains("verifyJWTPrincipal"));
+        assert!(main_go.contains("lx_contract_executions"));
+        assert!(main_go.contains("FOR UPDATE"));
+        assert!(main_go.contains("go-pgx"));
+        let manifest = &bundle.files["build_manifest.json"];
+        assert!(manifest.contains("\"target\":\"go\""));
+        let node_bundle = crate::emit::build::emit_build_bundle(&prog, Some(&cert))
+            .expect("emit default node bundle");
+        assert!(node_bundle.files.contains_key("server.ts"));
+        assert!(!node_bundle.files.contains_key("main.go"));
+        assert!(!node_bundle.files["build_manifest.json"].contains("\"target\":"));
+    }
 }
 
