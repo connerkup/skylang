@@ -45,6 +45,7 @@ Commands:\n\
   worlds       Classify semantic WorldDiff across entities via optional Z3\n\
   collapse     Inspect (--plan) or collapse an open-DoF spec into a verified refinement\n\
   check-ui     Audit TS/TSX/JS files for UI membrane violations (LXU301-LXU303)\n\
+  ui-conformance  Compare a browser bundle against generated screen core in jsdom\n\
   fabric       Manage polyglot fabrics (fabric new <name> --lang <python|typescript|rust|go>)\n\
   merge        Semantic 3-way merge of .lx files via Z3\n\
   git-merge-driver  Git custom merge driver for .lx files (base ours theirs)\n\
@@ -1363,6 +1364,298 @@ fn cmd_emit_ts(args: &[String]) -> i32 {
     }
 }
 
+fn find_executable(name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    let mut names = vec![name.to_string()];
+    #[cfg(windows)]
+    {
+        if !name.contains('.') {
+            names.push(format!("{name}.exe"));
+            names.push(format!("{name}.cmd"));
+        }
+    }
+    for dir in std::env::split_paths(&path_var) {
+        for cand_name in &names {
+            let p = dir.join(cand_name);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_confined_asset(base_dir: &Path, raw_rel: &str) -> Result<PathBuf, String> {
+    let base_canon = base_dir
+        .canonicalize()
+        .map_err(|e| format!("cannot resolve project directory {}: {e}", base_dir.display()))?;
+    let joined = if Path::new(raw_rel).is_absolute() {
+        PathBuf::from(raw_rel)
+    } else {
+        base_dir.join(raw_rel)
+    };
+    let canon = joined
+        .canonicalize()
+        .map_err(|_| format!("declared asset not found: {raw_rel}"))?;
+    if !canon.starts_with(&base_canon) {
+        return Err(format!("declared asset escapes project root: {raw_rel}"));
+    }
+    if !canon.is_file() {
+        return Err(format!("declared asset is not a file: {raw_rel}"));
+    }
+    Ok(canon)
+}
+
+fn compile_native_fabric(
+    lang: &str,
+    src_canon: &Path,
+    manifest_dir: Option<&Path>,
+    fabric_name: &str,
+) -> Result<Option<(String, Vec<u8>)>, String> {
+    let bin_name = if cfg!(windows) { "fabric.exe" } else { "fabric" };
+    let tmp_root = std::env::temp_dir().join(format!(
+        "skylang_fab_{}_{}_{}",
+        fabric_name.to_lowercase(),
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    match lang {
+        "rust" => {
+            if let Some(mdir) = manifest_dir {
+                let cargo_toml = mdir.join("Cargo.toml");
+                if cargo_toml.is_file() {
+                    let Some(cargo) = find_executable("cargo") else {
+                        return Ok(None);
+                    };
+                    let _ = fs::create_dir_all(&tmp_root);
+                    let status = std::process::Command::new(cargo)
+                        .args(["build", "--release", "--manifest-path"])
+                        .arg(&cargo_toml)
+                        .env("CARGO_TARGET_DIR", &tmp_root)
+                        .status()
+                        .map_err(|e| format!("failed to run cargo for fabric {fabric_name}: {e}"))?;
+                    if !status.success() {
+                        let _ = fs::remove_dir_all(&tmp_root);
+                        return Err(format!("cargo build failed for fabric {fabric_name}"));
+                    }
+                    let rel_dir = tmp_root.join("release");
+                    let mut found: Option<PathBuf> = None;
+                    if let Ok(entries) = fs::read_dir(&rel_dir) {
+                        for ent in entries.flatten() {
+                            let p = ent.path();
+                            if p.is_file() {
+                                let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+                                if cfg!(windows) {
+                                    if ext == "exe" {
+                                        found = Some(p);
+                                        break;
+                                    }
+                                } else if ext.is_empty() {
+                                    found = Some(p);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let Some(bin_path) = found else {
+                        let _ = fs::remove_dir_all(&tmp_root);
+                        return Err(format!("no compiled binary found for Rust fabric {fabric_name}"));
+                    };
+                    let bytes = fs::read(&bin_path)
+                        .map_err(|e| format!("failed to read compiled fabric {}: {e}", bin_path.display()))?;
+                    let _ = fs::remove_dir_all(&tmp_root);
+                    return Ok(Some((bin_name.to_string(), bytes)));
+                }
+            }
+            let Some(rustc) = find_executable("rustc") else {
+                return Ok(None);
+            };
+            let _ = fs::create_dir_all(&tmp_root);
+            let out_bin = tmp_root.join(bin_name);
+            let status = std::process::Command::new(rustc)
+                .arg("-O")
+                .arg(src_canon)
+                .arg("-o")
+                .arg(&out_bin)
+                .status()
+                .map_err(|e| format!("failed to run rustc for fabric {fabric_name}: {e}"))?;
+            if !status.success() {
+                let _ = fs::remove_dir_all(&tmp_root);
+                return Err(format!("rustc failed for fabric {fabric_name}"));
+            }
+            let bytes = fs::read(&out_bin).map_err(|e| e.to_string())?;
+            let _ = fs::remove_dir_all(&tmp_root);
+            Ok(Some((bin_name.to_string(), bytes)))
+        }
+        "go" => {
+            let Some(go_bin) = find_executable("go") else {
+                return Ok(None);
+            };
+            let _ = fs::create_dir_all(&tmp_root);
+            let out_bin = tmp_root.join(bin_name);
+            let cwd = manifest_dir.unwrap_or_else(|| src_canon.parent().unwrap_or_else(|| Path::new(".")));
+            let status = std::process::Command::new(go_bin)
+                .args(["build", "-o"])
+                .arg(&out_bin)
+                .arg(src_canon)
+                .current_dir(cwd)
+                .status()
+                .map_err(|e| format!("failed to run go build for fabric {fabric_name}: {e}"))?;
+            if !status.success() {
+                let _ = fs::remove_dir_all(&tmp_root);
+                return Err(format!("go build failed for fabric {fabric_name}"));
+            }
+            let bytes = fs::read(&out_bin).map_err(|e| e.to_string())?;
+            let _ = fs::remove_dir_all(&tmp_root);
+            Ok(Some((bin_name.to_string(), bytes)))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn collect_external_build_assets(
+    prog: &Program,
+    src_dir: &Path,
+    compile_fabrics: bool,
+) -> Result<crate::emit::build::ExternalBuildAssets, (String, String)> {
+    use crate::emit::build::ExternalBuildAssets;
+    use skylang_e3::sha256::sha256_hex;
+
+    let mut assets = ExternalBuildAssets::default();
+    let Some(system) = prog.systems.first() else {
+        return Ok(assets);
+    };
+
+    for fj in &system.forges {
+        let canon = resolve_confined_asset(src_dir, &fj.path)
+            .map_err(|m| ("LXF001".to_string(), m))?;
+        let src_text = fs::read_to_string(&canon)
+            .map_err(|e| ("LXF001".to_string(), format!("failed to read {}: {e}", fj.path)))?;
+        let wasm = crate::forge_wasm::compile_forge_source_to_wasm(&src_text)
+            .map_err(|e| ("LXF001".to_string(), format!("forge {} failed: {e}", fj.name)))?;
+        assets.wasm_modules.insert(fj.name.clone(), wasm);
+    }
+
+    for fd in &system.fabrics {
+        if fd.lang == "forge" {
+            let canon = resolve_confined_asset(src_dir, &fd.path)
+                .map_err(|m| ("LXF001".to_string(), m))?;
+            let src_text = fs::read_to_string(&canon)
+                .map_err(|e| ("LXF001".to_string(), format!("failed to read {}: {e}", fd.path)))?;
+            let wasm = crate::forge_wasm::compile_forge_source_to_wasm(&src_text)
+                .map_err(|e| ("LXF001".to_string(), format!("forge fabric {} failed: {e}", fd.name)))?;
+            assets.wasm_modules.insert(fd.name.clone(), wasm);
+            continue;
+        }
+        let canon = resolve_confined_asset(src_dir, &fd.path)
+            .map_err(|m| ("LXF001".to_string(), m))?;
+        let src_bytes = fs::read(&canon)
+            .map_err(|e| ("LXF001".to_string(), format!("failed to read {}: {e}", fd.path)))?;
+        let src_sha = sha256_hex(&src_bytes);
+        let fname = canon
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("fabric")
+            .to_string();
+        let fabric_dir = format!("fabrics/{}", fd.name);
+        let frel = format!("{fabric_dir}/{fname}");
+        assets.fabric_files.insert(frel.clone(), src_bytes);
+        let is_ts = fd.lang == "typescript";
+        if is_ts {
+            assets.ts_fabric_sources.push(frel);
+        }
+
+        let src_parent = canon.parent().unwrap_or(src_dir);
+        let mut manifest_dir: Option<PathBuf> = None;
+        let mut manifest_sha = String::new();
+        let manifest_candidates: &[&str] = match fd.lang.as_str() {
+            "rust" => &["Cargo.toml"],
+            "go" => &["go.mod"],
+            "python" => &["requirements.txt"],
+            "typescript" => &["package.json"],
+            _ => &[],
+        };
+        let parent_dirs: Vec<PathBuf> = if let Some(gp) = src_parent.parent() {
+            if src_parent.file_name().and_then(|n| n.to_str()) == Some("src") {
+                vec![src_parent.to_path_buf(), gp.to_path_buf()]
+            } else {
+                vec![src_parent.to_path_buf()]
+            }
+        } else {
+            vec![src_parent.to_path_buf()]
+        };
+        'search_manifest: for dir in &parent_dirs {
+            for mname in manifest_candidates {
+                let mp = dir.join(mname);
+                if mp.is_file() {
+                    if let Ok(mbytes) = fs::read(&mp) {
+                        manifest_sha = sha256_hex(&mbytes);
+                        let dest_name = if is_ts { "package.json" } else { *mname };
+                        assets
+                            .fabric_files
+                            .insert(format!("{fabric_dir}/{dest_name}"), mbytes);
+                        if is_ts && !assets.ts_manifest_dirs.contains(&fabric_dir) {
+                            assets.ts_manifest_dirs.push(fabric_dir.clone());
+                        }
+                        if fd.lang == "python" {
+                            assets.has_py_manifest = true;
+                        }
+                        if fd.lang == "go" {
+                            let sum_p = dir.join("go.sum");
+                            if sum_p.is_file() {
+                                if let Ok(sbytes) = fs::read(&sum_p) {
+                                    assets
+                                        .fabric_files
+                                        .insert(format!("{fabric_dir}/go.sum"), sbytes);
+                                }
+                            }
+                        }
+                        manifest_dir = Some(dir.clone());
+                        break 'search_manifest;
+                    }
+                }
+            }
+        }
+
+        let mut compiled_bin_rel: Option<String> = None;
+        if compile_fabrics && (fd.lang == "rust" || fd.lang == "go") {
+            match compile_native_fabric(&fd.lang, &canon, manifest_dir.as_deref(), &fd.name) {
+                Ok(Some((bname, bbytes))) => {
+                    let brel = format!("{fabric_dir}/{bname}");
+                    assets.fabric_files.insert(brel.clone(), bbytes);
+                    compiled_bin_rel = Some(brel);
+                }
+                Ok(None) => {}
+                Err(e) => return Err(("LXF001".to_string(), e)),
+            }
+        }
+
+        let mut entry = BTreeMap::new();
+        entry.insert("name".to_string(), JsonValue::Str(fd.name.clone()));
+        entry.insert("lang".to_string(), JsonValue::Str(fd.lang.clone()));
+        entry.insert("timeout_ms".to_string(), JsonValue::Int(fd.timeout_ms.unwrap_or(5000) as i128));
+        entry.insert("pool_size".to_string(), JsonValue::Int(fd.pool_size.unwrap_or(1) as i128));
+        entry.insert("memory_mb".to_string(), JsonValue::Int(fd.memory_mb.unwrap_or(256) as i128));
+        entry.insert("persistent".to_string(), JsonValue::Bool(false));
+        entry.insert("sha256".to_string(), JsonValue::Str(src_sha));
+        entry.insert("manifest_sha256".to_string(), JsonValue::Str(manifest_sha));
+        if let Some(cb) = compiled_bin_rel {
+            entry.insert("compiled_bin".to_string(), JsonValue::Str(cb));
+        }
+        let fn_names: Vec<JsonValue> = fd
+            .functions
+            .iter()
+            .map(|f| JsonValue::Str(f.name.clone()))
+            .collect();
+        entry.insert("functions".to_string(), JsonValue::Array(fn_names));
+        assets.fabric_manifest.push(JsonValue::Object(entry));
+    }
+    Ok(assets)
+}
+
 fn cmd_build(args: &[String]) -> i32 {
     let mut target: Option<String> = None;
     let mut out_dir: Option<String> = None;
@@ -1370,6 +1663,7 @@ fn cmd_build(args: &[String]) -> i32 {
     let mut json_out = false;
     let mut skip_verify = false;
     let mut use_z3 = false;
+    let mut compile_fabrics = true;
     let resolve_project = args.iter().any(|a| a == "--project");
     let mut i = 0;
     while i < args.len() {
@@ -1378,6 +1672,7 @@ fn cmd_build(args: &[String]) -> i32 {
             "--json" => json_out = true,
             "--skip-verify" => skip_verify = true,
             "--z3" => use_z3 = true,
+            "--no-compile-fabrics" => compile_fabrics = false,
             "--out" => {
                 i += 1;
                 if i < args.len() {
@@ -1403,7 +1698,7 @@ fn cmd_build(args: &[String]) -> i32 {
         }
     };
     let (Some(path), Some(dest_str)) = (target, out_dir) else {
-        eprintln!("Usage: skylang build <file.lx|dir> --out <dir> [--target node|rust|go] [--project] [--json] [--z3] [--skip-verify]");
+        eprintln!("Usage: skylang build <file.lx|dir> --out <dir> [--target node|rust|go] [--project] [--json] [--z3] [--skip-verify] [--no-compile-fabrics]");
         return 2;
     };
     let prog = match load_target(&path, resolve_project) {
@@ -1489,7 +1784,38 @@ fn cmd_build(args: &[String]) -> i32 {
             rep.proof_certificate.as_ref().map(to_canonical_json)
         }
     };
-    let mut bundle = match crate::emit::build::emit_build_bundle_for_target(&prog, pretty_cert.as_deref(), build_target) {
+    let src_dir = if Path::new(&path).is_dir() {
+        Path::new(&path).to_path_buf()
+    } else {
+        Path::new(&path)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf()
+    };
+    let assets = match collect_external_build_assets(&prog, &src_dir, compile_fabrics) {
+        Ok(a) => a,
+        Err((code, message)) => {
+            if json_out {
+                let mut dm = BTreeMap::new();
+                dm.insert("code".to_string(), JsonValue::Str(code));
+                dm.insert("message".to_string(), JsonValue::Str(message));
+                let mut top = BTreeMap::new();
+                top.insert("halted".to_string(), JsonValue::Bool(true));
+                top.insert("diagnostics".to_string(), JsonValue::Array(vec![JsonValue::Object(dm)]));
+                println!("{}", to_canonical_json(&JsonValue::Object(top)));
+            } else {
+                eprintln!("{code}: {message}");
+            }
+            return 2;
+        }
+    };
+    let mut bundle = match crate::emit::build::emit_build_bundle_with_assets(
+        &prog,
+        pretty_cert.as_deref(),
+        build_target,
+        &assets,
+    ) {
         Ok(b) => b,
         Err(err) => {
             if json_out {
@@ -1505,14 +1831,6 @@ fn cmd_build(args: &[String]) -> i32 {
             }
             return 2;
         }
-    };
-    let src_dir = if Path::new(&path).is_dir() {
-        Path::new(&path).to_path_buf()
-    } else {
-        Path::new(&path)
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .to_path_buf()
     };
     let src_mig_dir = src_dir.join("migrations");
     if src_mig_dir.is_dir() {
@@ -1550,6 +1868,25 @@ fn cmd_build(args: &[String]) -> i32 {
         if let Err(e) = fs::write(&dest, content) {
             eprintln!("failed to write {}: {e}", dest.display());
             return 2;
+        }
+        written.push(rel.clone());
+    }
+    for (rel, bytes) in &bundle.binary_files {
+        let dest = out_base.join(rel);
+        if let Some(parent) = dest.parent() {
+            if let Err(e) = fs::create_dir_all(parent) {
+                eprintln!("failed to create dir {}: {e}", parent.display());
+                return 2;
+            }
+        }
+        if let Err(e) = fs::write(&dest, bytes) {
+            eprintln!("failed to write {}: {e}", dest.display());
+            return 2;
+        }
+        #[cfg(unix)]
+        if rel.ends_with("/fabric") {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o755));
         }
         written.push(rel.clone());
     }
@@ -1784,6 +2121,108 @@ fn cmd_import(args: &[String]) -> i32 {
         }
     }
     0
+}
+
+const UI_CONFORMANCE_MJS: &str = include_str!("ui_conformance.mjs");
+
+fn cmd_ui_conformance(args: &[String]) -> i32 {
+    let mut build_dir: Option<PathBuf> = None;
+    let mut bundle: Option<PathBuf> = None;
+    let mut seed: i64 = 1;
+    let mut sequences: i64 = 200;
+    let mut windows: i64 = 2;
+    let mut screen = String::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--bundle" => {
+                i += 1;
+                if i < args.len() {
+                    bundle = Some(PathBuf::from(&args[i]));
+                }
+            }
+            "--seed" => {
+                i += 1;
+                if i < args.len() {
+                    seed = args[i].parse().unwrap_or(1);
+                }
+            }
+            "--sequences" => {
+                i += 1;
+                if i < args.len() {
+                    sequences = args[i].parse().unwrap_or(0);
+                }
+            }
+            "--windows" => {
+                i += 1;
+                if i < args.len() {
+                    windows = args[i].parse().unwrap_or(0);
+                }
+            }
+            "--screen" => {
+                i += 1;
+                if i < args.len() {
+                    screen = args[i].clone();
+                }
+            }
+            s if !s.starts_with('-') => {
+                if build_dir.is_none() {
+                    build_dir = Some(PathBuf::from(s));
+                } else if bundle.is_none() {
+                    bundle = Some(PathBuf::from(s));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let (Some(bdir), Some(bpath)) = (build_dir, bundle) else {
+        eprintln!("Usage: skylang ui-conformance <build_dir> --bundle <bundle.js> [--seed N] [--sequences N] [--windows N] [--screen Name]");
+        return 2;
+    };
+    if sequences < 1 || windows < 1 {
+        eprintln!("--sequences and --windows must be positive.");
+        return 2;
+    }
+    let Some(node) = find_executable("node") else {
+        eprintln!("ui-conformance requires Node.js 20 or later.");
+        return 2;
+    };
+    let clean_abs = |p: PathBuf| -> String {
+        let s = p.canonicalize().unwrap_or(p).to_string_lossy().to_string();
+        s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+    };
+    let bdir_abs = clean_abs(bdir);
+    let bpath_abs = clean_abs(bpath);
+    let driver_path = std::env::temp_dir().join(format!(
+        "skylang_ui_conformance_{}_{}.mjs",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    if let Err(e) = fs::write(&driver_path, UI_CONFORMANCE_MJS) {
+        eprintln!("failed to write temporary ui-conformance driver: {e}");
+        return 2;
+    }
+    let status = std::process::Command::new(node)
+        .arg(&driver_path)
+        .arg(&bdir_abs)
+        .arg(&bpath_abs)
+        .arg(seed.to_string())
+        .arg(sequences.to_string())
+        .arg(windows.to_string())
+        .arg(&screen)
+        .status();
+    let _ = fs::remove_file(&driver_path);
+    match status {
+        Ok(s) => s.code().unwrap_or(1),
+        Err(e) => {
+            eprintln!("failed to run node for ui-conformance: {e}");
+            2
+        }
+    }
 }
 
 fn cmd_check_ui(args: &[String]) -> i32 {
@@ -2045,6 +2484,7 @@ pub fn run_cli(args: &[String]) -> i32 {
         "worlds" => cmd_worlds(&args[1..]),
         "collapse" => cmd_collapse(&args[1..]),
         "check-ui" => cmd_check_ui(&args[1..]),
+        "ui-conformance" => cmd_ui_conformance(&args[1..]),
         "fabric" => cmd_fabric(&args[1..]),
         "merge" => cmd_merge(&args[1..], false),
         "git-merge-driver" => cmd_merge(&args[1..], true),

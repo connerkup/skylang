@@ -12,7 +12,7 @@ use crate::ast::{DofSpec, Entity, Expr, Principal, Program, Refinement, Stmt, Sy
 use crate::ergonomics::desugar_ergonomics;
 
 use super::openapi::{collect_reject_codes, emit_openapi_program, has_aggregate_stmt, query_included_fields};
-use super::screens::emit_screen_files;
+use super::screens::{emit_screen_files, emit_ui_ir_json};
 use super::sql::emit_sql;
 use super::typescript::{
     emit_adt_decl, emit_contract_result_construct, emit_principal_decl, emit_record_decl,
@@ -38,10 +38,21 @@ impl BuildError {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ExternalBuildAssets {
+    pub wasm_modules: BTreeMap<String, Vec<u8>>,
+    pub fabric_files: BTreeMap<String, Vec<u8>>,
+    pub fabric_manifest: Vec<JsonValue>,
+    pub ts_fabric_sources: Vec<String>,
+    pub ts_manifest_dirs: Vec<String>,
+    pub has_py_manifest: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct BuildBundle {
     pub system: String,
     pub files: BTreeMap<String, String>,
+    pub binary_files: BTreeMap<String, Vec<u8>>,
 }
 
 fn camel_case(name: &str) -> String {
@@ -711,6 +722,113 @@ pub fn emit_build_bundle_for_target(
     proof_cert_pretty: Option<&str>,
     target: BuildTarget,
 ) -> Result<BuildBundle, BuildError> {
+    emit_build_bundle_with_assets(
+        program,
+        proof_cert_pretty,
+        target,
+        &ExternalBuildAssets::default(),
+    )
+}
+
+fn emit_node_fabric_shims(system: &System) -> String {
+    let non_forge: Vec<_> = system.fabrics.iter().filter(|f| f.lang != "forge").collect();
+    if non_forge.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(
+        "\nimport { spawn as _lxSpawn } from \"node:child_process\";\n\
+import * as _lxPath from \"node:path\";\n\
+import * as _lxFs from \"node:fs\";\n\
+let _lxFabricCalls = 0;\n\
+let _lxFabricErrors = 0;\n\
+export function getFabricMetrics(): string {\n\
+  return `# TYPE skylang_fabric_calls_total counter\\nskylang_fabric_calls_total ${_lxFabricCalls}\\n# TYPE skylang_fabric_errors_total counter\\nskylang_fabric_errors_total ${_lxFabricErrors}\\n`;\n\
+}\n\
+async function _invokeOneShotFabric(\n\
+  fabricName: string,\n\
+  lang: string,\n\
+  relSrc: string,\n\
+  fnName: string,\n\
+  args: unknown[],\n\
+  timeoutMs: number,\n\
+  idempotencyKey?: string,\n\
+): Promise<any> {\n\
+  _lxFabricCalls += 1;\n\
+  const envKey = `SKYLANG_FABRIC_${fabricName.toUpperCase()}_BIN`;\n\
+  const binDir = _lxPath.join(__dirname, \"..\", \"fabrics\", fabricName);\n\
+  const exeCand = process.platform === \"win32\" ? _lxPath.join(binDir, \"fabric.exe\") : _lxPath.join(binDir, \"fabric\");\n\
+  let cmd = process.env[envKey] || \"\";\n\
+  let cmdArgs: string[] = [fnName];\n\
+  if (!cmd && _lxFs.existsSync(exeCand)) {\n\
+    cmd = exeCand;\n\
+  } else if (!cmd) {\n\
+    const srcPath = _lxPath.join(binDir, _lxPath.basename(relSrc));\n\
+    if (lang === \"python\") { cmd = process.platform === \"win32\" ? \"python\" : \"python3\"; cmdArgs = [srcPath, fnName]; }\n\
+    else if (lang === \"typescript\" || lang === \"js\") { cmd = \"node\"; cmdArgs = [srcPath.replace(/\\.ts$/, \".js\"), fnName]; }\n\
+    else { _lxFabricErrors += 1; throw new HttpError(502, \"FABRIC_BINARY_MISSING\"); }\n\
+  }\n\
+  return new Promise((resolve, reject) => {\n\
+    const env = idempotencyKey ? { ...process.env, SKYLANG_IDEMPOTENCY_KEY: idempotencyKey } : process.env;\n\
+    const child = _lxSpawn(cmd, cmdArgs, { stdio: [\"pipe\", \"pipe\", \"pipe\"], env });\n\
+    let stdout = \"\";\n\
+    let stderr = \"\";\n\
+    let done = false;\n\
+    const fail = (err: Error) => { if (!done) { done = true; clearTimeout(timer); _lxFabricErrors += 1; reject(err); } };\n\
+    const timer = setTimeout(() => { try { child.kill(); } catch {} fail(new HttpError(504, \"FABRIC_TIMEOUT\")); }, timeoutMs);\n\
+    child.stdout.on(\"data\", (c: Buffer) => { stdout += c.toString(\"utf8\"); });\n\
+    child.stderr.on(\"data\", (c: Buffer) => { stderr += c.toString(\"utf8\"); });\n\
+    child.on(\"error\", () => fail(new HttpError(502, \"FABRIC_RUNTIME_ERROR\")));\n\
+    child.on(\"close\", (code: number | null) => {\n\
+      if (done) return;\n\
+      done = true;\n\
+      clearTimeout(timer);\n\
+      if (code !== 0) { _lxFabricErrors += 1; return reject(new HttpError(502, stderr.trim() || \"FABRIC_RUNTIME_ERROR\")); }\n\
+      try {\n\
+        const parsed = JSON.parse(stdout.trim() || \"{}\");\n\
+        if (!parsed.ok) { _lxFabricErrors += 1; return reject(new HttpError(502, String(parsed.error || \"FABRIC_RUNTIME_ERROR\"))); }\n\
+        return resolve(parsed.value);\n\
+      } catch {\n\
+        _lxFabricErrors += 1;\n\
+        return reject(new HttpError(502, \"FABRIC_RUNTIME_ERROR\"));\n\
+      }\n\
+    });\n\
+    child.stdin.end(JSON.stringify({ idempotency_key: idempotencyKey ?? null, fn: fnName, args }));\n\
+  });\n\
+}\n",
+    );
+    for f in non_forge {
+        for sig in &f.functions {
+            let short_fn = sig.name.rsplit('.').next().unwrap_or(&sig.name);
+            let params: Vec<String> = sig
+                .params
+                .iter()
+                .map(|p| format!("{}: any", p.name))
+                .collect();
+            let args: Vec<&str> = sig.params.iter().map(|p| p.name.as_str()).collect();
+            let timeout = f.timeout_ms.unwrap_or(5000).max(100);
+            out.push_str(&format!(
+                "async function _fabric_{}_{short_fn}({}{}$fabricCall?: {{ timeoutMs?: number; idempotencyKey?: string }}): Promise<any> {{\n  return _invokeOneShotFabric({}, {}, {}, {}, [{}], $fabricCall?.timeoutMs ?? {timeout}, $fabricCall?.idempotencyKey);\n}}\n",
+                f.name,
+                params.join(", "),
+                if params.is_empty() { "" } else { ", " },
+                json_quote(&f.name),
+                json_quote(&f.lang),
+                json_quote(&f.path),
+                json_quote(short_fn),
+                args.join(", "),
+            ));
+        }
+    }
+    out
+}
+
+/// Assemble a deployable PG16 service bundle including external Forge Wasm and fabric assets.
+pub fn emit_build_bundle_with_assets(
+    program: &Program,
+    proof_cert_pretty: Option<&str>,
+    target: BuildTarget,
+    assets: &ExternalBuildAssets,
+) -> Result<BuildBundle, BuildError> {
     let mut prog = program.clone();
     desugar_ergonomics(&mut prog).map_err(|e| BuildError::new(e.code, e.message))?;
     inline_defs_in_program(&mut prog);
@@ -754,6 +872,7 @@ pub fn emit_build_bundle_for_target(
     }
 
     let mut files: BTreeMap<String, String> = BTreeMap::new();
+    let mut binary_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let sql_text = emit_sql(system).map_err(|e| BuildError::new("LXE401", e))?;
     files.insert("schema.sql".to_string(), sql_text.clone());
     files.insert("migrations/0001_initial.sql".to_string(), sql_text);
@@ -772,12 +891,35 @@ pub fn emit_build_bundle_for_target(
         let screen_files = emit_screen_files(system)
             .map_err(|e| BuildError::new(e.code, e.message))?;
         files.extend(screen_files);
+        if let Some(ui_ir) = emit_ui_ir_json(&prog) {
+            files.insert("ui_ir.json".to_string(), ui_ir);
+        }
     }
 
+    let mut wasm_names: Vec<String> = Vec::new();
+    let mut wasm_manifest = BTreeMap::new();
+    for (jname, wbytes) in &assets.wasm_modules {
+        let rel = format!("wasm/{jname}.wasm");
+        let digest = format!("sha256:{}", skylang_e3::sha256::sha256_hex(wbytes));
+        binary_files.insert(rel, wbytes.clone());
+        wasm_manifest.insert(jname.clone(), JsonValue::Str(digest));
+        wasm_names.push(jname.clone());
+    }
+    wasm_names.sort();
+
+    for (rel, bytes) in &assets.fabric_files {
+        binary_files.insert(rel.clone(), bytes.clone());
+    }
+
+    let has_ts_fabric = !assets.ts_fabric_sources.is_empty();
     match target {
         BuildTarget::Node => {
-            let routers_ts =
+            let mut routers_ts =
                 emit_typescript_program(&prog.systems).map_err(|e| BuildError::new("LXE401", e))?;
+            let shims = emit_node_fabric_shims(system);
+            if !shims.is_empty() {
+                routers_ts.push_str(&shims);
+            }
             files.insert("infrastructure.ts".to_string(), INFRASTRUCTURE_TS.to_string());
             files.insert("routers.ts".to_string(), routers_ts);
             files.insert("auth.ts".to_string(), AUTH_TS.to_string());
@@ -788,12 +930,34 @@ pub fn emit_build_bundle_for_target(
             }
             files.insert(
                 "server.ts".to_string(),
-                emit_server_ts(system, &openapi_str, &[]),
+                emit_server_ts(system, &openapi_str, &wasm_names),
             );
-            files.insert("package.json".to_string(), emit_package_json(&system.name, false, &[]));
-            files.insert("tsconfig.json".to_string(), emit_tsconfig_json(false, None));
-            files.insert("Dockerfile".to_string(), emit_dockerfile(!system.views.is_empty(), false, &[]));
-            files.insert("docker-compose.yml".to_string(), emit_docker_compose(!system.workflows.is_empty()));
+            files.insert(
+                "package.json".to_string(),
+                emit_package_json(&system.name, has_ts_fabric, &assets.ts_manifest_dirs),
+            );
+            files.insert(
+                "tsconfig.json".to_string(),
+                emit_tsconfig_json(has_ts_fabric, None),
+            );
+            if has_ts_fabric {
+                files.insert(
+                    "tsconfig.fabrics.json".to_string(),
+                    emit_tsconfig_json(true, Some(&assets.ts_fabric_sources)),
+                );
+            }
+            files.insert(
+                "Dockerfile".to_string(),
+                emit_dockerfile(
+                    !system.views.is_empty(),
+                    assets.has_py_manifest,
+                    &assets.ts_manifest_dirs,
+                ),
+            );
+            files.insert(
+                "docker-compose.yml".to_string(),
+                emit_docker_compose(!system.workflows.is_empty()),
+            );
         }
         BuildTarget::Rust => {
             let rust_files = super::rust_axum::emit_rust_axum_files(system, &openapi_str)
@@ -811,9 +975,14 @@ pub fn emit_build_bundle_for_target(
         files.insert("proof_cert.json".to_string(), format!("{}\n", cert.trim_end()));
     }
 
-    let mut all_files: Vec<String> = files.keys().cloned().collect();
+    let mut all_files: Vec<String> = files
+        .keys()
+        .chain(binary_files.keys())
+        .cloned()
+        .collect();
     all_files.push("build_manifest.json".to_string());
     all_files.sort();
+    all_files.dedup();
 
     let mut manifest = BTreeMap::new();
     manifest.insert("system".to_string(), JsonValue::Str(system.name.clone()));
@@ -883,8 +1052,8 @@ pub fn emit_build_bundle_for_target(
         "ui".to_string(),
         JsonValue::Array(system.views.iter().map(|v| JsonValue::Str(v.name.clone())).collect()),
     );
-    manifest.insert("fabrics".to_string(), JsonValue::Array(Vec::new()));
-    manifest.insert("wasm".to_string(), JsonValue::Object(BTreeMap::new()));
+    manifest.insert("fabrics".to_string(), JsonValue::Array(assets.fabric_manifest.clone()));
+    manifest.insert("wasm".to_string(), JsonValue::Object(wasm_manifest));
     manifest.insert(
         "files".to_string(),
         JsonValue::Array(all_files.into_iter().map(JsonValue::Str).collect()),
@@ -897,6 +1066,7 @@ pub fn emit_build_bundle_for_target(
     Ok(BuildBundle {
         system: system.name.clone(),
         files,
+        binary_files,
     })
 }
 

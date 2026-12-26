@@ -11,6 +11,7 @@ pub mod dx;
 pub mod emit;
 pub mod ergonomics;
 pub mod fabric_scaffold;
+pub mod forge_wasm;
 pub mod import;
 pub mod lsp;
 #[cfg(not(target_arch = "wasm32"))]
@@ -2469,6 +2470,70 @@ system Guarded {
         let joint = crate::smt::encode_entity_joint_sat_smt2(&sys.entities[0], &sys.entities[0], &std::collections::BTreeMap::new(), 5000)
             .expect("joint sat smt");
         assert!(joint.contains("(check-sat)"));
+    }
+
+    #[test]
+    fn r11_forge_wasm_and_ui_ir_json() {
+        let src = r#"
+module demo.pack
+
+struct Item {
+  qty: i64
+  wt: i64
+}
+
+pub fn pack(units: i64, cap: i64) -> i64
+  requires units >= 1 && cap >= 1
+  ensures result >= 1
+{
+  return ((units - 1) / cap) + 1;
+}
+
+pub fn total_wt(items: *Item, len: i64) -> i64 {
+  let mut acc: i64 = 0;
+  for i in 0..len {
+    acc = acc + (items[i].qty * items[i].wt);
+  }
+  return acc;
+}
+
+pub unbounded fn count_down(n: i64) -> i64
+  fuel 500
+{
+  let mut i: i64 = n;
+  while i > 0 {
+    i = i - 1;
+  }
+  return i;
+}
+"#;
+        let wasm = crate::forge_wasm::compile_forge_source_to_wasm(src).expect("compile forge wasm");
+        assert!(wasm.starts_with(b"\x00asm\x01\x00\x00\x00"));
+        assert!(wasm.windows(4).any(|w| w == b"pack"));
+        assert!(wasm.windows(8).any(|w| w == b"total_wt"));
+        assert!(wasm.windows(10).any(|w| w == b"count_down"));
+        assert!(wasm.windows(5).any(|w| w == b"alloc"));
+
+        let lx = r#"
+system UiSys {
+  stitch UiEv {
+    Go()
+  }
+  screen UiScreen via UiEv {
+    state step: Int = 0
+    derive ready: Bool = step >= 0
+    on Go() {
+      step = step + 1
+    }
+  }
+}
+"#;
+        let prog = parse_source(lx).expect("parse ui");
+        let ui_ir = crate::emit::screens::emit_ui_ir_json(&prog).expect("emit ui_ir");
+        assert!(ui_ir.contains("\"schema\": \"skylang.ui_ir.v0.1\""));
+        assert!(ui_ir.contains("\"name\": \"UiScreen\""));
+        assert!(ui_ir.contains("\"system\": \"UiSys\""));
+        assert!(ui_ir.contains("\"step\""));
     }
 }
 
