@@ -3,6 +3,7 @@
 pub mod ast;
 pub mod constructive;
 pub mod contract_ir;
+pub mod ergonomics;
 pub mod lsp;
 pub mod parser;
 pub mod project;
@@ -732,6 +733,269 @@ system S {
             assert!(report.diagnostics.iter().any(|d| d.code == "LXE303"
                 && d.message.contains(message)), "{save}");
         }
+    }
+
+    #[test]
+    fn r1a_block_comments_and_nested_generics_parse_cleanly() {
+        let src = r#"
+/* Multi-line
+   header comment */
+system Nested {
+  entity Bucket {
+    id: UUID
+    items: Optional<List<Int, 4>>
+    cap: Optional<Currency(USD)>
+    note: /* inline */ Text
+    invariant ok: id != ""
+  }
+  store Db: Relational<Bucket>
+}
+"#;
+        let prog = parse_source(src).expect("should parse block comments and nested generics");
+        let ent = &prog.systems[0].entities[0];
+        assert_eq!(ent.fields[1].type_name, "Optional<List<Int, 4>>");
+        assert_eq!(ent.fields[2].type_name, "Optional<Currency>");
+        assert_eq!(ent.fields[3].type_name, "Text");
+    }
+
+    #[test]
+    fn r1a_errors_and_composed_guards_emit_valid_e3_cert() {
+        let src = r#"
+system Guarded {
+  dof: 1
+  error NF = "NOT_FOUND"
+  error BAD_AMT = "BAD_AMOUNT"
+  error CAP = "OVER_CAP"
+
+  entity Wallet {
+    id: UUID
+    balance: Quantity
+    invariant nonneg: balance >= 0
+  }
+  store Db: Relational<Wallet>
+
+  guard Positive(x: Quantity) {
+    ensure x >= 1 else reject(BAD_AMT)
+    ensure x <= 1000 else reject(CAP)
+  }
+
+  guard BoundedWallet(wid: UUID, amt: Quantity) uses Positive(amt) {
+    w = Db.get(Wallet, wid) else reject(NF)
+    ensure w.balance <= 1000000 else reject(CAP)
+  }
+
+  contract Credit(id: UUID, amount: Quantity) uses BoundedWallet(id, amount) {
+    guarantee: Atomic
+    onExecute {
+      w = Db.get(Wallet, id) else reject(NF)
+      ensure w.balance <= 1000000 else reject(CAP)
+      w.balance = w.balance + amount
+      Db.save(w)
+    }
+  }
+}
+"#;
+        let prog = parse_source(src).expect("parse");
+        let rep = verify_program_constructive(&prog);
+        assert!(rep.passed, "expected E3 pass, got {:?}", rep.diagnostics);
+        let cert = rep.proof_certificate.expect("certificate emitted");
+        let ir = crate::contract_ir::try_contract_ir(&prog).expect("desugar").expect("ir");
+        let chk = verify_proof_certificate(&cert, true, Some(&ir));
+        assert!(chk.ok, "certificate check failed: {}", chk.reason);
+    }
+
+    #[test]
+    fn r1a_default_principal_injects_caller_and_rejects_mixing() {
+        let src = r#"
+system AuthApp {
+  dof: 1
+  default principal Operator
+  error NF
+  error FORBIDDEN
+
+  principal Operator {
+    id: UUID
+    orgId: UUID
+  }
+  entity Vault {
+    id: UUID
+    orgId: UUID
+    balance: Quantity
+    invariant nonneg: balance >= 0
+  }
+  store Db: Relational<Vault>
+  policy tenant on Vault: actor.orgId == row.orgId
+
+  contract Credit(id: UUID, amount: Quantity) {
+    guarantee: Atomic
+    onExecute {
+      ensure amount >= 1 && amount <= 100 else reject("BAD")
+      v = Db.get(Vault, id) else reject(NF)
+      ensure v.orgId == caller.orgId else reject(FORBIDDEN)
+      ensure v.balance <= 10000 else reject("CAP")
+      v.balance = v.balance + amount
+      Db.save(v)
+    }
+  }
+}
+"#;
+        let prog = parse_source(src).expect("parse");
+        let rep = verify_program_constructive(&prog);
+        assert!(rep.passed, "expected E3 pass, got {:?}", rep.diagnostics);
+        let ir = crate::contract_ir::contract_ir(&prog).expect("ir");
+        let cert = rep.proof_certificate.expect("cert");
+        assert!(verify_proof_certificate(&cert, true, Some(&ir)).ok);
+
+        let mixed = src.replace(
+            "contract Credit(id: UUID, amount: Quantity)",
+            "contract Credit(op: Operator, id: UUID, amount: Quantity)",
+        );
+        let mrep = verify_program_constructive(&parse_source(&mixed).expect("parse mixed"));
+        assert!(mrep.halted && mrep.diagnostics.iter().any(|d| d.code == "LXR007"), "{:?}", mrep.diagnostics);
+    }
+
+    #[test]
+    fn r1a_cron_retry_policy_abstract_collapse_and_db_ops() {
+        let src = r#"
+system OpsApp {
+  dof: 1
+  retry_policy Fast { retries 3 timeout 5000 }
+  entity Job {
+    id: UUID
+    title: String
+    body: Text
+    attempts: Quantity
+    invariant nonneg: attempts >= 0
+  }
+  store Db: Relational<Job>
+  contract Sweep(limit: Quantity) {
+    guarantee: Atomic
+    onExecute {
+      ensure limit >= 1 else reject("BAD")
+      rows = Db.where(Job, r => contains(r.title, "a") && starts_with(r.body, "b"), limit: 10, include: [owner], order_by: [title desc])
+      cnt = Db.count(Job, r => r.attempts >= 0)
+      Db.delete(rows)
+    }
+  }
+  cron Nightly "0 3 * * *" {
+    invoke Sweep(limit: 10)
+  }
+  collapse Pool using Fast
+}
+"#;
+        let prog = parse_source(src).expect("parse");
+        assert_eq!(prog.systems[0].retry_policies.len(), 1);
+        assert_eq!(prog.systems[0].crons.len(), 1);
+        assert_eq!(prog.systems[0].collapses.len(), 1);
+        let body = &prog.systems[0].contracts[0].body;
+        assert!(matches!(body[1], crate::ast::Stmt::Where { limit: Some(10), .. }));
+        assert!(matches!(body[2], crate::ast::Stmt::Aggregate { .. }));
+        assert!(matches!(body[3], crate::ast::Stmt::Delete { .. }));
+
+        let bad_sched = src.replace("0 3 * * *", "not-a-cron");
+        let rep = verify_program_constructive(&parse_source(&bad_sched).expect("parse"));
+        assert!(rep.halted && rep.diagnostics.iter().any(|d| d.code == "LXR008"), "{:?}", rep.diagnostics);
+
+        let missing_tgt = src.replace("invoke Sweep(limit: 10)", "invoke Missing(limit: 10)");
+        let rep = verify_program_constructive(&parse_source(&missing_tgt).expect("parse"));
+        assert!(rep.halted && rep.diagnostics.iter().any(|d| d.code == "LXR002"), "{:?}", rep.diagnostics);
+
+        let arg_mismatch = src.replace("invoke Sweep(limit: 10)", "invoke Sweep(wrong: 10)");
+        let rep = verify_program_constructive(&parse_source(&arg_mismatch).expect("parse"));
+        assert!(rep.halted && rep.diagnostics.iter().any(|d| d.code == "LXR008"), "{:?}", rep.diagnostics);
+
+        let dup_rp = src.replace(
+            "retry_policy Fast { retries 3 timeout 5000 }",
+            "retry_policy Fast { retries 3 timeout 5000 }\n  retry_policy Fast { retries 1 timeout 1000 }",
+        );
+        let rep = verify_program_constructive(&parse_source(&dup_rp).expect("parse"));
+        assert!(rep.halted && rep.diagnostics.iter().any(|d| d.code == "LXR001"), "{:?}", rep.diagnostics);
+    }
+
+    #[test]
+    fn r1a_cron_rejects_principal_gated_target_and_guard_errors() {
+        let cron_auth = r#"
+system CronAuth {
+  principal Admin { id: UUID }
+  entity Item { id: UUID }
+  store Db: Relational<Item>
+  contract Wipe(a: Admin) { guarantee: Atomic onExecute { ensure true else reject("OK") } }
+  cron Bad "0 * * * *" { invoke Wipe(a: "x") }
+}
+"#;
+        let rep = verify_program_constructive(&parse_source(cron_auth).expect("parse"));
+        assert!(rep.halted && rep.diagnostics.iter().any(|d| d.code == "LXR008"), "{:?}", rep.diagnostics);
+
+        let cycle = r#"
+system Cyc {
+  guard A(x: Int) uses B(x) { ensure x >= 0 else reject("BAD") }
+  guard B(x: Int) uses A(x) { ensure x >= 0 else reject("BAD") }
+  contract Run(x: Int) uses A(x) { guarantee: Atomic onExecute { ensure true else reject("OK") } }
+}
+"#;
+        let rep = verify_program_constructive(&parse_source(cycle).expect("parse"));
+        assert!(rep.halted && rep.diagnostics.iter().any(|d| d.code == "LXR005"), "{:?}", rep.diagnostics);
+
+        let mut_guard = r#"
+system Mut {
+  entity Item { id: UUID n: Int }
+  store Db: Relational<Item>
+  guard Bad(id: UUID) {
+    it = Db.get(Item, id) else reject("NF")
+    Db.delete(it)
+  }
+  contract Run(id: UUID) uses Bad(id) { guarantee: Atomic onExecute { ensure true else reject("OK") } }
+}
+"#;
+        let rep = verify_program_constructive(&parse_source(mut_guard).expect("parse"));
+        assert!(rep.halted && rep.diagnostics.iter().any(|d| d.code == "LXR006"), "{:?}", rep.diagnostics);
+
+        let undef_err = r#"
+system ErrUndef {
+  contract Run(x: Int) { guarantee: Atomic onExecute { ensure x >= 0 else reject(MISSING_ERR) } }
+}
+"#;
+        let rep = verify_program_constructive(&parse_source(undef_err).expect("parse"));
+        assert!(rep.halted && rep.diagnostics.iter().any(|d| d.code == "LXR002"), "{:?}", rep.diagnostics);
+
+        let bad_args = r#"
+system BadArgs {
+  guard G(x: Int) { ensure x >= 0 else reject("BAD") }
+  contract Run(x: Int) uses G(x, x) { guarantee: Atomic onExecute { ensure true else reject("OK") } }
+}
+"#;
+        let rep = verify_program_constructive(&parse_source(bad_args).expect("parse"));
+        assert!(rep.halted && rep.diagnostics.iter().any(|d| d.code == "LXR005"), "{:?}", rep.diagnostics);
+    }
+
+    #[test]
+    fn r1a_abstract_contract_and_contract_modifiers_parse() {
+        let src = r#"
+system ModSys {
+  abstract contract Template(x: Int) {
+    requires x >= 0
+    ensures x >= 0
+  }
+  entity Item { id: UUID n: Int }
+  store Db: Relational<Item>
+  @override
+  @target(Postgres)
+  contract Run(x: Int) {
+    guarantee: Atomic
+    onExecute {
+      ensure x >= 0 else reject("NEG")
+    }
+  }
+}
+"#;
+        let prog = parse_source(src).expect("parse");
+        assert_eq!(prog.systems[0].abstract_contracts, vec!["Template".to_string()]);
+        assert_eq!(prog.systems[0].contracts[0].modifiers, vec!["@override".to_string(), "@target(Postgres)".to_string()]);
+        let summary = crate::summary::frontend_summary(&prog);
+        let summary_json = skylang_e3::json::to_canonical_json(&summary);
+        assert!(summary_json.contains(r#""abstract_contracts":["Template"]"#), "{summary_json}");
+        let rep = verify_program_constructive(&prog);
+        assert!(rep.halted && rep.diagnostics.iter().any(|d| d.code == "LXE303"));
     }
 }
 

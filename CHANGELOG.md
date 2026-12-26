@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Phase R1-A (`skylang-core` & `skylang-wasm`): Added zero-dependency Rust parsing, idempotent ergonomics desugaring (`src/ergonomics.rs`), multi-file merging, Contract IR (`skylang.contract_ir.v1.5`) parity, and constructive E3 verification for v1.7/v1.8 Loom constructs (`error`, composable hygienic `guard`/`uses`, `default principal` + implicit `caller`, `retry_policy`, `cron`, `abstract contract`, `collapse`, contract modifiers, `Text`, `Db.delete`, `Db.where`, `Db.count`/`sum`/`min`/`max`/`group`, nested generic types, and `/* ... */` block comments). Also aligned `skylang verify-cert --source` and `tooling/contract_ir_parity.py` to run `desugar_ergonomics` before emitting Contract IR.
+
 ### Changed
 
 - Formally archived the legacy Plane A bare-metal host-retirement goal (`Loom -> Forge -> Clay Y0 -> ELF`, sealed at `W landed`) as historical research and adopted the Rust static-binary Python toolchain retirement roadmap (`R1` to `R4`) in [`docs/ADR_RUST_TOOLCHAIN_AND_Y0_ARCHIVE.md`](docs/ADR_RUST_TOOLCHAIN_AND_Y0_ARCHIVE.md), updating `docs/ROADMAP.md`, `docs/ARCHITECTURE_SPECIFICATION.md`, `docs/SKYLANG_STACK_IDENTITY.md`, `docs/FULL_ROADMAP_TO_HOST_RETIREMENT.md`, `README.md`, and `AGENTS.md`.

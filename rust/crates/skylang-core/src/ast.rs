@@ -30,6 +30,8 @@ pub struct Program {
     /// Declarations the native subset recognised as present but does not model.
     /// The constructive prover refuses to pass a program with any of these (`LXE303`).
     pub unsupported: Vec<Unsupported>,
+    /// True once `ergonomics::desugar_ergonomics` has run on this program.
+    pub ergonomics_desugared: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -64,6 +66,60 @@ pub struct System {
     pub forges: Vec<(String, String, Span)>,
     /// `fn` signatures declared in `forge` / `fabric` blocks, named `Module.fn`.
     pub functions: Vec<FnSig>,
+    pub errors: Vec<ErrorDecl>,
+    pub guards: Vec<GuardDecl>,
+    pub caller_principal: Option<String>,
+    pub retry_policies: Vec<RetryPolicyDecl>,
+    pub crons: Vec<CronDecl>,
+    pub abstract_contracts: Vec<String>,
+    pub collapses: Vec<(String, String, Span)>,
+    pub span: Span,
+}
+
+/// Solidity-style typed error declaration (`error Name [= "CODE"]`).
+#[derive(Debug, Clone)]
+pub struct ErrorDecl {
+    pub name: String,
+    pub code: String,
+    pub span: Span,
+}
+
+/// Guard invocation in a `uses G(...)` clause.
+#[derive(Debug, Clone)]
+pub struct GuardCall {
+    pub name: String,
+    pub positional_args: Vec<Expr>,
+    pub named_args: Vec<(String, Expr)>,
+    pub span: Span,
+}
+
+/// Reusable, hygienic precondition block (`guard Name(params) [uses ...] { ... }`).
+#[derive(Debug, Clone)]
+pub struct GuardDecl {
+    pub name: String,
+    pub params: Vec<Param>,
+    pub guards: Vec<GuardCall>,
+    pub body: Vec<Stmt>,
+    pub span: Span,
+}
+
+/// Named workflow call retry/timeout policy (`retry_policy Name { retries N timeout M }`).
+#[derive(Debug, Clone)]
+pub struct RetryPolicyDecl {
+    pub name: String,
+    pub retries: Option<i64>,
+    pub timeout_ms: Option<i64>,
+    pub span: Span,
+}
+
+/// Scheduled trigger declaration (`cron Name "0 * * * *" { invoke|workflow Target(...) }`).
+#[derive(Debug, Clone)]
+pub struct CronDecl {
+    pub name: String,
+    pub schedule: String,
+    pub action_kind: String,
+    pub target: String,
+    pub args: Vec<(String, Expr)>,
     pub span: Span,
 }
 
@@ -217,7 +273,9 @@ pub struct Param {
 #[derive(Debug, Clone)]
 pub struct Contract {
     pub name: String,
+    pub modifiers: Vec<String>,
     pub params: Vec<Param>,
+    pub guards: Vec<GuardCall>,
     pub guarantees: Vec<String>,
     pub outcomes: Vec<String>,
     pub ensures: Vec<Expr>,
@@ -232,12 +290,14 @@ pub enum Stmt {
         entity: String,
         key: Expr,
         reject: Option<String>,
+        reject_is_ident: bool,
         span: Span,
     },
     Ensure {
         condition: Expr,
         source: String,
         reject: Option<String>,
+        reject_is_ident: bool,
         span: Span,
     },
     Let {
@@ -289,6 +349,31 @@ pub enum Stmt {
         bindings: Vec<String>,
         span: Span,
     },
+    Delete {
+        store: String,
+        targets: Vec<Expr>,
+        span: Span,
+    },
+    Where {
+        binding: String,
+        store: String,
+        entity: String,
+        row_var: String,
+        predicate: Expr,
+        limit: Option<i128>,
+        includes: Vec<String>,
+        order_by: Vec<(String, String)>,
+        span: Span,
+    },
+    Aggregate {
+        binding: String,
+        store: String,
+        method: String,
+        entity: String,
+        row_var: String,
+        predicate: Expr,
+        span: Span,
+    },
     Return {
         value: Expr,
         span: Span,
@@ -307,7 +392,11 @@ pub(crate) const INVALID_SAVE_ARGUMENTS: &str = "save arguments must be binding 
 impl Stmt {
     pub fn written_binding(&self) -> Option<&str> {
         match self {
-            Self::Lookup { binding, .. } | Self::Let { binding, .. } | Self::Construct { binding, .. } => Some(binding),
+            Self::Lookup { binding, .. }
+            | Self::Let { binding, .. }
+            | Self::Construct { binding, .. }
+            | Self::Where { binding, .. }
+            | Self::Aggregate { binding, .. } => Some(binding),
             Self::Assign { target, .. } => match target {
                 Expr::Name(name) => Some(name),
                 Expr::Field(row, _) => match row.as_ref() {

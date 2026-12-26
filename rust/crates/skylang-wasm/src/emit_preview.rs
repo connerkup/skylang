@@ -33,7 +33,7 @@ fn parse_enum_preview(t: &str) -> Option<Vec<String>> {
 fn ts_type(t: &str) -> &'static str {
     let base = t.split(['<', '(']).next().unwrap_or(t).trim();
     match base {
-        "UUID" | "String" | "Timestamp" => "string",
+        "UUID" | "String" | "Text" | "Timestamp" => "string",
         "Quantity" | "Int" | "Integer" | "Currency" | "Money" => "number",
         "Boolean" | "Bool" => "boolean",
         _ => "unknown",

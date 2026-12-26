@@ -379,12 +379,14 @@ def _find_native_binary(name: str) -> Path | None:
 
 def _source_contract_ir(target: Path) -> dict | None:
     from skylang.loom.ir.contract_ir import contract_ir
+    from skylang.loom.semantics.ergonomics import desugar_ergonomics
     from skylang.project import load_project
 
     try:
         prog = load_project(target).program
     except Exception:
         prog = parse_file(target)
+    desugar_ergonomics(prog)
     return contract_ir(prog)
 
 

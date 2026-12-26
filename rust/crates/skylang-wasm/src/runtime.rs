@@ -884,7 +884,7 @@ fn seed_default_val(
     );
     match head {
         "UUID" => Val::Str(format!("{}-{}-{}", ent_name.to_lowercase(), fname, row_idx + 1)),
-        "String" => Val::Str(format!("{fname}-{}", row_idx + 1)),
+        "String" | "Text" => Val::Str(format!("{fname}-{}", row_idx + 1)),
         "Boolean" | "Bool" => Val::Bool(false),
         "Optional" => Val::Null,
         "Timestamp" => Val::Int(1_700_000_000_000),
@@ -1168,7 +1168,7 @@ impl<'a> ExecEnv<'a> {
                 ));
             }
             match stmt {
-                Stmt::Lookup { binding, entity, key, reject, span } => {
+                Stmt::Lookup { binding, entity, key, reject, span, .. } => {
                     let kv = eval_expr(key, &self.vars, self.ctx, false, &mut self.step_ctr)?;
                     let Some(rows) = self.tx_state.get(entity) else {
                         let code = reject.clone().unwrap_or_else(|| "NOT_FOUND".to_string());
@@ -1209,7 +1209,7 @@ impl<'a> ExecEnv<'a> {
                         }
                     }
                 }
-                Stmt::Ensure { condition, source, reject, span } => {
+                Stmt::Ensure { condition, source, reject, span, .. } => {
                     let ok = eval_expr(condition, &self.vars, self.ctx, false, &mut self.step_ctr)?;
                     if ok == Val::Bool(true) {
                         self.log(span.line, "require", source, "guard satisfied".to_string(), "ok");
@@ -1327,6 +1327,10 @@ impl<'a> ExecEnv<'a> {
                 Stmt::Emit { stream, span, .. } => {
                     self.log(span.line, "unsupported", &format!("{stream}.emit"), "stream emit outside browser runtime subset".to_string(), "error");
                     return Err(RtErr::new("unsupported", format!("Stream emit `{stream}.emit` is outside the browser live runtime subset")));
+                }
+                Stmt::Delete { span, .. } | Stmt::Where { span, .. } | Stmt::Aggregate { span, .. } => {
+                    self.log(span.line, "unsupported", "db", "statement outside browser runtime subset".to_string(), "error");
+                    return Err(RtErr::new("unsupported", "Db.delete/where/aggregate is outside the browser live runtime subset"));
                 }
                 Stmt::Save { bindings, span } => {
                     let dirty;
@@ -1721,7 +1725,7 @@ pub fn execute_to_json(req_json: &str) -> String {
         .cloned()
         .unwrap_or_else(|| JsonValue::Object(BTreeMap::new()));
 
-    let prog = if req.get("files").is_some() {
+    let mut prog = if req.get("files").is_some() {
         match crate::load_project_from_json_value(&req) {
             Ok(loaded) => loaded.program,
             Err(e) => {
@@ -1748,6 +1752,16 @@ pub fn execute_to_json(req_json: &str) -> String {
         }
     };
     let verified = verify_program_constructive(&prog).passed;
+    if skylang_core::ergonomics::needs_ergonomics_desugar(&prog) {
+        if let Err(e) = skylang_core::ergonomics::desugar_ergonomics(&mut prog) {
+            return rollback_json(
+                false,
+                RtErr::new("ergonomics_error", format!("{}: {} (Ln {})", e.code, e.message, e.span.line)),
+                orig_state_raw,
+                Vec::new(),
+            );
+        }
+    }
     if !allow_unverified && !verified {
         return rollback_json(
             false,
