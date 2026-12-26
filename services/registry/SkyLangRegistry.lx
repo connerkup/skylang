@@ -1,0 +1,130 @@
+system SkyLangRegistry {
+  principal Publisher {
+    id: UUID
+    orgId: UUID
+    role: Enum(Member, Admin)
+  }
+  entity PackageRelease {
+    id: UUID
+    orgId: UUID
+    name: String
+    version: String
+    downloads: Quantity
+    status: Enum(Draft, Verified, Published, Yanked)
+    transitions status {
+      Draft -> Verified | Yanked
+      Verified -> Published | Yanked
+      Published -> Yanked
+    }
+    invariant nonneg_downloads: downloads >= 0
+  }
+  entity CertAttestation {
+    id: UUID
+    orgId: UUID
+    releaseId: UUID
+    obligationsCount: Quantity
+    status: Enum(Recorded, Revoked)
+    transitions status {
+      Recorded -> Revoked
+    }
+    invariant nonneg_obs: obligationsCount >= 0
+  }
+  entity PlaygroundSnippet {
+    id: UUID
+    orgId: UUID
+    title: String
+    sourceHash: String
+    views: Quantity
+    invariant nonneg_views: views >= 0
+  }
+  store Db: Relational<PackageRelease>
+  store AttestDb: Relational<CertAttestation>
+  store SnippetDb: Relational<PlaygroundSnippet>
+  stream RegistryEvents: Event<String>
+  policy release_tenant on update PackageRelease: actor.orgId == row.orgId || actor.role == Admin
+  policy attest_tenant on update CertAttestation: actor.orgId == row.orgId || actor.role == Admin
+
+  contract CreateRelease(actor: Publisher, id: UUID, orgId: UUID, name: String, version: String) {
+    guarantee: Atomic
+    onExecute {
+      ensure actor.orgId == orgId || actor.role == Admin else reject("FORBIDDEN")
+      r = PackageRelease(id: id, orgId: orgId, name: name, version: version, downloads: 0, status: Draft)
+      Db.save(r)
+    }
+  }
+  contract VerifyRelease(actor: Publisher, id: UUID) {
+    guarantee: Atomic
+    onExecute {
+      r = Db.get(PackageRelease, id) else reject("RELEASE_NOT_FOUND")
+      r.status = Verified
+      Db.save(r)
+    }
+  }
+  contract PublishRelease(actor: Publisher, id: UUID) {
+    guarantee: Atomic, ExactlyOnce
+    idempotency: id
+    onExecute {
+      r = Db.get(PackageRelease, id) else reject("RELEASE_NOT_FOUND")
+      r.status = Published
+      Db.save(r)
+      RegistryEvents.emit("release.published")
+    }
+  }
+  contract YankRelease(actor: Publisher, id: UUID) {
+    guarantee: Atomic
+    onExecute {
+      r = Db.get(PackageRelease, id) else reject("RELEASE_NOT_FOUND")
+      r.status = Yanked
+      Db.save(r)
+    }
+  }
+  contract RecordAttestation(actor: Publisher, id: UUID, orgId: UUID, releaseId: UUID, obligationsCount: Quantity) {
+    guarantee: Atomic
+    onExecute {
+      ensure actor.orgId == orgId || actor.role == Admin else reject("FORBIDDEN")
+      ensure obligationsCount >= 1 && obligationsCount <= 100000 else reject("ZERO_OBLIGATIONS")
+      a = CertAttestation(id: id, orgId: orgId, releaseId: releaseId, obligationsCount: obligationsCount, status: Recorded)
+      AttestDb.save(a)
+    }
+  }
+  contract RecordDownload(actor: Publisher, id: UUID) {
+    guarantee: Atomic
+    onExecute {
+      r = Db.get(PackageRelease, id) else reject("RELEASE_NOT_FOUND")
+      ensure r.downloads <= 100000000 else reject("DOWNLOAD_CAP")
+      r.downloads = r.downloads + 1
+      Db.save(r)
+    }
+  }
+  contract CreateSnippet(actor: Publisher, id: UUID, orgId: UUID, title: String, sourceHash: String) {
+    guarantee: Atomic
+    onExecute {
+      ensure actor.orgId == orgId || actor.role == Admin else reject("FORBIDDEN")
+      s = PlaygroundSnippet(id: id, orgId: orgId, title: title, sourceHash: sourceHash, views: 0)
+      SnippetDb.save(s)
+    }
+  }
+
+  query ListOrgReleases(orgId: UUID) -> Page<PackageRelease, 2> {
+    rows = Db.where(PackageRelease, r => r.orgId == orgId)
+    return rows
+  }
+  query CountOrgReleases(orgId: UUID) -> Quantity {
+    n = Db.count(PackageRelease, r => r.orgId == orgId)
+    return n
+  }
+  query TotalOrgDownloads(orgId: UUID) -> Quantity {
+    d = Db.sum(PackageRelease, r => r.downloads, r => r.orgId == orgId)
+    return d
+  }
+  query ListSnippets(orgId: UUID) -> Page<PlaygroundSnippet, 10> {
+    rows = SnippetDb.where(PlaygroundSnippet, s => s.orgId == orgId)
+    return rows
+  }
+
+  workflow VerifyAndPublish(actor: Publisher, releaseId: UUID, attestId: UUID, orgId: UUID, obligationsCount: Quantity) {
+    verify_step: invoke VerifyRelease(id: releaseId) compensate YankRelease(id: releaseId)
+    attest_step: invoke RecordAttestation(id: attestId, orgId: orgId, releaseId: releaseId, obligationsCount: obligationsCount)
+    publish_step: invoke PublishRelease(id: releaseId)
+  }
+}

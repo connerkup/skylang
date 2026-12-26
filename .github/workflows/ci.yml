@@ -59,7 +59,7 @@ jobs:
           npm --prefix academy ci
           npm --prefix academy run typecheck
           npm --prefix academy run build
-          pytest -v tests/test_v11_rust_e3_verifier.py tests/test_v11_rust_native_core.py tests/test_v12_wasm_browser_compiler.py tests/test_v12_academy_curriculum.py tests/test_v13_frontend_parity.py tests/test_v13_proof_parity.py tests/test_e3_contract_ir_parity.py tests/test_e3_v2_source_binding.py tests/test_loom_v14_invariants.py tests/test_v14_interactive_demo.py tests/test_r1_rust_ergonomics_parity.py tests/test_r1_rust_full_ast_parity.py tests/test_r1_rust_complete_corpus_parity.py tests/test_r2a_rust_sql_openapi_parity.py tests/test_r2b_rust_screens_migrate_parity.py tests/test_r2c1_rust_ts_routers_parity.py tests/test_r2c2_rust_build_bundle_parity.py tests/test_r3_rust_z3_smt_bridge.py tests/test_r4_rust_skylang_cli_and_mcp.py tests/test_r5_rust_brownfield_import.py tests/test_r6_rust_axum_target.py tests/test_r7_go_pgx_target.py tests/test_r8_rust_tooling_and_z3_parity.py tests/test_r9_rust_studio_and_dogfood.py
+          pytest -v tests/test_v11_rust_e3_verifier.py tests/test_v11_rust_native_core.py tests/test_v12_wasm_browser_compiler.py tests/test_v12_academy_curriculum.py tests/test_v13_frontend_parity.py tests/test_v13_proof_parity.py tests/test_e3_contract_ir_parity.py tests/test_e3_v2_source_binding.py tests/test_loom_v14_invariants.py tests/test_v14_interactive_demo.py tests/test_r1_rust_ergonomics_parity.py tests/test_r1_rust_full_ast_parity.py tests/test_r1_rust_complete_corpus_parity.py tests/test_r2a_rust_sql_openapi_parity.py tests/test_r2b_rust_screens_migrate_parity.py tests/test_r2c1_rust_ts_routers_parity.py tests/test_r2c2_rust_build_bundle_parity.py tests/test_r3_rust_z3_smt_bridge.py tests/test_r4_rust_skylang_cli_and_mcp.py tests/test_r5_rust_brownfield_import.py tests/test_r6_rust_axum_target.py tests/test_r7_go_pgx_target.py tests/test_r8_rust_tooling_and_z3_parity.py tests/test_r9_rust_studio_and_dogfood.py tests/test_r10_skylang_registry_dogfood.py
 
   zero-python-clean-machine:
     name: Zero-Python Static Binary Clean-Machine Test
@@ -381,6 +381,7 @@ jobs:
           pytest -v tests/test_postgres_integration.py tests/test_postgres_laser_forge.py tests/test_postgres_grid_control_tower.py tests/test_postgres_build.py tests/test_postgres_query_joins.py tests/test_postgres_query_pagination.py tests/test_postgres_query_aggregates.py tests/test_v08_durable_workflows.py tests/test_workflow_fabric_calls.py tests/test_v10_scalable_runtime.py tests/test_emitter_security_and_idempotency.py
           pytest -v tests/test_r6_rust_axum_target.py
           pytest -v tests/test_r7_go_pgx_target.py
+          pytest -v tests/test_r10_skylang_registry_dogfood.py
 
       - name: Verify Stage 0 and zero-spend Stage 1 trials on PostgreSQL 16
         env:
