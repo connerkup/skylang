@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Phase R1-B (`skylang-core`): Replaced skip stubs with full structured ASTs and parsers for `query`, `workflow`, and `screen` (including `Page<E, N>`, `Db.sum`/`min`/`max`/`group` metadata, multi-line workflow clauses, `if/else`, `on outcome`, `retry_policy` expansion, `when` nested/multi-arm merging, exhaustive `on reject Target.Case`, `mirrors`, `scope`, `scoped state`, `collection`, `route`, and `send` vs `send =`). Extended `ergonomics.rs` (`LXU101`/`LXU103`/`LXU109`/`LXU110`, `query` guards/caller, `workflow` retry_policy/caller propagation) and `cron` workflow validation (`LXR002`/`LXR008`), added `skylang-native parse --detail [--desugar]`, and added `tests/test_r1_rust_full_ast_parity.py`.
 - Phase R1-A (`skylang-core` & `skylang-wasm`): Added zero-dependency Rust parsing, idempotent ergonomics desugaring (`src/ergonomics.rs`), multi-file merging, Contract IR (`skylang.contract_ir.v1.5`) parity, and constructive E3 verification for v1.7/v1.8 Loom constructs (`error`, composable hygienic `guard`/`uses`, `default principal` + implicit `caller`, `retry_policy`, `cron`, `abstract contract`, `collapse`, contract modifiers, `Text`, `Db.delete`, `Db.where`, `Db.count`/`sum`/`min`/`max`/`group`, nested generic types, and `/* ... */` block comments). Also aligned `skylang verify-cert --source` and `tooling/contract_ir_parity.py` to run `desugar_ergonomics` before emitting Contract IR.
 
 ### Changed

@@ -1,10 +1,12 @@
 //! Zero-dependency Loom parser supporting both brace (`{ }`) and Pythonic indentation (`:`) syntax.
 
 use crate::ast::{
-    Contract, CronDecl, Entity, ErrorDecl, Expr, Field, GuardCall, GuardDecl, Invariant, Param,
-    Principal, Program, RetryPolicyDecl, Span, Stmt, Store, Stream, Stitch, Seam, System,
-    Unsupported, Adt, Def, FnSig, Policy, Record, Refinement, Relation, StateTransitions,
-    INVALID_SAVE_ARGUMENTS,
+    Adt, Contract, CronDecl, Def, Entity, ErrorDecl, Expr, Field, FnSig, GuardCall, GuardDecl,
+    Invariant, OutcomeRoute, Param, Policy, Principal, Program, QueryDecl, Record, Refinement,
+    Relation, RetryPolicyDecl, ScreenCollection, ScreenDecl, ScreenHandler, ScreenRejectCase,
+    ScreenRoute, ScreenScope, ScreenStmt, ScreenValue, ScreenWhenBlock, ScreenWhenItem, Seam,
+    Span, StateTransitions, Stmt, Store, Stitch, Stream, System, Unsupported, WorkflowDecl,
+    WorkflowStep, INVALID_SAVE_ARGUMENTS,
 };
 
 #[derive(Debug, Clone)]
@@ -854,6 +856,7 @@ impl Cursor {
             principals: Vec::new(),
             contracts: Vec::new(),
             workflows: Vec::new(),
+            screens: Vec::new(),
             views: Vec::new(),
             fabrics: Vec::new(),
             forges: Vec::new(),
@@ -907,13 +910,7 @@ impl Cursor {
             } else if self.at_ident("def") {
                 sys.defs.push(self.parse_def()?);
             } else if self.at_ident("query") {
-                // The balanced skip accepts Page<E, N>, Db.where, and aggregate queries.
-                // Query verification, including read policies, is Python-only.
-                let tok = self.next();
-                let (qname, _) = self.expect_ident()?;
-                self.push_unverified(format!("query `{qname}`"), &tok);
-                sys.queries.push(qname);
-                self.skip_block_or_line()?;
+                sys.queries.push(self.parse_query()?);
             } else if self.at_ident("principal") {
                 sys.principals.push(self.parse_principal()?);
             } else if self.at_ident("store") {
@@ -923,7 +920,7 @@ impl Cursor {
             } else if self.at_ident("stitch") {
                 sys.stitches.push(self.parse_stitch()?);
             } else if self.at_ident("screen") {
-                self.parse_screen()?;
+                sys.screens.push(self.parse_screen()?);
             } else if self.at_ident("seam") {
                 let sm = self.parse_seam()?;
                 self.unsupported.push(Unsupported {
@@ -1027,11 +1024,8 @@ impl Cursor {
                 }
             } else if self.at_ident("contract") {
                 sys.contracts.push(self.parse_contract()?);
-            } else if self.eat_ident("workflow") {
-                if let Ok((wname, _)) = self.expect_ident() {
-                    sys.workflows.push(wname);
-                }
-                self.skip_block_or_line()?;
+            } else if self.at_ident("workflow") {
+                sys.workflows.push(self.parse_workflow()?);
             } else if self.eat_ident("view") || self.eat_ident("surface") {
                 if let Ok((vname, _)) = self.expect_ident() {
                     sys.views.push(vname);
@@ -1809,7 +1803,6 @@ impl Cursor {
                     });
                 }
             }
-            self.skip_line();
         }
         self.eat_block_end(brace)?;
         Ok(RetryPolicyDecl {
@@ -1818,6 +1811,324 @@ impl Cursor {
             timeout_ms,
             span: Self::tok_span(&tok, 12),
         })
+    }
+
+    fn parse_named_args(&mut self) -> Result<Vec<(String, Expr)>, ParseError> {
+        self.expect_sym("(")?;
+        let mut args = Vec::new();
+        while !self.at_sym(")") && !matches!(self.peek().kind, TokKind::Eof) {
+            let (aname, _) = self.expect_ident()?;
+            self.expect_sym(":")?;
+            let val = self.parse_expr()?;
+            args.push((aname, val));
+            if !self.eat_sym(",") {
+                break;
+            }
+        }
+        self.expect_sym(")")?;
+        Ok(args)
+    }
+
+    fn parse_query(&mut self) -> Result<QueryDecl, ParseError> {
+        let tok = self.next(); // 'query'
+        let (name, _) = self.expect_ident()?;
+        let params = self.parse_param_list()?;
+        self.expect_sym("->")?;
+        let return_type = self.parse_type_name()?;
+        let guards = self.parse_optional_guard_uses()?;
+        let mut ensures = Vec::new();
+        loop {
+            self.skip_newlines();
+            if self.eat_ident("ensures") {
+                ensures.push(self.parse_expr()?);
+            } else {
+                break;
+            }
+        }
+        let brace = if self.at_sym("{") || self.at_sym(":") {
+            self.parse_block_start()?
+        } else {
+            let t = self.peek();
+            return Err(ParseError {
+                code: "LXP001".to_string(),
+                message: format!("expected '{{' or ':' in query `{name}`, got {:?}", t.kind),
+                line: t.line,
+                col: t.col,
+            });
+        };
+        let mut body = Vec::new();
+        while !self.at_block_end(brace) {
+            self.skip_newlines();
+            if self.at_block_end(brace) {
+                break;
+            }
+            if body.is_empty() && self.eat_ident("ensures") {
+                ensures.push(self.parse_expr()?);
+                self.skip_line();
+            } else {
+                body.push(self.parse_stmt()?);
+            }
+        }
+        self.eat_block_end(brace)?;
+        self.push_unverified(format!("query `{name}`"), &tok);
+        Ok(QueryDecl {
+            name,
+            params,
+            return_type,
+            guards,
+            ensures,
+            body,
+            span: Self::tok_span(&tok, 5),
+        })
+    }
+
+    fn workflow_integer(&mut self, what: &str) -> Result<i64, ParseError> {
+        let vt = self.next();
+        match vt.kind {
+            TokKind::Int(v) if (0..=2_147_483_647).contains(&v) => Ok(v as i64),
+            _ => Err(ParseError {
+                code: "LXP001".to_string(),
+                message: format!("workflow {what} must be a non-negative 32-bit integer"),
+                line: vt.line,
+                col: vt.col,
+            }),
+        }
+    }
+
+    fn peek_workflow_clause(&self) -> Option<(usize, usize)> {
+        let mut idx = self.pos;
+        let mut indents = 0usize;
+        while let Some(tok) = self.toks.get(idx) {
+            match &tok.kind {
+                TokKind::Newline => idx += 1,
+                TokKind::Indent => {
+                    idx += 1;
+                    indents += 1;
+                }
+                _ => break,
+            }
+        }
+        let is_clause = match self.toks.get(idx).map(|t| &t.kind) {
+            Some(TokKind::Ident(s)) => {
+                matches!(s.as_str(), "compensate" | "policy" | "retries" | "timeout")
+                    || (s == "on"
+                        && matches!(self.toks.get(idx + 1).map(|t| &t.kind), Some(TokKind::Ident(n)) if n == "outcome"))
+            }
+            Some(TokKind::Sym(s)) => s == "->",
+            _ => false,
+        };
+        if is_clause {
+            Some((idx, indents))
+        } else {
+            None
+        }
+    }
+
+    fn parse_workflow(&mut self) -> Result<WorkflowDecl, ParseError> {
+        let tok = self.next(); // 'workflow'
+        let (name, _) = self.expect_ident()?;
+        let params = self.parse_param_list()?;
+        let brace = self.parse_block_start()?;
+        let mut steps = Vec::new();
+        while !self.at_block_end(brace) {
+            self.skip_newlines();
+            if self.at_block_end(brace) {
+                break;
+            }
+            steps.push(self.parse_workflow_step()?);
+        }
+        self.eat_block_end(brace)?;
+        Ok(WorkflowDecl {
+            name,
+            params,
+            steps,
+            span: Self::tok_span(&tok, 8),
+        })
+    }
+
+    fn parse_workflow_if_tail(&mut self, span: Span) -> Result<WorkflowStep, ParseError> {
+        let condition = self.parse_expr()?;
+        let brace = self.parse_block_start()?;
+        let mut then_steps = Vec::new();
+        while !self.at_block_end(brace) {
+            self.skip_newlines();
+            if self.at_block_end(brace) {
+                break;
+            }
+            then_steps.push(self.parse_workflow_step()?);
+        }
+        self.eat_block_end(brace)?;
+        self.skip_newlines();
+        let mut else_steps = Vec::new();
+        if self.eat_ident("elif") {
+            let etok = self.peek().clone();
+            else_steps.push(self.parse_workflow_if_tail(Self::tok_span(&etok, 4))?);
+        } else if self.eat_ident("else") {
+            if self.eat_ident("if") {
+                let etok = self.peek().clone();
+                else_steps.push(self.parse_workflow_if_tail(Self::tok_span(&etok, 2))?);
+            } else {
+                let ebrace = self.parse_block_start()?;
+                while !self.at_block_end(ebrace) {
+                    self.skip_newlines();
+                    if self.at_block_end(ebrace) {
+                        break;
+                    }
+                    else_steps.push(self.parse_workflow_step()?);
+                }
+                self.eat_block_end(ebrace)?;
+            }
+        }
+        Ok(WorkflowStep::If {
+            condition,
+            then_steps,
+            else_steps,
+            span,
+        })
+    }
+
+    fn parse_workflow_step(&mut self) -> Result<WorkflowStep, ParseError> {
+        if self.at_ident("if") {
+            let tok = self.next();
+            return self.parse_workflow_if_tail(Self::tok_span(&tok, 2));
+        }
+        let (step_name, step_span) = self.expect_ident()?;
+        self.expect_sym(":")?;
+        let (kind, kspan) = self.expect_ident()?;
+        match kind.as_str() {
+            "invoke" => {
+                let (contract, _) = self.expect_ident()?;
+                let args = self.parse_named_args()?;
+                let mut compensate_contract = None;
+                let mut compensate_args = Vec::new();
+                let mut outcome_routes = Vec::new();
+                let mut extra_indents = 0usize;
+                while let Some((next_pos, crossed)) = self.peek_workflow_clause() {
+                    let saved = self.pos;
+                    self.pos = next_pos;
+                    if self.eat_ident("compensate") {
+                        extra_indents += crossed;
+                        let (cc, _) = self.expect_ident()?;
+                        let ca = self.parse_named_args()?;
+                        compensate_contract = Some(cc);
+                        compensate_args = ca;
+                    } else if self.eat_ident("on") && self.eat_ident("outcome") {
+                        extra_indents += crossed;
+                        let obrace = self.parse_block_start()?;
+                        while !self.at_block_end(obrace) {
+                            self.skip_newlines();
+                            if self.at_block_end(obrace) {
+                                break;
+                            }
+                            let (outcome, ospan) = self.expect_ident()?;
+                            self.expect_sym("=>")?;
+                            if !self.eat_ident("invoke") {
+                                let t = self.peek();
+                                return Err(ParseError {
+                                    code: "LXP001".to_string(),
+                                    message: format!("expected `invoke` in outcome route `{outcome}`, got {:?}", t.kind),
+                                    line: t.line,
+                                    col: t.col,
+                                });
+                            }
+                            let (rc, _) = self.expect_ident()?;
+                            let ra = self.parse_named_args()?;
+                            outcome_routes.push(OutcomeRoute {
+                                outcome,
+                                contract: rc,
+                                args: ra,
+                                span: ospan,
+                            });
+                        }
+                        self.eat_block_end(obrace)?;
+                    } else {
+                        self.pos = saved;
+                        break;
+                    }
+                }
+                self.skip_newlines();
+                while extra_indents > 0 && matches!(self.peek().kind, TokKind::Dedent) {
+                    self.next();
+                    extra_indents -= 1;
+                }
+                Ok(WorkflowStep::Invoke {
+                    name: step_name,
+                    contract,
+                    args,
+                    compensate_contract,
+                    compensate_args,
+                    outcome_routes,
+                    span: step_span,
+                })
+            }
+            "call" => {
+                let (mut function, _) = self.expect_ident()?;
+                if self.eat_sym(".") {
+                    let (fn_name, _) = self.expect_ident()?;
+                    function = format!("{function}.{fn_name}");
+                }
+                let args = self.parse_named_args()?;
+                let mut result = None;
+                let mut policy = None;
+                let mut retries = 0i64;
+                let mut retries_explicit = false;
+                let mut timeout_ms = None;
+                let mut compensate_contract = None;
+                let mut compensate_args = Vec::new();
+                let mut extra_indents = 0usize;
+                while let Some((next_pos, crossed)) = self.peek_workflow_clause() {
+                    let saved = self.pos;
+                    self.pos = next_pos;
+                    if self.eat_sym("->") {
+                        extra_indents += crossed;
+                        result = Some(self.expect_ident()?.0);
+                    } else if self.eat_ident("policy") {
+                        extra_indents += crossed;
+                        policy = Some(self.expect_ident()?.0);
+                    } else if self.eat_ident("retries") {
+                        extra_indents += crossed;
+                        retries = self.workflow_integer("retries")?;
+                        retries_explicit = true;
+                    } else if self.eat_ident("timeout") {
+                        extra_indents += crossed;
+                        timeout_ms = Some(self.workflow_integer("timeout")?);
+                    } else if self.eat_ident("compensate") {
+                        extra_indents += crossed;
+                        let (cc, _) = self.expect_ident()?;
+                        let ca = self.parse_named_args()?;
+                        compensate_contract = Some(cc);
+                        compensate_args = ca;
+                    } else {
+                        self.pos = saved;
+                        break;
+                    }
+                }
+                self.skip_newlines();
+                while extra_indents > 0 && matches!(self.peek().kind, TokKind::Dedent) {
+                    self.next();
+                    extra_indents -= 1;
+                }
+                Ok(WorkflowStep::Call {
+                    name: step_name,
+                    function,
+                    args,
+                    result,
+                    policy,
+                    retries,
+                    retries_explicit,
+                    timeout_ms,
+                    compensate_contract,
+                    compensate_args,
+                    span: step_span,
+                })
+            }
+            other => Err(ParseError {
+                code: "LXP001".to_string(),
+                message: format!("expected `invoke` or `call` in workflow step `{step_name}`, got `{other}`"),
+                line: kspan.line,
+                col: kspan.col,
+            }),
+        }
     }
 
     fn parse_cron(&mut self) -> Result<CronDecl, ParseError> {
@@ -2149,7 +2460,253 @@ impl Cursor {
         })
     }
 
-    fn parse_screen(&mut self) -> Result<(), ParseError> {
+    fn parse_screen_ident_params(&mut self) -> Result<Vec<String>, ParseError> {
+        self.expect_sym("(")?;
+        let mut params = Vec::new();
+        while !self.at_sym(")") && !matches!(self.peek().kind, TokKind::Eof) {
+            params.push(self.expect_ident()?.0);
+            if !self.eat_sym(",") {
+                break;
+            }
+        }
+        self.expect_sym(")")?;
+        Ok(params)
+    }
+
+    fn parse_screen_block(&mut self) -> Result<Vec<ScreenStmt>, ParseError> {
+        let brace = self.parse_block_start()?;
+        let mut body = Vec::new();
+        while !self.at_block_end(brace) {
+            self.skip_newlines();
+            if self.at_block_end(brace) {
+                break;
+            }
+            body.push(self.parse_screen_stmt()?);
+        }
+        self.eat_block_end(brace)?;
+        Ok(body)
+    }
+
+    fn parse_screen_if_tail(&mut self, span: Span) -> Result<ScreenStmt, ParseError> {
+        let condition = self.parse_expr()?;
+        let then_body = self.parse_screen_block()?;
+        self.skip_newlines();
+        let mut else_body = Vec::new();
+        if self.eat_ident("elif") {
+            let etok = self.peek().clone();
+            else_body.push(self.parse_screen_if_tail(Self::tok_span(&etok, 4))?);
+        } else if self.eat_ident("else") {
+            if self.eat_ident("if") {
+                let etok = self.peek().clone();
+                else_body.push(self.parse_screen_if_tail(Self::tok_span(&etok, 2))?);
+            } else {
+                else_body = self.parse_screen_block()?;
+            }
+        }
+        Ok(ScreenStmt::If {
+            condition,
+            then_body,
+            else_body,
+            span,
+        })
+    }
+
+    fn parse_screen_stmt(&mut self) -> Result<ScreenStmt, ParseError> {
+        if self.at_ident("if") {
+            let tok = self.next();
+            return self.parse_screen_if_tail(Self::tok_span(&tok, 2));
+        }
+        if self.at_ident("ensure") || self.at_ident("require") {
+            let tok = self.next();
+            let condition = self.parse_expr()?;
+            let (reject_opt, reject_is_ident) = self.parse_optional_reject();
+            let Some(reject) = reject_opt else {
+                let t = self.peek();
+                return Err(ParseError {
+                    code: "LXP001".to_string(),
+                    message: "expected `else reject(...)` in screen ensure".to_string(),
+                    line: t.line,
+                    col: t.col,
+                });
+            };
+            self.skip_line();
+            return Ok(ScreenStmt::Ensure {
+                condition,
+                reject,
+                reject_is_ident,
+                span: Self::tok_span(&tok, 6),
+            });
+        }
+        if self.at_ident("send")
+            && matches!(self.toks.get(self.pos + 1).map(|t| &t.kind), Some(TokKind::Ident(_)))
+            && matches!(self.toks.get(self.pos + 2).map(|t| &t.kind), Some(TokKind::Sym(s)) if s == "(")
+        {
+            let tok = self.next(); // 'send'
+            let (target, _) = self.expect_ident()?;
+            let args = self.parse_named_args()?;
+            self.skip_line();
+            return Ok(ScreenStmt::Send {
+                target,
+                args,
+                span: Self::tok_span(&tok, 4),
+            });
+        }
+        let (target, tspan) = self.expect_ident()?;
+        self.expect_sym("=")?;
+        let value = self.parse_expr()?;
+        self.skip_line();
+        Ok(ScreenStmt::Assign {
+            target,
+            op: "=".to_string(),
+            value,
+            span: tspan,
+        })
+    }
+
+    fn parse_screen_on_item(&mut self) -> Result<ScreenWhenItem, ParseError> {
+        let tok = self.next(); // 'on'
+        let on_span = Self::tok_span(&tok, 2);
+        let (first, fspan) = self.expect_ident()?;
+        match first.as_str() {
+            "navigate" if self.at_sym("(") => {
+                let params = self.parse_screen_ident_params()?;
+                let body = self.parse_screen_block()?;
+                Ok(ScreenWhenItem::Handler(ScreenHandler {
+                    kind: "navigate".to_string(),
+                    name: "navigate".to_string(),
+                    params,
+                    body,
+                    span: on_span,
+                }))
+            }
+            "accept" if matches!(self.peek().kind, TokKind::Ident(_)) => {
+                let (target, _) = self.expect_ident()?;
+                let params = self.parse_screen_ident_params()?;
+                let body = self.parse_screen_block()?;
+                Ok(ScreenWhenItem::Handler(ScreenHandler {
+                    kind: "accept".to_string(),
+                    name: target,
+                    params,
+                    body,
+                    span: on_span,
+                }))
+            }
+            "reject" if matches!(self.peek().kind, TokKind::Ident(_)) => {
+                let (target, _) = self.expect_ident()?;
+                if self.eat_sym(".") {
+                    let ct = self.next();
+                    let (code, code_is_ident) = match ct.kind {
+                        TokKind::Str(s) => (s, false),
+                        TokKind::Ident(id) => (id, true),
+                        other => {
+                            return Err(ParseError {
+                                code: "LXP001".to_string(),
+                                message: format!("expected error code or string in `on reject {target}.`, got {other:?}"),
+                                line: ct.line,
+                                col: ct.col,
+                            });
+                        }
+                    };
+                    let body = self.parse_screen_block()?;
+                    Ok(ScreenWhenItem::RejectCase(ScreenRejectCase {
+                        target,
+                        code,
+                        code_is_ident,
+                        body,
+                        span: on_span,
+                    }))
+                } else {
+                    let params = self.parse_screen_ident_params()?;
+                    let body = self.parse_screen_block()?;
+                    Ok(ScreenWhenItem::Handler(ScreenHandler {
+                        kind: "reject".to_string(),
+                        name: target,
+                        params,
+                        body,
+                        span: on_span,
+                    }))
+                }
+            }
+            _ => {
+                if !self.at_sym("(") {
+                    return Err(ParseError {
+                        code: "LXP001".to_string(),
+                        message: format!("expected '(' in screen handler `on {first}`"),
+                        line: fspan.line,
+                        col: fspan.col,
+                    });
+                }
+                let params = self.parse_screen_ident_params()?;
+                let body = self.parse_screen_block()?;
+                Ok(ScreenWhenItem::Handler(ScreenHandler {
+                    kind: "stitch".to_string(),
+                    name: first,
+                    params,
+                    body,
+                    span: on_span,
+                }))
+            }
+        }
+    }
+
+    fn parse_screen_when(&mut self) -> Result<ScreenWhenBlock, ParseError> {
+        let tok = self.next(); // 'when'
+        let condition = self.parse_expr()?;
+        let brace = self.parse_block_start()?;
+        let mut items = Vec::new();
+        while !self.at_block_end(brace) {
+            self.skip_newlines();
+            if self.at_block_end(brace) {
+                break;
+            }
+            if self.at_ident("when") {
+                items.push(ScreenWhenItem::When(self.parse_screen_when()?));
+            } else if self.at_ident("on") {
+                items.push(self.parse_screen_on_item()?);
+            } else {
+                let t = self.peek();
+                return Err(ParseError {
+                    code: "LXP001".to_string(),
+                    message: format!("expected `on` or `when` inside screen when block, got {:?}", t.kind),
+                    line: t.line,
+                    col: t.col,
+                });
+            }
+        }
+        self.eat_block_end(brace)?;
+        Ok(ScreenWhenBlock {
+            condition,
+            items,
+            span: Self::tok_span(&tok, 4),
+        })
+    }
+
+    fn parse_screen_value(&mut self, scoped: bool, span: Span) -> Result<ScreenValue, ParseError> {
+        let (vname, _) = self.expect_ident()?;
+        self.expect_sym(":")?;
+        let type_name = self.parse_type_name()?;
+        self.expect_sym("=")?;
+        let expression = self.parse_expr()?;
+        let mirrors = if self.eat_ident("mirrors") {
+            let (ent, _) = self.expect_ident()?;
+            self.expect_sym(".")?;
+            let (fld, _) = self.expect_ident()?;
+            Some((ent, fld))
+        } else {
+            None
+        };
+        self.skip_line();
+        Ok(ScreenValue {
+            name: vname,
+            type_name,
+            expression,
+            mirrors,
+            scoped,
+            span,
+        })
+    }
+
+    fn parse_screen(&mut self) -> Result<ScreenDecl, ParseError> {
         let tok = self.next(); // 'screen'
         self.skip_newlines();
         let (name, _) = self.expect_ident()?;
@@ -2164,22 +2721,136 @@ impl Cursor {
             });
         }
         self.skip_newlines();
-        self.expect_ident()?;
-        self.skip_newlines();
-        self.expect_sym("{")?;
-        let mut depth = 1;
-        while depth > 0 && !matches!(self.peek().kind, TokKind::Eof) {
-            match self.next().kind {
-                TokKind::Sym(s) if s == "{" => depth += 1,
-                TokKind::Sym(s) if s == "}" => depth -= 1,
-                _ => {}
+        let (stitch, _) = self.expect_ident()?;
+        let brace = self.parse_block_start()?;
+        let mut screen = ScreenDecl {
+            name: name.clone(),
+            stitch,
+            state: Vec::new(),
+            derives: Vec::new(),
+            invariants: Vec::new(),
+            routes: Vec::new(),
+            handlers: Vec::new(),
+            when_blocks: Vec::new(),
+            reject_cases: Vec::new(),
+            scopes: Vec::new(),
+            collections: Vec::new(),
+            span: Self::tok_span(&tok, 6),
+        };
+        while !self.at_block_end(brace) {
+            self.skip_newlines();
+            if self.at_block_end(brace) {
+                break;
+            }
+            if self.at_ident("state") {
+                let st = self.next();
+                screen.state.push(self.parse_screen_value(false, Self::tok_span(&st, 5))?);
+            } else if self.at_ident("scoped")
+                && matches!(self.toks.get(self.pos + 1).map(|t| &t.kind), Some(TokKind::Ident(s)) if s == "state")
+            {
+                let st = self.next();
+                self.next(); // 'state'
+                screen.state.push(self.parse_screen_value(true, Self::tok_span(&st, 6))?);
+            } else if self.at_ident("scope") {
+                let st = self.next();
+                let (field, _) = self.expect_ident()?;
+                self.skip_line();
+                screen.scopes.push(ScreenScope {
+                    field,
+                    span: Self::tok_span(&st, 5),
+                });
+            } else if self.at_ident("collection") {
+                let st = self.next();
+                let (cname, _) = self.expect_ident()?;
+                self.expect_sym(":")?;
+                let (item_type, _) = self.expect_ident()?;
+                self.skip_line();
+                screen.collections.push(ScreenCollection {
+                    name: cname,
+                    item_type,
+                    span: Self::tok_span(&st, 10),
+                });
+            } else if self.at_ident("derive") {
+                let st = self.next();
+                let (vname, _) = self.expect_ident()?;
+                self.expect_sym(":")?;
+                let type_name = self.parse_type_name()?;
+                self.expect_sym("=")?;
+                let expression = self.parse_expr()?;
+                self.skip_line();
+                screen.derives.push(ScreenValue {
+                    name: vname,
+                    type_name,
+                    expression,
+                    mirrors: None,
+                    scoped: false,
+                    span: Self::tok_span(&st, 6),
+                });
+            } else if self.at_ident("invariant") {
+                let st = self.next();
+                let (iname, _) = self.expect_ident()?;
+                self.expect_sym(":")?;
+                let expr = self.parse_expr()?;
+                let source = expr.to_source();
+                self.skip_line();
+                screen.invariants.push(Invariant {
+                    name: iname,
+                    expr,
+                    scope: None,
+                    source,
+                    span: Self::tok_span(&st, 9),
+                });
+            } else if self.at_ident("route") {
+                let st = self.next();
+                let (field, _) = self.expect_ident()?;
+                let rbrace = self.parse_block_start()?;
+                let mut arms = Vec::new();
+                while !self.at_block_end(rbrace) {
+                    self.skip_newlines();
+                    if self.at_block_end(rbrace) {
+                        break;
+                    }
+                    let (variant, _) = self.expect_ident()?;
+                    self.expect_sym("=>")?;
+                    let pt = self.next();
+                    let TokKind::Str(path) = pt.kind else {
+                        return Err(ParseError {
+                            code: "LXP001".to_string(),
+                            message: format!("expected route path string for `{variant}`, got {:?}", pt.kind),
+                            line: pt.line,
+                            col: pt.col,
+                        });
+                    };
+                    arms.push((variant, path));
+                    self.skip_line();
+                }
+                self.eat_block_end(rbrace)?;
+                screen.routes.push(ScreenRoute {
+                    field,
+                    arms,
+                    span: Self::tok_span(&st, 5),
+                });
+            } else if self.at_ident("when") {
+                screen.when_blocks.push(self.parse_screen_when()?);
+            } else if self.at_ident("on") {
+                match self.parse_screen_on_item()? {
+                    ScreenWhenItem::Handler(h) => screen.handlers.push(h),
+                    ScreenWhenItem::RejectCase(rc) => screen.reject_cases.push(rc),
+                    ScreenWhenItem::When(w) => screen.when_blocks.push(w),
+                }
+            } else {
+                let t = self.peek();
+                return Err(ParseError {
+                    code: "LXP001".to_string(),
+                    message: format!("unexpected token in screen `{name}`: {:?}", t.kind),
+                    line: t.line,
+                    col: t.col,
+                });
             }
         }
-        if depth > 0 {
-            self.expect_sym("}")?;
-        }
+        self.eat_block_end(brace)?;
         self.push_unverified(format!("screen `{name}`"), &tok);
-        Ok(())
+        Ok(screen)
     }
 
     fn parse_seam(&mut self) -> Result<Seam, ParseError> {
@@ -2389,7 +3060,47 @@ impl Cursor {
                     if let Expr::Call(ref cname, ref args) = rhs {
                         if let Some((store_name, method)) = cname.rsplit_once('.') {
                             if matches!(method, "count" | "sum" | "min" | "max" | "group") {
+                                let arg_names = std::mem::take(&mut self.last_arg_names);
                                 self.skip_line();
+                                let mut field: Option<String> = None;
+                                let mut group_by: Option<String> = None;
+                                let mut group_limit: Option<i128> = None;
+                                let mut group_count = false;
+                                if matches!(method, "sum" | "min" | "max") {
+                                    if let Some(Expr::Binary(_, arrow, sel)) = args.get(1) {
+                                        if arrow == "=>" {
+                                            if let Expr::Field(_, fld) = sel.as_ref() {
+                                                field = Some(fld.clone());
+                                            }
+                                        }
+                                    }
+                                } else if method == "group" {
+                                    for (name_opt, arg_expr) in arg_names.iter().zip(args.iter()).skip(2) {
+                                        match name_opt.as_deref() {
+                                            Some("by") => {
+                                                if let Expr::Field(_, fld) = arg_expr {
+                                                    group_by = Some(fld.clone());
+                                                }
+                                            }
+                                            Some("limit") => {
+                                                if let Expr::IntLit(n) = arg_expr {
+                                                    group_limit = Some(*n);
+                                                }
+                                            }
+                                            Some("count") => {
+                                                if matches!(arg_expr, Expr::BoolLit(true)) {
+                                                    group_count = true;
+                                                }
+                                            }
+                                            Some("sum") => {
+                                                if let Expr::Field(_, fld) = arg_expr {
+                                                    field = Some(fld.clone());
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
                                 let pred_idx = if matches!(method, "sum" | "min" | "max") { 2 } else { 1 };
                                 if let (Some(Expr::Name(ent_name)), Some(pred_arg)) = (args.first(), args.get(pred_idx)) {
                                     if let Expr::Binary(ref lv, ref arrow, ref pred) = pred_arg {
@@ -2402,6 +3113,10 @@ impl Cursor {
                                                     entity: ent_name.clone(),
                                                     row_var: row_var.clone(),
                                                     predicate: (**pred).clone(),
+                                                    field,
+                                                    group_by,
+                                                    group_limit,
+                                                    group_count,
                                                     span,
                                                 });
                                             }

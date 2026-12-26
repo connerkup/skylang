@@ -1183,14 +1183,44 @@ pub fn verify_program_constructive(prog: &Program) -> NativeCheckReport {
                     col: cr.span.col,
                 });
             }
-        } else if !sys.workflows.iter().any(|w| w == &cr.target) {
-            all_ok = false;
-            diags.push(Diagnostic {
-                code: "LXR002".to_string(),
-                message: format!("cron '{}' triggers unknown workflow '{}'", cr.name, cr.target),
-                line: cr.span.line,
-                col: cr.span.col,
-            });
+        } else {
+            let Some(wf) = sys.workflows.iter().find(|w| w.name == cr.target) else {
+                all_ok = false;
+                diags.push(Diagnostic {
+                    code: "LXR002".to_string(),
+                    message: format!("cron '{}' triggers unknown workflow '{}'", cr.name, cr.target),
+                    line: cr.span.line,
+                    col: cr.span.col,
+                });
+                continue;
+            };
+            if let Some(pp) = wf.params.iter().find(|p| principals.contains_key(&p.type_name)) {
+                all_ok = false;
+                diags.push(Diagnostic {
+                    code: "LXR008".to_string(),
+                    message: format!(
+                        "cron '{}' cannot target principal-gated '{}' (requires {}: {})",
+                        cr.name, cr.target, pp.name, pp.type_name
+                    ),
+                    line: cr.span.line,
+                    col: cr.span.col,
+                });
+                continue;
+            }
+            let expected: BTreeSet<&str> = wf.params.iter().map(|p| p.name.as_str()).collect();
+            let got: BTreeSet<&str> = cr.args.iter().map(|(k, _)| k.as_str()).collect();
+            if expected != got {
+                all_ok = false;
+                diags.push(Diagnostic {
+                    code: "LXR008".to_string(),
+                    message: format!(
+                        "cron '{}' args mismatch for '{}': expected {:?}, got {:?}",
+                        cr.name, cr.target, expected, got
+                    ),
+                    line: cr.span.line,
+                    col: cr.span.col,
+                });
+            }
         }
     }
 

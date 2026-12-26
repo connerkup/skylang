@@ -155,7 +155,7 @@ fn cmd_check(args: &[String]) -> i32 {
 /// single-file parity harnesses (`tooling/frontend_parity.py`) keep inspecting raw `imports`.
 fn cmd_parse(args: &[String]) -> i32 {
     let Some(path) = args.iter().find(|a| !a.starts_with('-')) else {
-        eprintln!("Usage: skylang-native parse <file.lx|dir> [--project] --json [--ir]");
+        eprintln!("Usage: skylang-native parse <file.lx|dir> [--project] --json [--ir | --detail [--desugar]]");
         return 2;
     };
     let resolve_project = args.iter().any(|a| a == "--project") || Path::new(path).is_dir();
@@ -165,7 +165,7 @@ fn cmd_parse(args: &[String]) -> i32 {
         load_single_file(path)
     };
     match loaded {
-        Ok(prog) => {
+        Ok(mut prog) => {
             if args.iter().any(|a| a == "--ir") {
                 // Canonical contract IR (E3 v2 source binding); `null` without a system.
                 match skylang_core::contract_ir::try_contract_ir(&prog) {
@@ -180,6 +180,17 @@ fn cmd_parse(args: &[String]) -> i32 {
                         return 2;
                     }
                 }
+            } else if args.iter().any(|a| a == "--detail") {
+                if args.iter().any(|a| a == "--desugar") {
+                    if let Err(e) = skylang_core::ergonomics::desugar_ergonomics(&mut prog) {
+                        let perr = ProjectError::new(e.code, e.message, Some(path.clone()), e.span);
+                        let mut top = BTreeMap::new();
+                        top.insert("error".to_string(), error_diag_json(&perr));
+                        println!("{}", to_canonical_json(&JsonValue::Object(top)));
+                        return 2;
+                    }
+                }
+                println!("{}", to_canonical_json(&skylang_core::summary::r1_detail_summary(&prog)));
             } else {
                 println!("{}", to_canonical_json(&frontend_summary(&prog)));
             }

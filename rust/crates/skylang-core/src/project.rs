@@ -555,6 +555,7 @@ fn empty_system(name: String, span: Span) -> System {
         principals: Vec::new(),
         contracts: Vec::new(),
         workflows: Vec::new(),
+        screens: Vec::new(),
         views: Vec::new(),
         fabrics: Vec::new(),
         forges: Vec::new(),
@@ -667,7 +668,7 @@ fn merge_systems(
         target.defs.push(d.clone());
     }
     for q in &addition.queries {
-        claim_decl(claimed, origin_file, symbol_spans, sys_name, "query", q, rel_file, addition.span)?;
+        claim_decl(claimed, origin_file, symbol_spans, sys_name, "query", &q.name, rel_file, q.span)?;
         target.queries.push(q.clone());
     }
     for st in &addition.stores {
@@ -695,8 +696,12 @@ fn merge_systems(
         target.contracts.push(con.clone());
     }
     for wf in &addition.workflows {
-        claim_decl(claimed, origin_file, symbol_spans, sys_name, "workflow", wf, rel_file, addition.span)?;
+        claim_decl(claimed, origin_file, symbol_spans, sys_name, "workflow", &wf.name, rel_file, wf.span)?;
         target.workflows.push(wf.clone());
+    }
+    for sc in &addition.screens {
+        claim_decl(claimed, origin_file, symbol_spans, sys_name, "screen", &sc.name, rel_file, sc.span)?;
+        target.screens.push(sc.clone());
     }
     for vw in &addition.views {
         claim_decl(claimed, origin_file, symbol_spans, sys_name, "view", vw, rel_file, addition.span)?;

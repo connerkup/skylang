@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use skylang_e3::json::JsonValue;
 
-use crate::ast::{Program, System};
+use crate::ast::{Program, ScreenStmt, Stmt, System, WorkflowStep};
 
 pub const SCHEMA: &str = "skylang.frontend_summary.v1";
 
@@ -117,7 +117,7 @@ fn system_summary(sys: &System) -> JsonValue {
     m.insert("defs".into(), arr(sys.defs.iter().map(|d| s(&d.name)).collect()));
     m.insert(
         "queries".into(),
-        arr(sys.queries.iter().map(|q| s(q)).collect()),
+        arr(sys.queries.iter().map(|q| s(&q.name)).collect()),
     );
     let contracts = sys
         .contracts
@@ -143,7 +143,7 @@ fn system_summary(sys: &System) -> JsonValue {
     );
     m.insert(
         "workflows".into(),
-        arr(sys.workflows.iter().map(|w| s(w)).collect()),
+        arr(sys.workflows.iter().map(|w| s(&w.name)).collect()),
     );
     m.insert("views".into(), sorted_names(sys.views.iter()));
     m.insert("fabrics".into(), sorted_names(sys.fabrics.iter().map(|f| &f.0)));
@@ -167,6 +167,254 @@ pub fn frontend_summary(prog: &Program) -> JsonValue {
         arr(prog.systems.iter().map(system_summary).collect()),
     );
     JsonValue::Object(m)
+}
+
+fn stmt_kind(st: &Stmt) -> &'static str {
+    match st {
+        Stmt::Lookup { .. } => "lookup",
+        Stmt::Ensure { .. } => "ensure",
+        Stmt::Let { .. } => "let",
+        Stmt::Assign { .. } => "assign",
+        Stmt::Construct { .. } => "construct",
+        Stmt::If { .. } => "if",
+        Stmt::For { .. } => "for",
+        Stmt::While { .. } => "while",
+        Stmt::Emit { .. } => "emit",
+        Stmt::Save { .. } => "save",
+        Stmt::Delete { .. } => "delete",
+        Stmt::Where { .. } => "where",
+        Stmt::Aggregate { .. } => "aggregate",
+        Stmt::Return { .. } => "return",
+        Stmt::Outcome { .. } => "outcome",
+        Stmt::Other { .. } => "other",
+    }
+}
+
+fn screen_stmt_kind(st: &ScreenStmt) -> &'static str {
+    match st {
+        ScreenStmt::Assign { .. } => "assign",
+        ScreenStmt::Ensure { .. } => "ensure",
+        ScreenStmt::If { .. } => "if",
+        ScreenStmt::Send { .. } => "send",
+    }
+}
+
+fn workflow_step_detail(step: &WorkflowStep) -> JsonValue {
+    let mut m = BTreeMap::new();
+    match step {
+        WorkflowStep::Invoke {
+            name,
+            contract,
+            args,
+            compensate_contract,
+            outcome_routes,
+            ..
+        } => {
+            m.insert("kind".into(), s("invoke"));
+            m.insert("name".into(), s(name));
+            m.insert("contract".into(), s(contract));
+            let mut arg_keys: Vec<String> = args.iter().map(|(k, _)| k.clone()).collect();
+            arg_keys.sort();
+            m.insert("arg_keys".into(), arr(arg_keys.into_iter().map(JsonValue::Str).collect()));
+            m.insert(
+                "compensate".into(),
+                compensate_contract.as_deref().map_or(JsonValue::Null, s),
+            );
+            m.insert(
+                "outcomes".into(),
+                arr(outcome_routes
+                    .iter()
+                    .map(|r| {
+                        let mut om = BTreeMap::new();
+                        om.insert("outcome".into(), s(&r.outcome));
+                        om.insert("contract".into(), s(&r.contract));
+                        let mut ok: Vec<String> = r.args.iter().map(|(k, _)| k.clone()).collect();
+                        ok.sort();
+                        om.insert("arg_keys".into(), arr(ok.into_iter().map(JsonValue::Str).collect()));
+                        JsonValue::Object(om)
+                    })
+                    .collect()),
+            );
+        }
+        WorkflowStep::Call {
+            name,
+            function,
+            args,
+            result,
+            policy,
+            retries,
+            timeout_ms,
+            compensate_contract,
+            ..
+        } => {
+            m.insert("kind".into(), s("call"));
+            m.insert("name".into(), s(name));
+            m.insert("function".into(), s(function));
+            let mut arg_keys: Vec<String> = args.iter().map(|(k, _)| k.clone()).collect();
+            arg_keys.sort();
+            m.insert("arg_keys".into(), arr(arg_keys.into_iter().map(JsonValue::Str).collect()));
+            m.insert("result".into(), result.as_deref().map_or(JsonValue::Null, s));
+            m.insert("policy".into(), policy.as_deref().map_or(JsonValue::Null, s));
+            m.insert("retries".into(), JsonValue::Int(*retries as i128));
+            m.insert(
+                "timeout_ms".into(),
+                timeout_ms.map_or(JsonValue::Null, |t| JsonValue::Int(t as i128)),
+            );
+            m.insert(
+                "compensate".into(),
+                compensate_contract.as_deref().map_or(JsonValue::Null, s),
+            );
+        }
+        WorkflowStep::If {
+            then_steps,
+            else_steps,
+            ..
+        } => {
+            m.insert("kind".into(), s("if"));
+            m.insert(
+                "then_steps".into(),
+                arr(then_steps.iter().map(workflow_step_detail).collect()),
+            );
+            m.insert(
+                "else_steps".into(),
+                arr(else_steps.iter().map(workflow_step_detail).collect()),
+            );
+        }
+    }
+    JsonValue::Object(m)
+}
+
+/// Structured AST summary for R1-B differential parity (`query`, `workflow`, `screen`).
+pub fn r1_detail_summary(prog: &Program) -> JsonValue {
+    let systems = prog
+        .systems
+        .iter()
+        .map(|sys| {
+            let mut sm = BTreeMap::new();
+            sm.insert("name".into(), s(&sys.name));
+            let queries = sys
+                .queries
+                .iter()
+                .map(|q| {
+                    let mut qm = BTreeMap::new();
+                    qm.insert("name".into(), s(&q.name));
+                    qm.insert(
+                        "params".into(),
+                        arr(q.params.iter().map(|p| arr(vec![s(&p.name), ty(&p.type_name)])).collect()),
+                    );
+                    qm.insert("return_type".into(), ty(&q.return_type));
+                    qm.insert("guards".into(), arr(q.guards.iter().map(|g| s(&g.name)).collect()));
+                    qm.insert("ensures_count".into(), JsonValue::Int(q.ensures.len() as i128));
+                    qm.insert("stmt_kinds".into(), arr(q.body.iter().map(|st| s(stmt_kind(st))).collect()));
+                    JsonValue::Object(qm)
+                })
+                .collect();
+            sm.insert("queries".into(), arr(queries));
+            let workflows = sys
+                .workflows
+                .iter()
+                .map(|w| {
+                    let mut wm = BTreeMap::new();
+                    wm.insert("name".into(), s(&w.name));
+                    wm.insert(
+                        "params".into(),
+                        arr(w.params.iter().map(|p| arr(vec![s(&p.name), ty(&p.type_name)])).collect()),
+                    );
+                    wm.insert("steps".into(), arr(w.steps.iter().map(workflow_step_detail).collect()));
+                    JsonValue::Object(wm)
+                })
+                .collect();
+            sm.insert("workflows".into(), arr(workflows));
+            let screens = sys
+                .screens
+                .iter()
+                .map(|sc| {
+                    let mut scm = BTreeMap::new();
+                    scm.insert("name".into(), s(&sc.name));
+                    scm.insert("stitch".into(), s(&sc.stitch));
+                    scm.insert("scopes".into(), arr(sc.scopes.iter().map(|x| s(&x.field)).collect()));
+                    scm.insert(
+                        "state".into(),
+                        arr(sc
+                            .state
+                            .iter()
+                            .map(|v| {
+                                let mut vm = BTreeMap::new();
+                                vm.insert("name".into(), s(&v.name));
+                                vm.insert("type".into(), ty(&v.type_name));
+                                vm.insert("scoped".into(), JsonValue::Bool(v.scoped));
+                                vm.insert(
+                                    "mirrors".into(),
+                                    v.mirrors
+                                        .as_ref()
+                                        .map_or(JsonValue::Null, |(e, f)| arr(vec![s(e), s(f)])),
+                                );
+                                JsonValue::Object(vm)
+                            })
+                            .collect()),
+                    );
+                    scm.insert(
+                        "collections".into(),
+                        arr(sc
+                            .collections
+                            .iter()
+                            .map(|c| arr(vec![s(&c.name), s(&c.item_type)]))
+                            .collect()),
+                    );
+                    scm.insert(
+                        "derives".into(),
+                        arr(sc.derives.iter().map(|d| arr(vec![s(&d.name), ty(&d.type_name)])).collect()),
+                    );
+                    scm.insert(
+                        "invariants".into(),
+                        arr(sc.invariants.iter().map(|i| s(&i.name)).collect()),
+                    );
+                    scm.insert(
+                        "routes".into(),
+                        arr(sc
+                            .routes
+                            .iter()
+                            .map(|r| {
+                                let mut rm = BTreeMap::new();
+                                rm.insert("field".into(), s(&r.field));
+                                rm.insert(
+                                    "arms".into(),
+                                    arr(r.arms.iter().map(|(k, v)| arr(vec![s(k), s(v)])).collect()),
+                                );
+                                JsonValue::Object(rm)
+                            })
+                            .collect()),
+                    );
+                    scm.insert(
+                        "handlers".into(),
+                        arr(sc
+                            .handlers
+                            .iter()
+                            .map(|h| {
+                                let mut hm = BTreeMap::new();
+                                hm.insert("kind".into(), s(&h.kind));
+                                hm.insert("name".into(), s(&h.name));
+                                hm.insert("params".into(), arr(h.params.iter().map(|p| s(p)).collect()));
+                                hm.insert(
+                                    "stmt_kinds".into(),
+                                    arr(h.body.iter().map(|st| s(screen_stmt_kind(st))).collect()),
+                                );
+                                JsonValue::Object(hm)
+                            })
+                            .collect()),
+                    );
+                    scm.insert("when_blocks_count".into(), JsonValue::Int(sc.when_blocks.len() as i128));
+                    scm.insert("reject_cases_count".into(), JsonValue::Int(sc.reject_cases.len() as i128));
+                    JsonValue::Object(scm)
+                })
+                .collect();
+            sm.insert("screens".into(), arr(screens));
+            JsonValue::Object(sm)
+        })
+        .collect();
+    let mut out = BTreeMap::new();
+    out.insert("systems".into(), arr(systems));
+    JsonValue::Object(out)
 }
 
 #[cfg(test)]
