@@ -369,7 +369,12 @@ fn cmd_check(args: &[String]) -> i32 {
         Ok(prog) => {
             let mut rep = verify_program_constructive(&prog);
             let can_use_z3 = use_z3 && !no_z3 && !strict_no_oracle;
-            let has_hard_err = rep.diagnostics.iter().any(|d| d.code != "LXE301");
+            let has_hard_err = rep.diagnostics.iter().any(|d| {
+                d.code != "LXE301"
+                    && !(d.code == "LXE303"
+                        && d.message.starts_with("contract ")
+                        && d.message.contains(" ensures is verified only by the Python compiler"))
+            });
             let has_needs_z3 = rep
                 .obligations
                 .iter()
@@ -1419,7 +1424,12 @@ fn cmd_build(args: &[String]) -> i32 {
     } else {
         let mut rep = verify_program_constructive(&prog);
         if rep.halted || !rep.passed {
-            let has_hard_err = rep.diagnostics.iter().any(|d| d.code != "LXE301");
+            let has_hard_err = rep.diagnostics.iter().any(|d| {
+                d.code != "LXE301"
+                    && !(d.code == "LXE303"
+                        && d.message.starts_with("contract ")
+                        && d.message.contains(" ensures is verified only by the Python compiler"))
+            });
             let has_needs_z3 = rep
                 .obligations
                 .iter()

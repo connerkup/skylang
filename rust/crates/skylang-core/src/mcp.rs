@@ -304,7 +304,12 @@ fn call_check(args: &JsonValue, workspace_root: Option<&Path>, default_no_z3: bo
 
     let rep = verify_program_constructive(&prog);
     let use_z3 = !no_z3 && !strict_no_oracle;
-    let has_hard_err = rep.diagnostics.iter().any(|d| d.code != "LXE301");
+    let has_hard_err = rep.diagnostics.iter().any(|d| {
+        d.code != "LXE301"
+            && !(d.code == "LXE303"
+                && d.message.starts_with("contract ")
+                && d.message.contains(" ensures is verified only by the Python compiler"))
+    });
     let has_needs_z3 = rep
         .obligations
         .iter()
@@ -443,7 +448,12 @@ fn call_build(args: &JsonValue, workspace_root: Option<&Path>) -> JsonValue {
     let cert_json = if !rep.halted && rep.passed {
         rep.proof_certificate.as_ref().map(to_canonical_json)
     } else if allow_z3 {
-        let has_hard_err = rep.diagnostics.iter().any(|d| d.code != "LXE301");
+        let has_hard_err = rep.diagnostics.iter().any(|d| {
+        d.code != "LXE301"
+            && !(d.code == "LXE303"
+                && d.message.starts_with("contract ")
+                && d.message.contains(" ensures is verified only by the Python compiler"))
+    });
         if has_hard_err {
             return tool_err("build halted with non-Z3 verification errors".to_string());
         }
