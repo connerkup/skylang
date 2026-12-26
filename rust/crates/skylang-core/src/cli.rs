@@ -46,6 +46,7 @@ Commands:\n\
   worlds       Classify semantic WorldDiff across entities via optional Z3\n\
   collapse     Inspect (--plan) or collapse an open-DoF spec into a verified refinement\n\
   init         Scaffold a starter SkyLang project (--template e3|loom-forge)\n\
+  import       Import SQL DDL, Prisma schema, or Express routes into .lx + lift plan\n\
   doctor       Check skylang, E3 kernel, and optional Z3/Node/PostgreSQL tools\n\
   lsp          Run JSON-RPC 2.0 Language Server over stdio\n\
   mcp          Run zero-dependency MCP guardrail server over stdio\n\
@@ -1541,6 +1542,146 @@ fn cmd_build(args: &[String]) -> i32 {
     0
 }
 
+fn read_import_source(kind: &str, path_str: &str) -> Result<String, String> {
+    let p = Path::new(path_str);
+    if !p.exists() {
+        return Err(format!("import path not found: {path_str}"));
+    }
+    if p.is_file() {
+        return fs::read_to_string(p).map_err(|e| format!("failed to read {path_str}: {e}"));
+    }
+    let exts: &[&str] = match kind {
+        "sql" => &["sql"],
+        "prisma" => &["prisma"],
+        "express" => &["ts", "js", "mjs", "cjs"],
+        other => return Err(format!("unknown import kind '{other}' (expected sql, prisma, or express)")),
+    };
+    let mut files: Vec<PathBuf> = Vec::new();
+    let entries = fs::read_dir(p).map_err(|e| format!("failed to read directory {path_str}: {e}"))?;
+    for entry in entries.flatten() {
+        let ep = entry.path();
+        if ep.is_file() {
+            if let Some(ext) = ep.extension().and_then(|e| e.to_str()) {
+                if exts.contains(&ext.to_ascii_lowercase().as_str()) {
+                    files.push(ep);
+                }
+            }
+        }
+    }
+    files.sort();
+    if files.is_empty() {
+        return Err(format!("no matching {kind} files found in {path_str}"));
+    }
+    let mut combined = String::new();
+    for f in files {
+        let text = fs::read_to_string(&f)
+            .map_err(|e| format!("failed to read {}: {e}", f.display()))?;
+        combined.push_str(&text);
+        combined.push('\n');
+    }
+    Ok(combined)
+}
+
+fn cmd_import(args: &[String]) -> i32 {
+    let mut pos: Vec<String> = Vec::new();
+    let mut sys_name: Option<String> = None;
+    let mut out_path: Option<String> = None;
+    let mut plan_out: Option<String> = None;
+    let mut json_out = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => json_out = true,
+            "--name" => {
+                i += 1;
+                if i < args.len() {
+                    sys_name = Some(args[i].clone());
+                }
+            }
+            "--out" => {
+                i += 1;
+                if i < args.len() {
+                    out_path = Some(args[i].clone());
+                }
+            }
+            "--plan-out" => {
+                i += 1;
+                if i < args.len() {
+                    plan_out = Some(args[i].clone());
+                }
+            }
+            s if !s.starts_with('-') => pos.push(s.to_string()),
+            _ => {}
+        }
+        i += 1;
+    }
+    if pos.len() < 2 {
+        eprintln!("Usage: skylang import <sql|prisma|express> <file|dir> [--name <System>] [--out <file.lx>] [--plan-out <plan.json>] [--json]");
+        return 2;
+    }
+    let kind = pos[0].to_ascii_lowercase();
+    let src_path = &pos[1];
+    let source = match read_import_source(&kind, src_path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("import error: {e}");
+            return 2;
+        }
+    };
+    let report = match kind.as_str() {
+        "sql" => crate::import::sql::import_sql(&source, sys_name.as_deref()),
+        "prisma" => crate::import::prisma::import_prisma(&source, sys_name.as_deref()),
+        "express" => crate::import::express::import_express(&source, sys_name.as_deref()),
+        other => Err(format!("unknown import kind '{other}' (expected sql, prisma, or express)")),
+    };
+    let rep = match report {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("import error: {e}");
+            return 2;
+        }
+    };
+    if let Some(ref dest) = out_path {
+        let dp = Path::new(dest);
+        if let Some(parent) = dp.parent() {
+            if !parent.as_os_str().is_empty() {
+                if let Err(e) = fs::create_dir_all(parent) {
+                    eprintln!("failed to create directory {}: {e}", parent.display());
+                    return 2;
+                }
+            }
+        }
+        if let Err(e) = fs::write(dp, &rep.source_lx) {
+            eprintln!("failed to write {dest}: {e}");
+            return 2;
+        }
+    }
+    if let Some(ref pdest) = plan_out {
+        let pp = Path::new(pdest);
+        if let Some(parent) = pp.parent() {
+            if !parent.as_os_str().is_empty() {
+                if let Err(e) = fs::create_dir_all(parent) {
+                    eprintln!("failed to create directory {}: {e}", parent.display());
+                    return 2;
+                }
+            }
+        }
+        if let Err(e) = fs::write(pp, to_canonical_json(&rep.lift_plan_json())) {
+            eprintln!("failed to write {pdest}: {e}");
+            return 2;
+        }
+    }
+    if json_out {
+        println!("{}", to_canonical_json(&rep.to_json()));
+    } else {
+        println!("{}", rep.format_summary());
+        if out_path.is_none() {
+            print!("{}", rep.source_lx);
+        }
+    }
+    0
+}
+
 /// Dispatch the unified native SkyLang CLI.
 pub fn run_cli(args: &[String]) -> i32 {
     if args.is_empty() {
@@ -1570,6 +1711,7 @@ pub fn run_cli(args: &[String]) -> i32 {
         "worlds" => cmd_worlds(&args[1..]),
         "collapse" => cmd_collapse(&args[1..]),
         "init" => cmd_init(&args[1..]),
+        "import" => cmd_import(&args[1..]),
         "doctor" => cmd_doctor(&args[1..]),
         "lsp" => run_stdio_lsp(),
         "mcp" => cmd_mcp(&args[1..]),

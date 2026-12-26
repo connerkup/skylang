@@ -10,6 +10,7 @@ pub mod contract_ir;
 pub mod dx;
 pub mod emit;
 pub mod ergonomics;
+pub mod import;
 pub mod lsp;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod mcp;
@@ -1892,7 +1893,7 @@ system OpenLedger {
         let list_req = parse_json(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#).unwrap();
         let list_resp = crate::mcp::handle_mcp_request(&list_req, Some(&root), true).unwrap();
         let tools = list_resp.get("result").and_then(|r| r.get("tools")).and_then(JsonValue::as_array).unwrap();
-        assert_eq!(tools.len(), 5);
+        assert_eq!(tools.len(), 6);
 
         let check_req = parse_json(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"skylang_check","arguments":{"target":"ok.lx","no_z3":true}}}"#).unwrap();
         let check_resp = crate::mcp::handle_mcp_request(&check_req, Some(&root), true).unwrap();
@@ -1905,6 +1906,90 @@ system OpenLedger {
         assert_eq!(esc_resp.get("result").and_then(|r| r.get("isError")).and_then(JsonValue::as_bool), Some(true));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r5_import_sql_prisma_express_compile_and_lift_plan() {
+        let sql = r#"
+CREATE TYPE account_status AS ENUM ('open', 'frozen', 'closed');
+CREATE TABLE accounts (
+  id UUID PRIMARY KEY,
+  org_id UUID NOT NULL,
+  balance BIGINT NOT NULL CHECK (balance >= 0),
+  status account_status NOT NULL,
+  memo TEXT
+);
+CREATE TABLE transfers (
+  id UUID PRIMARY KEY,
+  account_id UUID NOT NULL REFERENCES accounts(id),
+  amount BIGINT NOT NULL CHECK (amount >= 0),
+  CHECK (amount <= 100000)
+);
+CREATE INDEX idx_transfers_account ON transfers (account_id);
+CREATE UNIQUE INDEX uq_accounts_org_status ON accounts (org_id, status);
+"#;
+        let sql_rep = crate::import::sql::import_sql(sql, Some("SqlBank")).expect("sql import");
+        assert!(sql_rep.verified_e3, "sql check failed: {:?}\n{}", sql_rep.check_diagnostics, sql_rep.source_lx);
+        assert_eq!(sql_rep.entities_imported, 2);
+        assert!(sql_rep.source_lx.contains("Ref<Account>"));
+        assert!(sql_rep.source_lx.contains("Enum(Open, Frozen, Closed)"));
+        assert!(sql_rep.source_lx.contains("balance >= 0"), "warnings={:?}\nsql_lx:\n{}", sql_rep.warnings, sql_rep.source_lx);
+        assert!(sql_rep.lift_plan.iter().any(|i| i.category == "transition"));
+        assert!(sql_rep.lift_plan.iter().any(|i| i.category == "policy"));
+
+        let prisma = r#"
+enum OrderState {
+  Draft
+  Paid
+  Cancelled
+}
+model Customer {
+  id    String  @id @default(uuid())
+  email String  @unique
+  orgId String
+  orders Order[]
+}
+model Order {
+  id         String     @id @default(uuid())
+  customerId String
+  customer   Customer   @relation(fields: [customerId], references: [id])
+  total      Decimal
+  score      Float
+  metadata   Json?
+  state      OrderState
+  @@index([customerId, state])
+  @@unique([customerId, id])
+}
+"#;
+        let p_rep = crate::import::prisma::import_prisma(prisma, Some("PrismaShop")).expect("prisma import");
+        assert!(p_rep.verified_e3, "prisma check failed: {:?}\n{}", p_rep.check_diagnostics, p_rep.source_lx);
+        assert_eq!(p_rep.entities_imported, 2);
+        assert!(p_rep.source_lx.contains("Ref<Customer>"));
+        assert!(p_rep.source_lx.contains("Enum(Draft, Paid, Cancelled)"));
+        assert!(p_rep.source_lx.contains("Optional<Text>"));
+        assert!(p_rep.lift_plan.iter().any(|i| i.category == "type_refinement"));
+        assert!(p_rep.lift_plan.iter().any(|i| i.category == "transition"));
+
+        let express = r#"
+app.get('/api/v1/orders', requireAuth, async (req, res) => {
+  return res.json([]);
+});
+app.post('/api/v1/orders', requireAuth, async (req, res) => {
+  const { customerId, total } = req.body;
+  await stripe.charges.create({ amount: total });
+  return res.status(201).json({ customerId });
+});
+router.post('/api/v1/orders/:id/approve', requireAdmin, async (req, res) => {
+  return res.json({ ok: true });
+});
+"#;
+        let e_rep = crate::import::express::import_express(express, Some("ExpressApi")).expect("express import");
+        assert!(e_rep.verified_e3, "express check failed: {:?}\n{}", e_rep.check_diagnostics, e_rep.source_lx);
+        assert!(e_rep.contracts_imported >= 2);
+        assert!(e_rep.source_lx.contains("contract CreateOrder"));
+        assert!(e_rep.source_lx.contains("contract ApproveOrder"));
+        assert!(e_rep.lift_plan.iter().any(|i| i.category == "policy"));
+        assert!(e_rep.lift_plan.iter().any(|i| i.category == "fabric_boundary"));
     }
 }
 

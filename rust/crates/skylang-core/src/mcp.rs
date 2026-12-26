@@ -231,6 +231,17 @@ fn tools_list() -> JsonValue {
             ],
             vec!["cert_path"],
         ),
+        tool_def(
+            "skylang_import",
+            "Import PostgreSQL DDL (sql), Prisma schema (prisma), or Express routes (express) into a compilable .lx starter system plus deterministic lift_plan.",
+            vec![
+                ("kind", prop("string", "Source format: sql, prisma, or express.")),
+                ("path", prop("string", "Path to source file or directory inside workspace.")),
+                ("system_name", prop("string", "Optional Loom system identifier.")),
+                ("out_path", prop("string", "Optional output path to write generated .lx file.")),
+            ],
+            vec!["kind", "path"],
+        ),
     ];
     let mut out = BTreeMap::new();
     out.insert("tools".to_string(), JsonValue::Array(tools));
@@ -676,6 +687,89 @@ fn call_verify_cert(args: &JsonValue, workspace_root: Option<&Path>) -> JsonValu
     tool_ok(res.to_json())
 }
 
+fn call_import(args: &JsonValue, workspace_root: Option<&Path>) -> JsonValue {
+    let Some(raw_kind) = args.get("kind").and_then(JsonValue::as_str) else {
+        return tool_err("missing required string argument: kind".to_string());
+    };
+    let Some(raw_path) = args.get("path").and_then(JsonValue::as_str) else {
+        return tool_err("missing required string argument: path".to_string());
+    };
+    let kind = raw_kind.to_ascii_lowercase();
+    let src_p = match resolve_confined_path(raw_path, workspace_root, true) {
+        Ok(p) => p,
+        Err(e) => return tool_err(e),
+    };
+    let source = if src_p.is_file() {
+        match fs::read_to_string(&src_p) {
+            Ok(s) => s,
+            Err(e) => return tool_err(format!("failed to read {}: {e}", src_p.display())),
+        }
+    } else {
+        let exts: &[&str] = match kind.as_str() {
+            "sql" => &["sql"],
+            "prisma" => &["prisma"],
+            "express" => &["ts", "js", "mjs", "cjs"],
+            other => return tool_err(format!("unknown import kind: {other}")),
+        };
+        let mut files: Vec<PathBuf> = Vec::new();
+        match fs::read_dir(&src_p) {
+            Ok(entries) => {
+                for ent in entries.flatten() {
+                    let ep = ent.path();
+                    if ep.is_file() {
+                        if let Some(ext) = ep.extension().and_then(|e| e.to_str()) {
+                            if exts.contains(&ext.to_ascii_lowercase().as_str()) {
+                                files.push(ep);
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) => return tool_err(format!("failed to read directory {}: {e}", src_p.display())),
+        }
+        files.sort();
+        let mut combined = String::new();
+        for f in files {
+            match fs::read_to_string(&f) {
+                Ok(text) => {
+                    combined.push_str(&text);
+                    combined.push('\n');
+                }
+                Err(e) => return tool_err(format!("failed to read {}: {e}", f.display())),
+            }
+        }
+        combined
+    };
+    let sys_name = args.get("system_name").and_then(JsonValue::as_str);
+    let rep = match kind.as_str() {
+        "sql" => crate::import::sql::import_sql(&source, sys_name),
+        "prisma" => crate::import::prisma::import_prisma(&source, sys_name),
+        "express" => crate::import::express::import_express(&source, sys_name),
+        other => Err(format!("unknown import kind: {other}")),
+    };
+    let report = match rep {
+        Ok(r) => r,
+        Err(e) => return tool_err(e),
+    };
+    if let Some(raw_out) = args.get("out_path").and_then(JsonValue::as_str) {
+        let out_p = match resolve_confined_path(raw_out, workspace_root, false) {
+            Ok(p) => p,
+            Err(e) => return tool_err(e),
+        };
+        if let Some(parent) = out_p.parent() {
+            if !parent.as_os_str().is_empty() {
+                if let Err(e) = fs::create_dir_all(parent) {
+                    return tool_err(format!("failed to create directory {}: {e}", parent.display()));
+                }
+            }
+        }
+        if let Err(e) = fs::write(&out_p, &report.source_lx) {
+            return tool_err(format!("failed to write {}: {e}", out_p.display()));
+        }
+    }
+    tool_ok(report.to_json())
+}
+
 fn rpc_ok(id: JsonValue, result: JsonValue) -> JsonValue {
     let mut m = BTreeMap::new();
     m.insert("jsonrpc".to_string(), JsonValue::Str("2.0".to_string()));
@@ -744,6 +838,7 @@ pub fn handle_mcp_request(
                 "skylang_collapse" => call_collapse(args, workspace_root),
                 "skylang_world_diff" => call_world_diff(args, workspace_root),
                 "skylang_verify_cert" => call_verify_cert(args, workspace_root),
+                "skylang_import" => call_import(args, workspace_root),
                 other => tool_err(format!("unknown tool: {other}")),
             };
             Some(rpc_ok(id, result))
