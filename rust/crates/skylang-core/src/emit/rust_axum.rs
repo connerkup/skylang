@@ -1209,6 +1209,7 @@ fn sql_pred_from_expr(
     row_var: &str,
     ent: &Entity,
     param_types: &BTreeMap<String, String>,
+    principal_info: Option<(&str, &Principal)>,
     enum_values: &BTreeSet<String>,
     refinements: &BTreeMap<String, Refinement>,
     binds: &mut Vec<SqlBind>,
@@ -1218,13 +1219,13 @@ fn sql_pred_from_expr(
         Expr::BoolLit(false) => Some("FALSE".to_string()),
         Expr::Binary(l, op, r) => {
             if matches!(op.as_str(), "&&" | "and") {
-                let ls = sql_pred_from_expr(l, row_var, ent, param_types, enum_values, refinements, binds)?;
-                let rs = sql_pred_from_expr(r, row_var, ent, param_types, enum_values, refinements, binds)?;
+                let ls = sql_pred_from_expr(l, row_var, ent, param_types, principal_info, enum_values, refinements, binds)?;
+                let rs = sql_pred_from_expr(r, row_var, ent, param_types, principal_info, enum_values, refinements, binds)?;
                 return Some(format!("({ls} AND {rs})"));
             }
             if matches!(op.as_str(), "||" | "or") {
-                let ls = sql_pred_from_expr(l, row_var, ent, param_types, enum_values, refinements, binds)?;
-                let rs = sql_pred_from_expr(r, row_var, ent, param_types, enum_values, refinements, binds)?;
+                let ls = sql_pred_from_expr(l, row_var, ent, param_types, principal_info, enum_values, refinements, binds)?;
+                let rs = sql_pred_from_expr(r, row_var, ent, param_types, principal_info, enum_values, refinements, binds)?;
                 return Some(format!("({ls} OR {rs})"));
             }
             let sql_op = match op.as_str() {
@@ -1270,6 +1271,37 @@ fn sql_pred_from_expr(
                                     } else {
                                         ident
                                     },
+                                    kind,
+                                });
+                                if is_opt {
+                                    return Some(format!("(${idx}::{cast} IS NULL OR {col_sql} {sql_op} ${idx}::{cast})"));
+                                }
+                                return Some(format!("({col_sql} {sql_op} ${idx}::{cast})"));
+                            }
+                            Expr::Field(obj2, pf) => {
+                                let Expr::Name(pn) = obj2.as_ref() else {
+                                    return None;
+                                };
+                                let (pname, pdecl) = principal_info?;
+                                if pn != pname {
+                                    return None;
+                                }
+                                let pfld = pdecl.fields.iter().find(|f| f.name == *pf)?;
+                                let is_opt = unwrap_optional(&pfld.type_name).is_some();
+                                let base = resolve_base(unwrap_optional(&pfld.type_name).unwrap_or(&pfld.type_name), refinements);
+                                let kind = match (is_opt, base) {
+                                    (false, "Int") => "I32",
+                                    (true, "Int") => "OptI32",
+                                    (false, "Quantity" | "Currency" | "Timestamp") => "I64",
+                                    (true, "Quantity" | "Currency" | "Timestamp") => "OptI64",
+                                    (false, "Bool") => "Bool",
+                                    (true, "Bool") => "OptBool",
+                                    (false, _) => "Str",
+                                    (true, _) => "OptStr",
+                                };
+                                let idx = binds.len() + 1;
+                                binds.push(SqlBind {
+                                    rust_expr: format!("{}.{}.clone()", rs_ident(pn), rs_ident(pf)),
                                     kind,
                                 });
                                 if is_opt {
@@ -1431,7 +1463,7 @@ fn emit_query_handler(
                 _ => "COUNT(*)::BIGINT".to_string(),
             };
             let mut binds = Vec::new();
-            let where_sql = sql_pred_from_expr(predicate, row_var, ent, &param_types, enum_values, refinements, &mut binds)
+            let where_sql = sql_pred_from_expr(predicate, row_var, ent, &param_types, principal_info, enum_values, refinements, &mut binds)
                 .map(|w| if w == "TRUE" { String::new() } else { format!(" WHERE {w}") })
                 .unwrap_or_default();
             let sql = format!("SELECT {agg_sql} AS agg_val FROM {tbl}{where_sql}");
@@ -1463,7 +1495,7 @@ fn emit_query_handler(
             let dec = format!("decode_{}_row", rs_ident(entity));
             let mut binds = Vec::new();
             let mut clauses = Vec::new();
-            if let Some(w) = sql_pred_from_expr(predicate, row_var, ent, &param_types, enum_values, refinements, &mut binds) {
+            if let Some(w) = sql_pred_from_expr(predicate, row_var, ent, &param_types, principal_info, enum_values, refinements, &mut binds) {
                 if w != "TRUE" {
                     clauses.push(w);
                 }

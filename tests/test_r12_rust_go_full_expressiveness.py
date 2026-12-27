@@ -139,7 +139,6 @@ def _write_project(root: Path) -> Path:
 
 def _build_env() -> dict[str, str]:
     env = dict(os.environ)
-    py_exe = "python.exe" if os.name == "nt" else "python3"
     kept: list[str] = []
     for d in env.get("PATH", "").split(os.pathsep):
         if not d:
@@ -147,11 +146,6 @@ def _build_env() -> dict[str, str]:
         low = d.lower()
         if "python" in low or ".venv" in low:
             continue
-        try:
-            if (Path(d) / py_exe).is_file():
-                continue
-        except OSError:
-            pass
         kept.append(d)
     env["PATH"] = os.pathsep.join(kept)
     return env
