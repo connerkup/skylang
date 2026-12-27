@@ -41,6 +41,9 @@ system SkyLangRegistry {
   store AttestDb: Relational<CertAttestation>
   store SnippetDb: Relational<PlaygroundSnippet>
   stream RegistryEvents: Event<String>
+  fabric CertVerifier (rust) from "./fabrics/CertVerifier/src/main.rs" {
+    fn verify_cert_hash(value: Int) -> Int
+  }
   policy release_tenant on update PackageRelease: actor.orgId == row.orgId || actor.role == Admin
   policy attest_tenant on update CertAttestation: actor.orgId == row.orgId || actor.role == Admin
 
@@ -124,6 +127,7 @@ system SkyLangRegistry {
 
   workflow VerifyAndPublish(actor: Publisher, releaseId: UUID, attestId: UUID, orgId: UUID, obligationsCount: Quantity) {
     verify_step: invoke VerifyRelease(id: releaseId) compensate YankRelease(id: releaseId)
+    cert_step: call CertVerifier.verify_cert_hash(value: obligationsCount) -> certDigest retries 1 timeout 5000
     attest_step: invoke RecordAttestation(id: attestId, orgId: orgId, releaseId: releaseId, obligationsCount: obligationsCount)
     publish_step: invoke PublishRelease(id: releaseId)
   }
