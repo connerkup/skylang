@@ -1,8 +1,8 @@
 import React from "react";
 
 interface TopBarProps {
-  mode: "demo" | "learn" | "sandbox";
-  onModeChange: (m: "demo" | "learn" | "sandbox") => void;
+  mode: "demo" | "import" | "learn" | "sandbox";
+  onModeChange: (m: "demo" | "import" | "learn" | "sandbox") => void;
   completedCount: number;
   totalLessons: number;
   currentLessonLabel: string;
@@ -33,7 +33,7 @@ export function TopBar({
             ◈
           </span>
           <span className="brand-name">SkyLang Academy</span>
-          <span className="brand-badge">E3 v2 · Wasm</span>
+          <span className="brand-badge">v1.8 · E3 v2 Wasm</span>
         </div>
 
         <nav className="mode-switch" aria-label="Workspace mode">
@@ -43,6 +43,13 @@ export function TopBar({
             onClick={() => onModeChange("demo")}
           >
             60s Demo
+          </button>
+          <button
+            type="button"
+            className={`mode-btn ${mode === "import" ? "active" : ""}`}
+            onClick={() => onModeChange("import")}
+          >
+            Import App
           </button>
           <button
             type="button"

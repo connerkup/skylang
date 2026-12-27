@@ -3,10 +3,10 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>SkyLang | Verification-First Compiler, Polyglot Weaving Frame &amp; E3 Kernel</title>
+    <title>SkyLang v1.8.0 | Zero-Python Verified Compiler, Multi-Target Backend &amp; E3 Kernel</title>
     <meta
       name="description"
-      content="SkyLang separates invariants, policies, and state machines in Loom (.lx) from execution in Forge (.z), Clay (.ly), PostgreSQL, and TypeScript, verified by E3 v2 Rust/Wasm checkers and Z3."
+      content="SkyLang v1.8.0 separates invariants, policies, and state machines in Loom (.lx) from execution in Node/Express, Rust Axum, Go pgx/v5, and Forge/Clay Wasm, verified by zero-dependency E3 v2 checkers and optional Z3."
     />
     <link rel="canonical" href="https://skylang.dev/" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
@@ -15,20 +15,20 @@
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="SkyLang" />
     <meta property="og:url" content="https://skylang.dev/" />
-    <meta property="og:title" content="SkyLang | Verification-First Compiler &amp; Polyglot Weaving Frame" />
+    <meta property="og:title" content="SkyLang v1.8.0 | Zero-Python Verified Compiler &amp; Polyglot Frame" />
     <meta
       property="og:description"
-      content="Verify invariants, state machines, policies, and compute kernels before emitting a single line of backend code. Try live E3 verification right in your browser."
+      content="Drop existing SQL, Prisma, or Express into a verified Loom spec, prove invariants in browser Wasm, and emit Node, Rust Axum, or Go pgx/v5 in one pass."
     />
     <meta property="og:image" content="https://skylang.dev/og-card.png" />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
 
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="twitter:title" content="SkyLang | Verification-First Compiler &amp; Polyglot Weaving Frame" />
+    <meta name="twitter:title" content="SkyLang v1.8.0 | Zero-Python Verified Compiler &amp; Polyglot Frame" />
     <meta
       name="twitter:description"
-      content="Verify invariants, state machines, policies, and compute kernels before emitting backend code. Zero LLMs inside SkyLang."
+      content="Zero-Python static binary for verified Node, Rust Axum, and Go pgx/v5 services. Zero LLMs inside SkyLang."
     />
     <meta name="twitter:image" content="https://skylang.dev/og-card.png" />
 
@@ -48,6 +48,7 @@
         </a>
         <nav class="nav-links" aria-label="Primary navigation">
           <a href="#playground">Live Wasm Demo</a>
+          <a href="#import">Import Existing App</a>
           <a href="#architecture">Architecture</a>
           <a href="#benchmarks">Receipts</a>
           <a href="#quickstart">Quickstart</a>
@@ -60,36 +61,38 @@
     <main>
       <section class="hero">
         <div class="container">
-          <div class="status-pill">MIT Licensed · Zero-Dep Rust/Wasm E3 v2 · Zero LLMs Inside Compiler</div>
+          <div class="status-pill">v1.8.0 Live · Zero-Python Static Binary · Zero-Dep Rust/Wasm E3 v2</div>
           <h1>Separate what must never break from how code executes.</h1>
           <p class="hero-lead">
             SkyLang is a verification-first deterministic compiler and polyglot weaving frame. Declare invariants,
-            authorization policies, state machines, and atomic contracts in Loom (<code>.lx</code>), bind verified
+            policies, state machines, reusable guards, and atomic contracts in Loom (<code>.lx</code>), bind verified
             WebAssembly compute kernels in Forge (<code>.z</code>) and Clay (<code>.ly</code>), check source-bound
-            proofs in zero-dependency Rust/Wasm, and emit PostgreSQL 16, Express/TypeScript, and OpenAPI in one pass.
+            proofs in zero-dependency Rust/Wasm, and emit PostgreSQL 16 plus Node/Express, Rust Axum, or Go
+            <code>pgx/v5</code> from one static binary with zero Python required.
           </p>
           <div class="cta-row">
-            <a class="btn btn-primary" href="#playground">Try Live Wasm Prover Below</a>
-            <a class="btn btn-secondary" href="https://learn.skylang.dev/?mode=demo">Open Full 60s Demo &amp; Academy</a>
-            <a class="btn btn-secondary" href="https://github.com/connerkup/skylang">View on GitHub</a>
+            <a class="btn btn-primary" href="#playground">Try Live Wasm Prover</a>
+            <a class="btn btn-secondary" href="#import">Import SQL / Prisma / Express</a>
+            <a class="btn btn-secondary" href="https://github.com/connerkup/skylang/releases/tag/v1.8.0">Download v1.8.0</a>
+            <a class="btn btn-secondary" href="https://learn.skylang.dev/?mode=demo">Open Academy IDE</a>
           </div>
 
           <div id="benchmarks" class="metrics-strip">
             <div class="metric-card">
-              <span class="metric-val">0.0521 ms</span>
-              <span class="metric-label">Rust <code>skylang-native</code> E3 check (vs 110.7 ms Z3)</span>
+              <span class="metric-val">v1.8.0</span>
+              <span class="metric-label">Single static binary (Linux, macOS arm64, Windows x64)</span>
+            </div>
+            <div class="metric-card">
+              <span class="metric-val">3 Targets</span>
+              <span class="metric-label">Node/Express, Rust Axum + SQLx, Go <code>pgx/v5</code> + PG16</span>
             </div>
             <div class="metric-card">
               <span class="metric-val">0 crates</span>
               <span class="metric-label">External dependencies in <code>skylang-e3</code> / <code>core</code> / <code>wasm</code></span>
             </div>
             <div class="metric-card">
-              <span class="metric-val">IR v1.5</span>
-              <span class="metric-label">Source-bound <code>skylang.proof_cert.v2</code> certificates</span>
-            </div>
-            <div class="metric-card">
               <span class="metric-val">100% Local</span>
-              <span class="metric-label">Real Rust Wasm prover running in your browser tab</span>
+              <span class="metric-label">Rust Wasm prover and brownfield importer in this tab</span>
             </div>
           </div>
         </div>
@@ -112,6 +115,7 @@
               <button type="button" class="pg-pill active" data-pg-scenario="reserve">01 · Reserve Floor Bypass</button>
               <button type="button" class="pg-pill" data-pg-scenario="support">02 · Support IDOR + State Jump</button>
               <button type="button" class="pg-pill" data-pg-scenario="forge">03 · Forge (.z) Fee Kernel</button>
+              <button type="button" class="pg-pill" data-pg-scenario="guard">04 · Agent Guardrail (v1.8 Guard)</button>
             </div>
             <div class="pg-actions">
               <button type="button" id="pg-btn-unit" class="btn btn-secondary">Run Unit Test (Happy Path)</button>
@@ -138,10 +142,62 @@
                 <button type="button" class="pg-tab active" data-pg-tab="diagnostics">Diagnostics</button>
                 <button type="button" class="pg-tab" data-pg-tab="sql">PostgreSQL DDL / Clay</button>
                 <button type="button" class="pg-tab" data-pg-tab="ts">TypeScript Router</button>
+                <button type="button" class="pg-tab" data-pg-tab="rust">Rust (Axum)</button>
+                <button type="button" class="pg-tab" data-pg-tab="go">Go (pgx/v5)</button>
                 <button type="button" class="pg-tab" data-pg-tab="cert">Proof Cert v2</button>
               </div>
 
               <pre id="pg-output" class="pg-output">Waiting for skylang_wasm.wasm...</pre>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="import" class="section">
+        <div class="container">
+          <div class="section-header pg-header-row">
+            <div>
+              <h2>Drop Your Existing SQL, Prisma, or Express -&gt; Verified <code>.lx</code> in 1 Click</h2>
+              <p>
+                <code>skylang import</code> runs 100% client-side inside <code>skylang_wasm.wasm</code> (zero server
+                round-trips). It emits a constructive-E3-verified starter spec and a deterministic
+                <code>skylang.lift_plan.v1</code> checklist for your team or AI coding agent.
+              </p>
+            </div>
+            <span id="imp-wasm-badge" class="status-pill">browser importer ready</span>
+          </div>
+
+          <div class="pg-toolbar">
+            <div class="pg-scenarios" role="tablist" aria-label="Brownfield Import Presets">
+              <button type="button" class="pg-pill active" data-imp-kind="sql">PostgreSQL Ledger DDL</button>
+              <button type="button" class="pg-pill" data-imp-kind="prisma">Prisma Multi-Tenant</button>
+              <button type="button" class="pg-pill" data-imp-kind="express">Express Payout Route</button>
+            </div>
+            <div class="pg-actions">
+              <button type="button" id="imp-btn-run" class="btn btn-primary">Import to Loom (.lx)</button>
+              <button type="button" id="imp-send-prover" class="btn btn-secondary" disabled>
+                Open in Prover &amp; Inspect Rust/Go/TS
+              </button>
+            </div>
+          </div>
+
+          <div class="imp-grid">
+            <div class="pg-editor-wrap">
+              <textarea id="imp-source" class="pg-editor" spellcheck="false" aria-label="Brownfield source input"></textarea>
+            </div>
+
+            <div class="pg-inspector">
+              <div id="imp-verdict" class="imp-verdict">
+                <strong id="imp-verdict-title">Waiting for skylang_wasm.wasm...</strong>
+                <span id="imp-verdict-meta"></span>
+              </div>
+
+              <div class="pg-tabs" role="tablist">
+                <button type="button" class="pg-tab active" data-imp-tab="lx">Generated .lx</button>
+                <button type="button" class="pg-tab" data-imp-tab="plan">Agent Lift Plan (v1)</button>
+              </div>
+
+              <pre id="imp-output" class="pg-output">Select a preset or paste SQL, Prisma, or Express source.</pre>
             </div>
           </div>
         </div>
@@ -153,7 +209,7 @@
             <h2>Four Architecture Pillars</h2>
             <p>
               Determinism and formal verification only (zero LLMs inside the compiler). E3 keeps the trusted checking
-              kernel small while Z3 automates discharge and counterexamples outside the product TCB.
+              kernel small while optional external Z3 automates discharge and counterexamples outside the product TCB.
             </p>
           </div>
           <div class="grid-2">
@@ -162,9 +218,11 @@
               <h3>Polyglot Weaving Frame</h3>
               <p>
                 Model entities, invariants, finite-enum <code>transitions</code>, tenant/role <code>policy</code> rules,
-                refinement types, read-side queries (<code>include</code>, cursor <code>Page</code>, aggregates),
-                durable PostgreSQL sagas, effect-safe <code>fabric</code> boundaries, and Verified Screens
-                (<code>scope</code>, <code>mirrors</code>, <code>canDispatch</code>) with multi-file <code>import</code>.
+                typed <code>error</code> and reusable <code>guard</code> blocks (<code>uses</code>),
+                <code>default principal</code>, read queries (<code>include</code>, cursor <code>Page</code>,
+                aggregates), durable PostgreSQL sagas, <code>cron</code> jobs, SSE <code>seam</code> routes, and
+                Verified Screens (<code>when</code>, exhaustive <code>on reject</code>, <code>scope</code>,
+                <code>mirrors</code>, <code>canDispatch</code>).
               </p>
             </article>
             <article class="card">
@@ -172,8 +230,9 @@
               <h3>Verified Compute to WebAssembly 1.0</h3>
               <p>
                 Write systems arithmetic, bounded loops (<code>invariant</code> + <code>decreases</code>), or
-                fuel-trapped <code>unbounded fn</code> kernels in Forge, discharge safe 64-bit arithmetic, and lower
-                through Clay IR directly into deterministic Wasm 1.0 modules.
+                fuel-trapped <code>unbounded fn</code> kernels in Forge. The zero-dependency Rust
+                <code>forge_wasm</code> compiler verifies safe 64-bit arithmetic and lowers through Clay IR directly
+                into deterministic Wasm 1.0 modules.
               </p>
             </article>
             <article class="card">
@@ -182,19 +241,32 @@
               <p>
                 Collapse admissible specs cleanly with <code>skylang worlds</code>, <code>skylang collapse</code>, and
                 <code>system Impl refines Spec</code>. Detect contradictory rules early (<code>DoF = 0</code>), gate
-                schema migrations (<code>LXM001</code>), and merge parallel semantic edits via <code>WorldDiff</code>.
+                schema migrations (<code>LXM001</code>), and merge parallel semantic edits via <code>WorldDiff</code>
+                (<code>skylang merge</code>).
               </p>
             </article>
             <article class="card">
-              <div class="card-kicker">04 · Re-locked E3 v2 TCB</div>
-              <h3>Small Zero-Dep Rust &amp; Wasm Checkers</h3>
+              <div class="card-kicker">04 · Re-locked E3 v2 TCB &amp; Multi-Target Emitters</div>
+              <h3>One Static Binary, Three Backends</h3>
               <p>
                 <code>skylang-e3</code>, <code>skylang-core</code>, and <code>skylang-wasm</code> check source-bound
                 <code>skylang.proof_cert.v2</code> certificates (<code>Contract IR v1.5</code>:
                 <code>ir_farkas</code>, <code>ir_transitions</code>, <code>ir_policy</code>,
-                <code>ir_non_vacuity</code>) natively and client-side in your browser, with Z3 as the host oracle.
+                <code>ir_non_vacuity</code>) natively and in Wasm, and emit Node/Express, Rust Axum, or Go
+                <code>pgx/v5</code>.
               </p>
             </article>
+          </div>
+          <div class="callout-card">
+            <div class="card-kicker">Dogfood · SkyLang Powering SkyLang</div>
+            <h3><code>services/registry/</code> control plane with live compiled Rust fabric</h3>
+            <p>
+              <code>SkyLangRegistryCore.lx</code>, <code>SkyLangRegistry.lx</code>, and the compiled Rust
+              <code>CertVerifier</code> fabric execute durable <code>VerifyAndPublish</code> sagas with reverse
+              compensation across Node/Express, Rust Axum, and Go <code>pgx/v5</code> targets tested against live
+              PostgreSQL 16 in CI, with container and Fly.io deploy packaging under
+              <code>services/registry/deploy/</code>.
+            </p>
           </div>
         </div>
       </section>
@@ -202,29 +274,35 @@
       <section id="quickstart" class="section">
         <div class="container">
           <div class="section-header">
-            <h2>Get Started in Two Minutes</h2>
+            <h2>Get Started in Two Minutes (Zero Python Required)</h2>
             <p>
-              Run zero-install verification in SkyLang Academy or scaffold a local Loom + Forge service from source.
+              Download the static <code>skylang v1.8.0</code> binary from GitHub Releases or build via Cargo, import an
+              existing repository, verify fail-closed, and emit Node, Rust, or Go in one command.
             </p>
           </div>
           <div class="quickstart-box">
-            <pre><code>git clone https://github.com/connerkup/skylang.git
-cd skylang
-python -m venv .venv
-# Activate .venv, then install:
-pip install -e ".[dev]"
+            <pre><code># Download static binary from v1.8.0 Releases (Linux musl, macOS arm64, Windows x64)
+# or build from source:
+cargo install --path rust/crates/skylang-core --bin skylang
 
 skylang doctor
-skylang init my-ledger
-skylang check my-ledger
-skylang build my-ledger --out my-ledger/dist
-skylang verify-cert my-ledger/dist/proof_cert.json --native --source my-ledger</code></pre>
+skylang import project ./my-express-app --out ./lifted-spec
+skylang check ./lifted-spec --no-z3
+skylang build ./lifted-spec --target node --out ./dist-node
+skylang build ./lifted-spec --target rust --out ./dist-rust
+skylang build ./lifted-spec --target go --out ./dist-go
+skylang verify-cert ./dist-node/proof_cert.json --strict-no-oracle --source ./lifted-spec
+skylang mcp --root ./lifted-spec
+skylang studio ./lifted-spec</code></pre>
             <div class="cta-row">
-              <a class="btn btn-primary" href="https://learn.skylang.dev/?mode=demo">
-                Open 60s Demo &amp; 22-Lesson Academy
+              <a class="btn btn-primary" href="https://learn.skylang.dev/?mode=import">
+                Open Import App in Academy IDE
               </a>
-              <a class="btn btn-secondary" href="https://github.com/connerkup/skylang/blob/main/docs/ROADMAP.md">
-                Read Architecture Roadmap
+              <a class="btn btn-secondary" href="https://github.com/connerkup/skylang/releases/tag/v1.8.0">
+                Download v1.8.0 Static Binaries
+              </a>
+              <a class="btn btn-secondary" href="https://github.com/connerkup/skylang/blob/main/docs/V1_8_RELEASE_NOTES.md">
+                Read v1.8.0 Release Notes
               </a>
             </div>
           </div>
@@ -234,7 +312,7 @@ skylang verify-cert my-ledger/dist/proof_cert.json --native --source my-ledger</
 
     <footer class="site-footer">
       <div class="container footer-row">
-        <span>SkyLang · Open-source MIT · Built for deterministic verification.</span>
+        <span>SkyLang v1.8.0 · Open-source MIT · Built for deterministic verification.</span>
         <div class="footer-links">
           <a href="https://github.com/connerkup/skylang">Repository</a>
           <a href="https://learn.skylang.dev">Academy</a>

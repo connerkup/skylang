@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from "react";
 import { CodeEditor } from "./components/CodeEditor";
 import { DemoWorkspace } from "./components/DemoWorkspace";
 import { ForgeClayInspector } from "./components/ForgeClayInspector";
+import { ImportWorkspace } from "./components/ImportWorkspace";
 import { InspectorPane } from "./components/InspectorPane";
 import { LessonPane } from "./components/LessonPane";
 import { SyllabusDrawer } from "./components/SyllabusDrawer";
@@ -41,16 +42,19 @@ export function App() {
     }
   });
 
-  const [mode, setMode] = useState<"demo" | "learn" | "sandbox">(() => {
+  const [mode, setMode] = useState<"demo" | "import" | "learn" | "sandbox">(() => {
     if (typeof window !== "undefined") {
       const params = new URLSearchParams(window.location.search);
       const q = params.get("mode");
-      if (q === "learn" || q === "sandbox" || q === "demo") return q;
+      if (q === "learn" || q === "sandbox" || q === "demo" || q === "import") return q;
       if (window.location.pathname.startsWith("/demo")) return "demo";
+      if (window.location.pathname.startsWith("/import")) return "import";
     }
     return completedIds.size === 0 ? "demo" : "learn";
   });
   const [demoElapsedMs, setDemoElapsedMs] = useState<number | null>(null);
+  const [importElapsedMs, setImportElapsedMs] = useState<number | null>(null);
+  const [importedName, setImportedName] = useState<string>("ImportedSystem");
   const [sandboxLang, setSandboxLang] = useState<SandboxLang>("loom");
   const [lessonIdx, setLessonIdx] = useState(0);
   const [sandboxId, setSandboxId] = useState(SANDBOX_TEMPLATES[0].id);
@@ -114,7 +118,7 @@ export function App() {
 
   // Debounced live verification on edit
   useEffect(() => {
-    if (mode === "demo") return;
+    if (mode === "demo" || mode === "import") return;
     const timer = setTimeout(() => {
       void runVerify(source, activeLang);
     }, 90);
@@ -180,7 +184,7 @@ export function App() {
     return SANDBOX_TEMPLATES;
   }
 
-  function handleModeChange(next: "demo" | "learn" | "sandbox") {
+  function handleModeChange(next: "demo" | "import" | "learn" | "sandbox") {
     setMode(next);
     setFocusLine(null);
     setHoverInfo(null);
@@ -233,11 +237,13 @@ export function App() {
   const activeElapsedMs =
     mode === "demo"
       ? demoElapsedMs
-      : activeLang === "forge"
-        ? (forgeAnalysis?.elapsed_ms ?? null)
-        : activeLang === "clay"
-          ? (clayAnalysis?.elapsed_ms ?? null)
-          : (analysis?.elapsed_ms ?? null);
+      : mode === "import"
+        ? importElapsedMs
+        : activeLang === "forge"
+          ? (forgeAnalysis?.elapsed_ms ?? null)
+          : activeLang === "clay"
+            ? (clayAnalysis?.elapsed_ms ?? null)
+            : (analysis?.elapsed_ms ?? null);
 
   return (
     <div className="app-shell">
@@ -259,6 +265,18 @@ export function App() {
           onOpenGuidedPath={() => handleModeChange("learn")}
           onOpenSandbox={() => handleModeChange("sandbox")}
           onElapsedMsChange={setDemoElapsedMs}
+          onWasmReadyChange={setWasmReady}
+        />
+      ) : mode === "import" ? (
+        <ImportWorkspace
+          onOpenInSandbox={(lx, sysName) => {
+            setImportedName(sysName);
+            setMode("sandbox");
+            setSandboxLang("loom");
+            setSandboxId("custom-imported");
+            setSource(lx);
+          }}
+          onElapsedMsChange={setImportElapsedMs}
           onWasmReadyChange={setWasmReady}
         />
       ) : (
@@ -339,6 +357,9 @@ export function App() {
                 >
                   {sandboxId === "custom-lowered" && (
                     <option value="custom-lowered">Lowered Clay (from Forge)</option>
+                  )}
+                  {sandboxId === "custom-imported" && (
+                    <option value="custom-imported">Imported: {importedName}</option>
                   )}
                   {templatesFor(sandboxLang).map((t) => (
                     <option key={t.id} value={t.id}>
