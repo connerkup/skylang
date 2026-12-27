@@ -2124,10 +2124,10 @@ fn emit_seam_handlers_go(
 \tw.Header().Set(\"Content-Type\", \"text/event-stream\")\n\
 \tw.Header().Set(\"Cache-Control\", \"no-cache\")\n\
 \tw.Header().Set(\"Connection\", \"keep-alive\")\n\
-\t_, _ = w.Write([]byte(\": connected\\n\\n\"))\n\
-\tfl.Flush()\n\
 \tch := s.sse.subscribe({})\n\
 \tdefer s.sse.unsubscribe({}, ch)\n\
+\t_, _ = w.Write([]byte(\": connected\\n\\n\"))\n\
+\tfl.Flush()\n\
 \tfor {{\n\
 \t\tselect {{\n\
 \t\tcase msg := <-ch:\n\
@@ -2438,6 +2438,14 @@ type statusRecorder struct {\n\
 func (sr *statusRecorder) WriteHeader(code int) {\n\
 \tsr.status = code\n\
 \tsr.ResponseWriter.WriteHeader(code)\n\
+}\n\n\
+func (sr *statusRecorder) Flush() {\n\
+\tif fl, ok := sr.ResponseWriter.(http.Flusher); ok {\n\
+\t\tfl.Flush()\n\
+\t}\n\
+}\n\n\
+func (sr *statusRecorder) Unwrap() http.ResponseWriter {\n\
+\treturn sr.ResponseWriter\n\
 }\n\n\
 func writeJSON(w http.ResponseWriter, status int, v any) {\n\
 \tw.Header().Set(\"Content-Type\", \"application/json\")\n\
@@ -2892,4 +2900,28 @@ CMD [\"app\"]\n";
     files.insert("Dockerfile".to_string(), dockerfile.to_string());
     files.insert("docker-compose.yml".to_string(), compose.to_string());
     Ok(files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::parse_source;
+
+    #[test]
+    fn status_recorder_forwards_flusher_and_unwrap() {
+        let src = r#"
+system MiniGo {
+  entity Item {
+    id: UUID
+    qty: Quantity
+  }
+  store Db: Relational<Item>
+}
+"#;
+        let prog = parse_source(src).expect("parse");
+        let files = emit_go_pgx_files(&prog.systems[0], "{}").expect("emit_go_pgx_files");
+        let main_go = files.get("main.go").expect("main.go");
+        assert!(main_go.contains("func (sr *statusRecorder) Flush()"));
+        assert!(main_go.contains("func (sr *statusRecorder) Unwrap() http.ResponseWriter"));
+    }
 }

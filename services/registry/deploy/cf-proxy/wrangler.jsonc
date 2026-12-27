@@ -1,0 +1,15 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "skylang-registry-proxy",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-01",
+  "routes": [
+    {
+      "pattern": "registry.skylang.dev",
+      "custom_domain": true
+    }
+  ],
+  "vars": {
+    "UPSTREAM_ORIGIN": "https://skylang-registry-clahck4c5a-uc.a.run.app"
+  }
+}

@@ -473,16 +473,19 @@ pub fn emit_sql(system: &System) -> Result<String, String> {
         }
     }
 
-    let has_exactly_once = sys
-        .contracts
-        .iter()
-        .any(|c| c.guarantees.iter().any(|g| g == "ExactlyOnce"));
-    if has_exactly_once {
+    let has_emit = sys.contracts.iter().any(|c| stmts_contain_emit(&c.body));
+    let has_contract_executions = has_emit
+        || sys.contracts.iter().any(|c| {
+            c.idempotency.is_some()
+                || c.guarantees
+                    .iter()
+                    .any(|g| matches!(g.as_str(), "ExactlyOnce" | "Idempotent"))
+        });
+    if has_contract_executions {
         chunks.push(
             "CREATE TABLE lx_contract_executions (\n    contract_name TEXT NOT NULL,\n    idempotency_key UUID NOT NULL,\n    request_hash CHAR(64) NOT NULL,\n    response JSONB,\n    http_status INT,\n    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),\n    completed_at TIMESTAMPTZ,\n    PRIMARY KEY (contract_name, idempotency_key),\n    CONSTRAINT lx_contract_execution_completed CHECK (\n      (response IS NULL AND http_status IS NULL AND completed_at IS NULL)\n      OR (response IS NOT NULL AND http_status IS NOT NULL AND completed_at IS NOT NULL)\n    )\n);".to_string(),
         );
     }
-    let has_emit = sys.contracts.iter().any(|c| stmts_contain_emit(&c.body));
     if has_emit {
         chunks.push(
             "CREATE TABLE lx_outbox (\n    event_id UUID PRIMARY KEY,\n    contract_name TEXT NOT NULL,\n    idempotency_key UUID NOT NULL,\n    effect_name TEXT NOT NULL,\n    payload JSONB NOT NULL,\n    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),\n    dispatching_at TIMESTAMPTZ,\n    dispatched_at TIMESTAMPTZ,\n    locked_by TEXT,\n    locked_until TIMESTAMPTZ,\n    attempts INT NOT NULL DEFAULT 0,\n    UNIQUE (contract_name, idempotency_key, effect_name),\n    FOREIGN KEY (contract_name, idempotency_key)\n      REFERENCES lx_contract_executions(contract_name, idempotency_key)\n);".to_string(),
@@ -786,4 +789,42 @@ pub fn emit_transition_sql(program: &Program) -> Result<BTreeMap<String, String>
         out.insert(transition.name.clone(), format!("{}\n", stmts.join("\n")));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::parse_source;
+
+    #[test]
+    fn idempotent_contract_emits_lx_contract_executions_table() {
+        let src = r#"
+system IdemLedger {
+  entity Account {
+    id: UUID
+    balance: Quantity
+    invariant nonneg: balance >= 0
+  }
+  store Db: Relational<Account>
+  contract Transfer(fromId: UUID, toId: UUID, amount: Quantity) {
+    guarantee: Atomic, Idempotent
+    onExecute {
+      src = Db.get(Account, fromId) else reject("NO_SRC")
+      dst = Db.get(Account, toId) else reject("NO_DST")
+      ensure src.balance >= amount else reject("INSUFFICIENT_FUNDS")
+      src.balance = src.balance - amount
+      dst.balance = dst.balance + amount
+      Db.save(src)
+      Db.save(dst)
+    }
+  }
+}
+"#;
+        let prog = parse_source(src).expect("parse");
+        let sql = emit_sql(&prog.systems[0]).expect("emit_sql");
+        assert!(
+            sql.contains("CREATE TABLE lx_contract_executions ("),
+            "{sql}"
+        );
+    }
 }

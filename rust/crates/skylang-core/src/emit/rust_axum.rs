@@ -488,7 +488,7 @@ fn emit_cargo_toml(pkg_name: &str, has_auth: bool, has_seams: bool, has_fabrics:
     let mut deps = format!(
         "axum = \"0.7\"\n\
 tokio = {{ version = \"1\", features = [{}] }}\n\
-sqlx = {{ version = \"0.8\", default-features = false, features = [\"runtime-tokio\", \"postgres\", \"json\"] }}\n\
+sqlx = {{ version = \"0.8\", default-features = false, features = [\"runtime-tokio\", \"tls-rustls\", \"postgres\", \"json\"] }}\n\
 serde = {{ version = \"1\", features = [\"derive\"] }}\n\
 serde_json = \"1\"\n\
 uuid = {{ version = \"1\", features = [\"v4\"] }}\n",
@@ -539,9 +539,21 @@ fn emit_principal_struct(p: &Principal, refinements: &BTreeMap<String, Refinemen
         format!("pub struct {sname} {{"),
     ];
     for f in &p.fields {
+        let ident = rs_ident(&f.name);
+        let raw_snake = snake_col(&f.name);
+        if f.name != ident {
+            if raw_snake != f.name {
+                lines.push(format!(
+                    "    #[serde(rename = {:?}, alias = {:?})]",
+                    f.name, raw_snake
+                ));
+            } else {
+                lines.push(format!("    #[serde(rename = {:?})]", f.name));
+            }
+        }
         lines.push(format!(
             "    pub {}: {},",
-            rs_ident(&f.name),
+            ident,
             rs_internal_type(&f.type_name, refinements)
         ));
     }
@@ -2791,8 +2803,12 @@ async fn main() {{\n\
         .ok()\n\
         .and_then(|s| s.parse().ok())\n\
         .unwrap_or(3000);\n\
+    let max_conns: u32 = std::env::var(\"DATABASE_MAX_CONNECTIONS\")\n\
+        .ok()\n\
+        .and_then(|s| s.parse().ok())\n\
+        .unwrap_or(10);\n\
     let pool = PgPoolOptions::new()\n\
-        .max_connections(10)\n\
+        .max_connections(max_conns)\n\
         .connect(&db_url)\n\
         .await\n\
         .expect(\"failed to connect to PostgreSQL\");\n\
@@ -2843,4 +2859,54 @@ CMD [\"app\"]\n"
     files.insert("Dockerfile".to_string(), dockerfile);
     files.insert("docker-compose.yml".to_string(), compose.to_string());
     Ok(files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::{Field, Span};
+
+    #[test]
+    fn principal_struct_emits_camel_rename_and_snake_alias() {
+        let p = Principal {
+            name: "Publisher".to_string(),
+            fields: vec![
+                Field {
+                    name: "id".to_string(),
+                    type_name: "UUID".to_string(),
+                    type_args: Vec::new(),
+                    span: Span::zero(),
+                },
+                Field {
+                    name: "orgId".to_string(),
+                    type_name: "UUID".to_string(),
+                    type_args: Vec::new(),
+                    span: Span::zero(),
+                },
+                Field {
+                    name: "type".to_string(),
+                    type_name: "String".to_string(),
+                    type_args: Vec::new(),
+                    span: Span::zero(),
+                },
+                Field {
+                    name: "role".to_string(),
+                    type_name: "Enum(Member, Admin)".to_string(),
+                    type_args: vec!["Member".to_string(), "Admin".to_string()],
+                    span: Span::zero(),
+                },
+            ],
+            span: Span::zero(),
+        };
+        let emitted = emit_principal_struct(&p, &BTreeMap::new());
+        assert!(emitted.contains("    pub id: String,\n"));
+        assert!(!emitted.contains("#[serde(rename = \"id\""));
+        assert!(emitted.contains(
+            "    #[serde(rename = \"orgId\", alias = \"org_id\")]\n    pub org_id: String,\n"
+        ));
+        assert!(emitted.contains("    #[serde(rename = \"type\")]\n    pub r#type: String,\n"));
+        assert!(!emitted.contains("alias = \"type\""));
+        assert!(emitted.contains("    pub role: String,\n"));
+        assert!(!emitted.contains("#[serde(rename = \"role\""));
+    }
 }

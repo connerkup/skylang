@@ -2,14 +2,14 @@
 
 Dogfood control-plane service defined in Loom (`.lx`) and compiled directly to Rust (`--target rust`), Go (`--target go`), or Node (`--target node`) on PostgreSQL 16 using the zero-Python `skylang` binary.
 
-Status: CI-verified against live PostgreSQL 16 across Node, Rust, and Go targets, and packaged for container deployment under `services/registry/deploy/` (not yet deployed to a public host).
+Status: Live at https://registry.skylang.dev (`--target rust` + compiled `CertVerifier` fabric on Google Cloud Run behind a Cloudflare Worker custom-domain proxy, backed by an isolated PostgreSQL 16 schema) and CI-verified against live PostgreSQL 16 across Node, Rust, and Go targets.
 
 ## Files
 
 - `SkyLangRegistryCore.lx`: Constructive-E3-verifiable core (`skylang check --no-z3` + `skylang verify-cert --strict-no-oracle --source`).
 - `SkyLangRegistry.lx`: Full service adding `RegistryEvents` atomic outbox emits, cursor-paginated queries, aggregates, live `CertVerifier` fabric invocation, and the durable `VerifyAndPublish` saga workflow with reverse compensation via `YankRelease`.
 - `fabrics/CertVerifier/`: Compiled Rust fabric executable invoked live by `VerifyAndPublish`'s `cert_step`. Rejects `obligationsCount <= 0` with `ZERO_OBLIGATIONS` (triggering compensation of `verify_step` via `YankRelease`) and returns deterministic digest `value * 31 + 7` otherwise.
-- `deploy/`: Ready-to-run zero-Python `Dockerfile`, `docker-compose.yml`, and `fly.toml`.
+- `deploy/`: Ready-to-run zero-Python `Dockerfile`, `docker-compose.yml`, `fly.toml`, and `deploy/cf-proxy/` (Cloudflare Worker custom-domain proxy for `registry.skylang.dev`).
 
 ## Build Locally (zero Python)
 
