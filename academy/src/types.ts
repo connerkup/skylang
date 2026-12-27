@@ -157,8 +157,45 @@ export interface WasmAnalysisResult {
   schema?: SystemSchema | null;
   emitted_sql: string;
   emitted_ts: string;
+  emitted_rust?: string;
+  emitted_go?: string;
   modules?: string[];
   origin_file?: Record<string, string>;
+  elapsed_ms: number;
+}
+
+export type ImportKind = "sql" | "prisma" | "express";
+
+export interface InferredInvariant {
+  entity: string;
+  name: string;
+  expr: string;
+}
+
+export interface LiftTask {
+  id: string;
+  category: string;
+  priority: string;
+  target: string;
+  reason: string;
+  suggested_lx: string;
+}
+
+export interface WasmImportResult {
+  ok: boolean;
+  error?: string;
+  schema?: string;
+  kind?: string;
+  system_name?: string;
+  entities_imported?: number;
+  contracts_imported?: number;
+  invariants_inferred?: InferredInvariant[];
+  lift_plan: LiftTask[];
+  warnings?: string[];
+  source_lx: string;
+  verified_e3: boolean;
+  check_obligations?: number;
+  check_diagnostics?: string[];
   elapsed_ms: number;
 }
 

@@ -1026,7 +1026,7 @@ fn seed_state_program(prog: &Program) -> String {
 
 /// Seed an initial deterministic relational store + default principal actor for `source`.
 pub fn seed_state_to_json(source: &str) -> String {
-    let prog = match parse_source(source) {
+    let mut prog = match parse_source(source) {
         Ok(p) => p,
         Err(e) => {
             return to_canonical_json(&obj(vec![
@@ -1035,6 +1035,7 @@ pub fn seed_state_to_json(source: &str) -> String {
             ]));
         }
     };
+    let _ = skylang_core::ergonomics::desugar_ergonomics(&mut prog);
     seed_state_program(&prog)
 }
 
@@ -1050,7 +1051,7 @@ pub fn seed_project_to_json(req_json: &str) -> String {
             ]));
         }
     };
-    let loaded = match crate::load_project_from_json_value(&req) {
+    let mut loaded = match crate::load_project_from_json_value(&req) {
         Ok(lp) => lp,
         Err(e) => {
             return to_canonical_json(&obj(vec![
@@ -1059,6 +1060,7 @@ pub fn seed_project_to_json(req_json: &str) -> String {
             ]));
         }
     };
+    let _ = skylang_core::ergonomics::desugar_ergonomics(&mut loaded.program);
     seed_state_program(&loaded.program)
 }
 

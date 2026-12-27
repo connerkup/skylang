@@ -25,7 +25,7 @@ interface DemoWorkspaceProps {
   onWasmReadyChange: (ready: boolean) => void;
 }
 
-type DemoTab = "proof" | "sql" | "ts" | "forge";
+type DemoTab = "proof" | "sql" | "ts" | "rust" | "go" | "forge";
 
 export function DemoWorkspace({
   onOpenGuidedPath,
@@ -301,6 +301,8 @@ export function DemoWorkspace({
                 ["proof", "Proof & Tamper Lab"],
                 ["sql", "PostgreSQL 16 DDL"],
                 ["ts", "TypeScript Router"],
+                ["rust", "Rust (Axum)"],
+                ["go", "Go (pgx/v5)"],
                 ...(scenario.forge ? ([["forge", "Forge -> Clay VM"]] as [DemoTab, string][]) : []),
               ] as [DemoTab, string][]
             ).map(([id, label]) => (
@@ -439,6 +441,30 @@ export function DemoWorkspace({
                 ) : (
                   <div className="empty-state">
                     <p>Blocked by fail-closed verification. Fix the invariant/policy bug to emit TypeScript routers.</p>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {tab === "rust" && (
+              <div style={{ marginTop: 12 }}>
+                {overallPassed && loomAnalysis?.emitted_rust ? (
+                  <pre className="code-output">{loomAnalysis.emitted_rust}</pre>
+                ) : (
+                  <div className="empty-state">
+                    <p>Blocked by fail-closed verification. Fix the invariant/policy bug to emit Rust Axum code.</p>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {tab === "go" && (
+              <div style={{ marginTop: 12 }}>
+                {overallPassed && loomAnalysis?.emitted_go ? (
+                  <pre className="code-output">{loomAnalysis.emitted_go}</pre>
+                ) : (
+                  <div className="empty-state">
+                    <p>Blocked by fail-closed verification. Fix the invariant/policy bug to emit Go pgx/v5 code.</p>
                   </div>
                 )}
               </div>

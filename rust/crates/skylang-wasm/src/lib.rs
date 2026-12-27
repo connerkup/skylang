@@ -9,6 +9,13 @@ use std::collections::BTreeMap;
 
 use skylang_core::ast::{Program, Span};
 use skylang_core::constructive::verify_program_constructive;
+use skylang_core::emit::go_pgx::emit_go_pgx_files;
+use skylang_core::emit::openapi::{emit_openapi_system, to_pretty_json};
+use skylang_core::emit::rust_axum::emit_rust_axum_files;
+use skylang_core::ergonomics::desugar_ergonomics;
+use skylang_core::import::express::import_express;
+use skylang_core::import::prisma::import_prisma;
+use skylang_core::import::sql::import_sql;
 use skylang_core::parser::parse_source;
 use skylang_core::project::{
     load_project_from_map, normalize_virtual_path, LoadedProject, ProjectError,
@@ -129,6 +136,8 @@ fn error_analysis_json(
     out.insert("schema".to_string(), JsonValue::Null);
     out.insert("emitted_sql".to_string(), JsonValue::Str(String::new()));
     out.insert("emitted_ts".to_string(), JsonValue::Str(String::new()));
+    out.insert("emitted_rust".to_string(), JsonValue::Str(String::new()));
+    out.insert("emitted_go".to_string(), JsonValue::Str(String::new()));
     to_canonical_json(&JsonValue::Object(out))
 }
 
@@ -137,23 +146,44 @@ fn analyze_program_to_json(
     modules: Option<&[String]>,
     origin_file: Option<&BTreeMap<String, String>>,
 ) -> String {
-    let rep = verify_program_constructive(prog);
+    let mut desugared = prog.clone();
+    if let Err(err) = desugar_ergonomics(&mut desugared) {
+        return error_analysis_json(&err.code, &err.message, None, err.span.line, err.span.col);
+    }
+    let rep = verify_program_constructive(&desugared);
     let mut out = rep.to_json().as_object().cloned().unwrap_or_default();
     if let Some(ref cert) = rep.proof_certificate {
-        let ir = skylang_core::contract_ir::contract_ir(prog);
+        let ir = skylang_core::contract_ir::contract_ir(&desugared);
         let chk = verify_proof_certificate(cert, true, ir.as_ref());
         out.insert("cert_verification".to_string(), chk.to_json());
     }
-    out.insert("symbols".to_string(), symbols_json(prog));
-    out.insert("schema".to_string(), runtime::schema_json(prog));
+    out.insert("symbols".to_string(), symbols_json(&desugared));
+    out.insert("schema".to_string(), runtime::schema_json(&desugared));
     out.insert(
         "emitted_sql".to_string(),
-        JsonValue::Str(emit_sql_preview(prog)),
+        JsonValue::Str(emit_sql_preview(&desugared)),
     );
     out.insert(
         "emitted_ts".to_string(),
-        JsonValue::Str(emit_ts_preview(prog)),
+        JsonValue::Str(emit_ts_preview(&desugared)),
     );
+    let (emitted_rust, emitted_go) = if rep.passed && !desugared.systems.is_empty() {
+        let sys = &desugared.systems[0];
+        let openapi = to_pretty_json(&emit_openapi_system(sys), 2);
+        let rs = emit_rust_axum_files(sys, &openapi)
+            .ok()
+            .and_then(|mut m| m.remove("src/lib.rs"))
+            .unwrap_or_default();
+        let go = emit_go_pgx_files(sys, &openapi)
+            .ok()
+            .and_then(|mut m| m.remove("main.go"))
+            .unwrap_or_default();
+        (rs, go)
+    } else {
+        (String::new(), String::new())
+    };
+    out.insert("emitted_rust".to_string(), JsonValue::Str(emitted_rust));
+    out.insert("emitted_go".to_string(), JsonValue::Str(emitted_go));
     if let Some(mods) = modules {
         out.insert(
             "modules".to_string(),
@@ -253,6 +283,18 @@ fn keyword_hover(token: &str) -> Option<&'static str> {
         "get" => Some("Db.get(Entity, id) else \"CODE\" — Loads one row by ID (SELECT ... FOR UPDATE in Postgres) or stops with \"CODE\"."),
         "save" => Some("Db.save(row) — Persists your modified entity row back into the store inside the transaction."),
         "if" | "elif" => Some("if / elif / else — Path-sensitive conditional branch; SkyLang proves invariants hold on every branch."),
+        "error" => Some("error Name(field: Type): Declares a typed domain rejection case usable in contracts, guards, and exhaustive screen on reject handlers."),
+        "guard" => Some("guard name(args): Reusable, hygienic precondition block expanded into contracts via uses name(...)."),
+        "uses" => Some("uses guardName(...): Composes a declared guard precondition into a contract before execution."),
+        "default" => Some("default principal actor: Actor: Supplies an implicit authenticated caller parameter to contracts and workflows."),
+        "caller" => Some("caller: Implicit authenticated principal injected when default principal is declared."),
+        "Text" => Some("Text: Unbounded UTF-8 string value (PostgreSQL TEXT / TypeScript string)."),
+        "cron" => Some("cron schedule: Triggers a workflow on a schedule with constant-time authenticated webhook execution."),
+        "retry_policy" => Some("retry_policy name: Declares reusable retry count and backoff parameters for workflow steps."),
+        "screen" => Some("screen Name via Stitch: Declares a verified client state machine with typed state, route, and event handlers."),
+        "when" => Some("when condition: XState-style screen guard block restricting event dispatch to valid states."),
+        "mirrors" => Some("mirrors Entity.field: Tracks server entity fields in screen state so preconditions and canDispatch stay sound."),
+        "scope" => Some("scope key: Partitions screen state and collections by active tenant or record so cross-scope drift is impossible."),
         _ => None,
     }
 }
@@ -596,4 +638,157 @@ pub unsafe extern "C" fn wasm_seed_project(ptr: *const u8, len: usize) -> u64 {
     let slice = if ptr.is_null() || len == 0 { &[] } else { std::slice::from_raw_parts(ptr, len) };
     let s = std::str::from_utf8(slice).unwrap_or("");
     pack_output(runtime::seed_project_to_json(s))
+}
+
+fn import_error_json(msg: &str) -> String {
+    let mut m = BTreeMap::new();
+    m.insert("ok".to_string(), JsonValue::Bool(false));
+    m.insert("error".to_string(), JsonValue::Str(msg.to_string()));
+    m.insert("source_lx".to_string(), JsonValue::Str(String::new()));
+    m.insert("lift_plan".to_string(), JsonValue::Array(Vec::new()));
+    m.insert("verified_e3".to_string(), JsonValue::Bool(false));
+    to_canonical_json(&JsonValue::Object(m))
+}
+
+/// Brownfield import entrypoint for browser Wasm:
+/// `{kind: "sql"|"prisma"|"express", source: "...", name?: "..."}`.
+pub fn import_to_json(req_json: &str) -> String {
+    let req = match parse_json(req_json) {
+        Ok(v) => v,
+        Err(e) => return import_error_json(&format!("invalid JSON request: {e}")),
+    };
+    let kind = req.get("kind").and_then(JsonValue::as_str).unwrap_or("");
+    let source = req.get("source").and_then(JsonValue::as_str).unwrap_or("");
+    let name_opt = req
+        .get("name")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let res = match kind {
+        "sql" => import_sql(source, name_opt),
+        "prisma" => import_prisma(source, name_opt),
+        "express" => import_express(source, name_opt),
+        other => {
+            return import_error_json(&format!(
+                "unsupported import kind '{other}' (expected sql, prisma, or express)"
+            ));
+        }
+    };
+    match res {
+        Ok(imported) => {
+            let mut obj = imported.to_json().as_object().cloned().unwrap_or_default();
+            obj.insert("ok".to_string(), JsonValue::Bool(true));
+            to_canonical_json(&JsonValue::Object(obj))
+        }
+        Err(err) => import_error_json(&err),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wasm_import(ptr: *const u8, len: usize) -> u64 {
+    let slice = if ptr.is_null() || len == 0 {
+        &[]
+    } else {
+        std::slice::from_raw_parts(ptr, len)
+    };
+    let s = std::str::from_utf8(slice).unwrap_or("");
+    pack_output(import_to_json(s))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{analyze_to_json, import_to_json};
+    use skylang_e3::json::{parse_json, JsonValue};
+
+    #[test]
+    fn import_to_json_supports_sql_prisma_and_express() {
+        let cases = [
+            (
+                "sql",
+                "CREATE TABLE wallets (id UUID PRIMARY KEY, balance BIGINT NOT NULL CHECK (balance >= 0));",
+            ),
+            (
+                "prisma",
+                "model Account {\n  id String @id @default(uuid())\n  orgId String\n  balance Int\n}\n",
+            ),
+            (
+                "express",
+                "app.post('/api/payouts', requireAuth, async (req, res) => {\n  const { id, amount } = req.body;\n  res.json({ ok: true });\n});\n",
+            ),
+        ];
+        for (kind, src) in cases {
+            let mut req = std::collections::BTreeMap::new();
+            req.insert("kind".to_string(), JsonValue::Str(kind.to_string()));
+            req.insert("source".to_string(), JsonValue::Str(src.to_string()));
+            let raw = import_to_json(&skylang_e3::json::to_canonical_json(&JsonValue::Object(req)));
+            let parsed = parse_json(&raw).expect("valid JSON");
+            assert_eq!(parsed.get("ok").and_then(JsonValue::as_bool), Some(true), "{kind}: {raw}");
+            assert_eq!(
+                parsed.get("verified_e3").and_then(JsonValue::as_bool),
+                Some(true),
+                "{kind}: {raw}"
+            );
+            let lx = parsed
+                .get("source_lx")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("");
+            assert!(!lx.is_empty(), "{kind} produced empty source_lx");
+        }
+    }
+
+    #[test]
+    fn analyze_desugars_v18_guards_and_emits_rust_and_go_fail_closed() {
+        let fixed = r#"
+system GuardedVault {
+  dof: 1
+  error NotFound
+  error Forbidden
+  error BadAmount
+  error InsufficientFunds
+  principal Operator {
+    id: UUID
+    orgId: UUID
+    role: Enum(Viewer, Approver)
+  }
+  default principal Operator
+  entity Vault {
+    id: UUID
+    orgId: UUID
+    balance: Quantity
+    invariant nonneg: balance >= 0
+  }
+  store Db: Relational<Vault>
+  policy org_approver on Vault: actor.orgId == row.orgId && actor.role == Approver
+  guard ApproverGuard(amt: Quantity) {
+    ensure caller.role == Approver else reject(Forbidden)
+    ensure amt >= 1 && amt <= 10000 else reject(BadAmount)
+  }
+  contract Withdraw(id: UUID, amount: Quantity) uses ApproverGuard(amount) {
+    guarantee: Atomic
+    onExecute {
+      v = Db.get(Vault, id) else reject(NotFound)
+      ensure caller.orgId == v.orgId else reject(Forbidden)
+      let next_bal: Quantity = v.balance - amount
+      ensure next_bal >= 0 else reject(InsufficientFunds)
+      v.balance = next_bal
+      Db.save(v)
+    }
+  }
+}
+"#;
+        let ok_raw = analyze_to_json(fixed);
+        let ok_val = parse_json(&ok_raw).expect("valid JSON");
+        assert_eq!(ok_val.get("passed").and_then(JsonValue::as_bool), Some(true), "{ok_raw}");
+        let rust_code = ok_val.get("emitted_rust").and_then(JsonValue::as_str).unwrap_or("");
+        let go_code = ok_val.get("emitted_go").and_then(JsonValue::as_str).unwrap_or("");
+        assert!(rust_code.contains("Router") && rust_code.contains("PgPool"), "missing Rust Axum preview");
+        assert!(go_code.contains("package main") && go_code.contains("pgxpool"), "missing Go pgx preview");
+
+        let buggy = fixed.replace(" uses ApproverGuard(amount)", "");
+        let bad_raw = analyze_to_json(&buggy);
+        let bad_val = parse_json(&bad_raw).expect("valid JSON");
+        assert_eq!(bad_val.get("passed").and_then(JsonValue::as_bool), Some(false), "{bad_raw}");
+        assert_eq!(bad_val.get("emitted_rust").and_then(JsonValue::as_str), Some(""));
+        assert_eq!(bad_val.get("emitted_go").and_then(JsonValue::as_str), Some(""));
+    }
 }

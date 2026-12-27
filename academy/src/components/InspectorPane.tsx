@@ -12,6 +12,7 @@ interface InspectorPaneProps {
 }
 
 type Tab = "run" | "emit" | "certificate" | "outline";
+type EmitTarget = "sql" | "ts" | "rust" | "go";
 
 export function InspectorPane({
   source,
@@ -21,6 +22,7 @@ export function InspectorPane({
   onLiveRunTested,
 }: InspectorPaneProps) {
   const [tab, setTab] = useState<Tab>("run");
+  const [emitTarget, setEmitTarget] = useState<EmitTarget>("sql");
   const [tamperMode, setTamperMode] = useState<"valid" | "root_hash" | "witness" | "oracle">("valid");
   const [tamperResult, setTamperResult] = useState<CertVerifyResult | null>(null);
   const [tamperJson, setTamperJson] = useState<string>("");
@@ -60,7 +62,7 @@ export function InspectorPane({
         {(
           [
             ["run", "Live Run"],
-            ["emit", "SQL + TS"],
+            ["emit", "Emit Targets"],
             ["certificate", "Certificate"],
             ["outline", "Outline"],
           ] as [Tab, string][]
@@ -178,18 +180,65 @@ export function InspectorPane({
 
         {analysis && tab === "emit" && (
           <div className="stack">
-            <div className="stack-sm">
-              <h4>PostgreSQL 16 DDL Preview (schema.sql)</h4>
-              <pre className="code-preview">
-                <code>{analysis.emitted_sql || "-- Fix parse errors to emit SQL"}</code>
-              </pre>
+            <div className="emit-switch" role="group" aria-label="Emit Target">
+              {(
+                [
+                  ["sql", "PostgreSQL"],
+                  ["ts", "TypeScript"],
+                  ["rust", "Rust Axum"],
+                  ["go", "Go pgx/v5"],
+                ] as [EmitTarget, string][]
+              ).map(([tid, label]) => (
+                <button
+                  key={tid}
+                  type="button"
+                  className={`btn-xs ${emitTarget === tid ? "active" : ""}`}
+                  onClick={() => setEmitTarget(tid)}
+                >
+                  {label}
+                </button>
+              ))}
             </div>
-            <div className="stack-sm">
-              <h4>TypeScript Express/Knex Preview (routers.ts)</h4>
-              <pre className="code-preview">
-                <code>{analysis.emitted_ts || "// Fix parse errors to emit TypeScript"}</code>
-              </pre>
-            </div>
+            {emitTarget === "sql" && (
+              <div className="stack-sm">
+                <h4>PostgreSQL 16 DDL Preview (schema.sql)</h4>
+                <pre className="code-preview">
+                  <code>{analysis.emitted_sql || "-- Fix parse errors to emit SQL"}</code>
+                </pre>
+              </div>
+            )}
+            {emitTarget === "ts" && (
+              <div className="stack-sm">
+                <h4>TypeScript Express/Knex Preview (routers.ts)</h4>
+                <pre className="code-preview">
+                  <code>{analysis.emitted_ts || "// Fix parse errors to emit TypeScript"}</code>
+                </pre>
+              </div>
+            )}
+            {emitTarget === "rust" && (
+              <div className="stack-sm">
+                <h4>Rust Axum + SQLx Preview (src/lib.rs)</h4>
+                <pre className="code-preview">
+                  <code>
+                    {analysis.passed && analysis.emitted_rust
+                      ? analysis.emitted_rust
+                      : "// Blocked by fail-closed verification until all obligations pass."}
+                  </code>
+                </pre>
+              </div>
+            )}
+            {emitTarget === "go" && (
+              <div className="stack-sm">
+                <h4>Go net/http + pgx/v5 Preview (main.go)</h4>
+                <pre className="code-preview">
+                  <code>
+                    {analysis.passed && analysis.emitted_go
+                      ? analysis.emitted_go
+                      : "// Blocked by fail-closed verification until all obligations pass."}
+                  </code>
+                </pre>
+              </div>
+            )}
           </div>
         )}
 

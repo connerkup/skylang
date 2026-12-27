@@ -129,6 +129,149 @@ const SCENARIOS = {
 }`,
     forgeCall: { fnName: "compute_fee_bps", args: { amount: 10000, bps: 250 } },
   },
+  guard: {
+    title: "04 · Agent Guardrail (v1.8 Guard)",
+    kind: "loom",
+    explain:
+      "AI agent refactored Withdraw using v1.8 error, guard, and default principal, but accidentally dropped `uses ApproverGuard(amount)` from the contract header. Happy-path test passes; E3 halts fail-closed on org_approver before emitting SQL, TS, Rust, or Go.",
+    buggy: `system GuardedVault {
+  dof: 1
+  error NotFound
+  error Forbidden
+  error BadAmount
+  error InsufficientFunds
+  principal Operator {
+    id: UUID
+    orgId: UUID
+    role: Enum(Viewer, Approver)
+  }
+  default principal Operator
+  entity Vault {
+    id: UUID
+    orgId: UUID
+    balance: Quantity
+    invariant nonneg: balance >= 0
+  }
+  store Db: Relational<Vault>
+  policy org_approver on Vault: actor.orgId == row.orgId && actor.role == Approver
+  guard ApproverGuard(amt: Quantity) {
+    ensure caller.role == Approver else reject(Forbidden)
+    ensure amt >= 1 && amt <= 10000 else reject(BadAmount)
+  }
+  // BUG: agent dropped \`uses ApproverGuard(amount)\` from contract header!
+  contract Withdraw(id: UUID, amount: Quantity) {
+    guarantee: Atomic
+    onExecute {
+      v = Db.get(Vault, id) else reject(NotFound)
+      ensure caller.orgId == v.orgId else reject(Forbidden)
+      let next_bal: Quantity = v.balance - amount
+      ensure next_bal >= 0 else reject(InsufficientFunds)
+      v.balance = next_bal
+      Db.save(v)
+    }
+  }
+}`,
+    fixed: `system GuardedVault {
+  dof: 1
+  error NotFound
+  error Forbidden
+  error BadAmount
+  error InsufficientFunds
+  principal Operator {
+    id: UUID
+    orgId: UUID
+    role: Enum(Viewer, Approver)
+  }
+  default principal Operator
+  entity Vault {
+    id: UUID
+    orgId: UUID
+    balance: Quantity
+    invariant nonneg: balance >= 0
+  }
+  store Db: Relational<Vault>
+  policy org_approver on Vault: actor.orgId == row.orgId && actor.role == Approver
+  guard ApproverGuard(amt: Quantity) {
+    ensure caller.role == Approver else reject(Forbidden)
+    ensure amt >= 1 && amt <= 10000 else reject(BadAmount)
+  }
+  contract Withdraw(id: UUID, amount: Quantity) uses ApproverGuard(amount) {
+    guarantee: Atomic
+    onExecute {
+      v = Db.get(Vault, id) else reject(NotFound)
+      ensure caller.orgId == v.orgId else reject(Forbidden)
+      let next_bal: Quantity = v.balance - amount
+      ensure next_bal >= 0 else reject(InsufficientFunds)
+      v.balance = next_bal
+      Db.save(v)
+    }
+  }
+}`,
+    unitTest: {
+      contract: "Withdraw",
+      label: "Same-org Approver withdraws 100 from 500 vault",
+      state: { Vault: [{ id: "v-1", orgId: "org-1", balance: 500 }] },
+      args: {
+        caller: { id: "actor-1", orgId: "org-1", role: "Approver" },
+        id: "v-1",
+        amount: 100,
+      },
+    },
+  },
+};
+
+const IMPORT_PRESETS = {
+  sql: {
+    name: "LedgerImport",
+    source: `CREATE TABLE accounts (
+  id UUID PRIMARY KEY,
+  org_id UUID NOT NULL,
+  owner_email TEXT NOT NULL UNIQUE,
+  balance BIGINT NOT NULL CHECK (balance >= 0),
+  status TEXT NOT NULL CHECK (status IN ('Active', 'Frozen'))
+);
+
+CREATE TABLE transfers (
+  id UUID PRIMARY KEY,
+  account_id UUID NOT NULL REFERENCES accounts(id),
+  amount BIGINT NOT NULL CHECK (amount > 0)
+);`,
+  },
+  prisma: {
+    name: "MultiTenantSaaS",
+    source: `model Workspace {
+  id        String         @id @default(uuid())
+  slug      String         @unique
+  seats     Int
+  status    WorkspaceState @default(Active)
+  invoices  Invoice[]
+}
+
+model Invoice {
+  id          String    @id @default(uuid())
+  workspaceId String
+  amountCents Int
+  paid        Boolean   @default(false)
+  workspace   Workspace @relation(fields: [workspaceId], references: [id])
+}
+
+enum WorkspaceState {
+  Active
+  Suspended
+}`,
+  },
+  express: {
+    name: "PayoutApi",
+    source: `app.post('/api/payouts', requireAuth, async (req, res) => {
+  const { id, amount } = req.body;
+  res.json({ ok: true });
+});
+
+app.get('/api/wallets/:id', requireAuth, async (req, res) => {
+  const { id } = req.params;
+  res.json({ id });
+});`,
+  },
 };
 
 const CHEAT_VACUOUS = `system VacuousTrap:
@@ -198,7 +341,35 @@ function callVerifyCert(exp, certJson, strict = true) {
   return JSON.parse(out);
 }
 
-function initPlayground() {
+function formatLiftPlan(res) {
+  const tasks = res.lift_plan || [];
+  const invs = res.invariants_inferred || [];
+  const lines = [
+    `schema: ${res.schema || "skylang.lift_plan.v1"}`,
+    `system: ${res.system_name || "unknown"}`,
+    `verified_e3: ${Boolean(res.verified_e3)} (${res.check_obligations ?? 0} obligations)`,
+    `invariants_inferred: ${invs.length}`,
+    "",
+  ];
+  for (const inv of invs) {
+    lines.push(`  invariant ${inv.entity}.${inv.name}: ${inv.expr}`);
+  }
+  if (invs.length > 0) lines.push("");
+  if (tasks.length === 0) {
+    lines.push("No follow-up lift tasks needed.");
+  } else {
+    lines.push(`lift_plan (${tasks.length} tasks for human or coding agent):`);
+    for (const t of tasks) {
+      lines.push(`  [${t.id}] ${t.priority}/${t.category} ${t.target}: ${t.reason}`);
+      if (t.suggested_lx) {
+        lines.push(`      suggested: ${t.suggested_lx}`);
+      }
+    }
+  }
+  return lines.join("\n");
+}
+
+function initPlaygroundAndImporter() {
   const editor = document.getElementById("pg-editor");
   const explain = document.getElementById("pg-explain");
   const verdict = document.getElementById("pg-verdict");
@@ -215,16 +386,21 @@ function initPlayground() {
   if (!editor || !verdict || !outputPre) return;
 
   let currentKey = "reserve";
+  let isCustomLoom = false;
   let isFixed = false;
   let activeTab = "diagnostics";
   let lastAnalysis = null;
   let debounceTimer = null;
 
+  function activeKind() {
+    return isCustomLoom ? "loom" : SCENARIOS[currentKey].kind;
+  }
+
   function renderOutput() {
     if (!lastAnalysis) return;
-    const sc = SCENARIOS[currentKey];
+    const kind = activeKind();
     if (activeTab === "sql") {
-      if (sc.kind === "forge") {
+      if (kind === "forge") {
         outputPre.textContent = lastAnalysis.passed && lastAnalysis.emitted_clay
           ? lastAnalysis.emitted_clay
           : "Blocked by fail-closed verification. Fix Forge bounds to lower to Clay IR.";
@@ -239,6 +415,18 @@ function initPlayground() {
       outputPre.textContent = lastAnalysis.passed && lastAnalysis.emitted_ts
         ? lastAnalysis.emitted_ts
         : "Blocked by fail-closed verification: zero TypeScript router code emitted while any obligation fails.";
+      return;
+    }
+    if (activeTab === "rust") {
+      outputPre.textContent = lastAnalysis.passed && lastAnalysis.emitted_rust
+        ? lastAnalysis.emitted_rust
+        : "Blocked by fail-closed verification: zero Rust Axum code emitted while any obligation fails.";
+      return;
+    }
+    if (activeTab === "go") {
+      outputPre.textContent = lastAnalysis.passed && lastAnalysis.emitted_go
+        ? lastAnalysis.emitted_go
+        : "Blocked by fail-closed verification: zero Go pgx/v5 code emitted while any obligation fails.";
       return;
     }
     if (activeTab === "cert") {
@@ -264,12 +452,12 @@ function initPlayground() {
   }
 
   async function runAnalyze() {
-    const sc = SCENARIOS[currentKey];
+    const kind = activeKind();
     const source = editor.value;
     try {
       const exp = await getWasm();
       const t0 = performance.now();
-      const res = sc.kind === "forge"
+      const res = kind === "forge"
         ? callPacked(exp, exp.wasm_analyze_forge, source)
         : callPacked(exp, exp.wasm_analyze, source);
       const elapsed = Math.round((performance.now() - t0) * 100) / 100;
@@ -295,12 +483,17 @@ function initPlayground() {
 
   function selectScenario(key) {
     currentKey = key;
+    isCustomLoom = false;
     isFixed = false;
     const sc = SCENARIOS[key];
     editor.value = sc.buggy;
     if (explain) explain.textContent = sc.explain;
-    if (btnFix) btnFix.textContent = "Apply 1-Line Fix";
+    if (btnFix) {
+      btnFix.disabled = false;
+      btnFix.textContent = "Apply 1-Line Fix";
+    }
     if (btnUnit) {
+      btnUnit.disabled = false;
       btnUnit.textContent = sc.kind === "forge" ? "Run Forge Kernel in VM" : "Run Unit Test (Happy Path)";
     }
     if (unitBanner) {
@@ -311,6 +504,30 @@ function initPlayground() {
       el.classList.toggle("active", el.getAttribute("data-pg-scenario") === key);
     });
     void runAnalyze();
+  }
+
+  function loadImportedLoom(sourceLx, label) {
+    isCustomLoom = true;
+    isFixed = false;
+    editor.value = sourceLx;
+    if (explain) {
+      explain.textContent = `Loaded imported Loom spec (${label}). Switch between PostgreSQL DDL, TypeScript, Rust (Axum), Go (pgx/v5), and Proof Cert v2.`;
+    }
+    if (btnFix) {
+      btnFix.disabled = true;
+      btnFix.textContent = "Imported Spec";
+    }
+    if (btnUnit) {
+      btnUnit.disabled = true;
+    }
+    if (unitBanner) unitBanner.hidden = true;
+    document.querySelectorAll("[data-pg-scenario]").forEach((el) => el.classList.remove("active"));
+    activeTab = "rust";
+    document.querySelectorAll("[data-pg-tab]").forEach((b) => {
+      b.classList.toggle("active", b.getAttribute("data-pg-tab") === "rust");
+    });
+    void runAnalyze();
+    document.getElementById("playground")?.scrollIntoView({ behavior: "smooth", block: "start" });
   }
 
   document.querySelectorAll("[data-pg-scenario]").forEach((btn) => {
@@ -336,6 +553,7 @@ function initPlayground() {
   });
 
   btnFix?.addEventListener("click", () => {
+    if (isCustomLoom) return;
     const sc = SCENARIOS[currentKey];
     isFixed = !isFixed;
     editor.value = isFixed ? sc.fixed : sc.buggy;
@@ -346,6 +564,7 @@ function initPlayground() {
 
   btnCheat?.addEventListener("click", () => {
     currentKey = "reserve";
+    isCustomLoom = false;
     isFixed = false;
     editor.value = CHEAT_VACUOUS;
     if (explain) {
@@ -370,6 +589,7 @@ function initPlayground() {
   });
 
   btnUnit?.addEventListener("click", async () => {
+    if (isCustomLoom) return;
     const sc = SCENARIOS[currentKey];
     const exp = await getWasm();
     if (sc.kind === "forge") {
@@ -411,10 +631,104 @@ function initPlayground() {
   });
 
   selectScenario("reserve");
+
+  // Brownfield importer section (#import)
+  const impSource = document.getElementById("imp-source");
+  const impVerdict = document.getElementById("imp-verdict");
+  const impTitle = document.getElementById("imp-verdict-title");
+  const impMeta = document.getElementById("imp-verdict-meta");
+  const impOutput = document.getElementById("imp-output");
+  const impBadge = document.getElementById("imp-wasm-badge");
+  const impRunBtn = document.getElementById("imp-btn-run");
+  const impSendBtn = document.getElementById("imp-send-prover");
+
+  if (!impSource || !impVerdict || !impOutput) return;
+
+  let impKind = "sql";
+  let impTab = "lx";
+  let lastImport = null;
+
+  function renderImportOutput() {
+    if (!lastImport) return;
+    if (!lastImport.ok) {
+      impOutput.textContent = `Import error: ${lastImport.error || "failed to parse source"}`;
+      return;
+    }
+    impOutput.textContent = impTab === "plan" ? formatLiftPlan(lastImport) : lastImport.source_lx;
+  }
+
+  async function runImport() {
+    const preset = IMPORT_PRESETS[impKind];
+    try {
+      const exp = await getWasm();
+      const t0 = performance.now();
+      const res = callPacked(
+        exp,
+        exp.wasm_import,
+        JSON.stringify({ kind: impKind, source: impSource.value, name: preset.name })
+      );
+      const elapsed = Math.round((performance.now() - t0) * 100) / 100;
+      lastImport = res;
+      if (impBadge) impBadge.textContent = `wasm_import · ${elapsed} ms`;
+      const ok = Boolean(res.ok && res.verified_e3);
+      impVerdict.className = `imp-verdict ${ok ? "pass" : "fail"}`;
+      if (res.ok) {
+        impTitle.textContent = res.verified_e3
+          ? `Imported ${res.system_name}: E3 VERIFIED`
+          : `Imported ${res.system_name}: CHECK DIAGNOSTICS`;
+        impMeta.textContent = `${res.entities_imported ?? 0} entities · ${res.contracts_imported ?? 0} contracts · ${(res.lift_plan || []).length} lift tasks · ${elapsed} ms`;
+      } else {
+        impTitle.textContent = "Import Failed";
+        impMeta.textContent = String(res.error || "unknown error");
+      }
+      if (impSendBtn) impSendBtn.disabled = !(res.ok && res.source_lx);
+      renderImportOutput();
+    } catch (err) {
+      if (impBadge) impBadge.textContent = "Wasm unavailable";
+      impVerdict.className = "imp-verdict fail";
+      impTitle.textContent = "Wasm Importer Error";
+      impMeta.textContent = String(err);
+    }
+  }
+
+  function selectImpKind(kind) {
+    impKind = kind;
+    impSource.value = IMPORT_PRESETS[kind].source;
+    document.querySelectorAll("[data-imp-kind]").forEach((el) => {
+      el.classList.toggle("active", el.getAttribute("data-imp-kind") === kind);
+    });
+    void runImport();
+  }
+
+  document.querySelectorAll("[data-imp-kind]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const k = btn.getAttribute("data-imp-kind");
+      if (k && IMPORT_PRESETS[k]) selectImpKind(k);
+    });
+  });
+
+  document.querySelectorAll("[data-imp-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      impTab = btn.getAttribute("data-imp-tab") || "lx";
+      document.querySelectorAll("[data-imp-tab]").forEach((b) => {
+        b.classList.toggle("active", b === btn);
+      });
+      renderImportOutput();
+    });
+  });
+
+  impRunBtn?.addEventListener("click", () => void runImport());
+  impSendBtn?.addEventListener("click", () => {
+    if (lastImport?.ok && lastImport.source_lx) {
+      loadImportedLoom(lastImport.source_lx, `${impKind.toUpperCase()} -> ${lastImport.system_name}`);
+    }
+  });
+
+  selectImpKind("sql");
 }
 
 if (document.readyState === "loading") {
-  document.addEventListener("DOMContentLoaded", initPlayground);
+  document.addEventListener("DOMContentLoaded", initPlaygroundAndImporter);
 } else {
-  initPlayground();
+  initPlaygroundAndImporter();
 }

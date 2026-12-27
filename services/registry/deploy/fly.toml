@@ -1,0 +1,35 @@
+# Fly.io deployment configuration for SkyLang Registry (--target rust + CertVerifier fabric).
+# Deploy from the repository root after creating the app and attaching Postgres + JWT_SECRET:
+#   fly launch --no-deploy --config services/registry/deploy/fly.toml --dockerfile services/registry/deploy/Dockerfile
+#   fly secrets set JWT_SECRET="$(openssl rand -hex 32)" --config services/registry/deploy/fly.toml
+#   fly deploy --config services/registry/deploy/fly.toml --dockerfile services/registry/deploy/Dockerfile
+
+app = "skylang-registry"
+primary_region = "lax"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  PORT = "8080"
+  RUN_MIGRATIONS = "true"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 0
+  processes = ["app"]
+
+  [[http_service.checks]]
+    interval = "15s"
+    timeout = "5s"
+    grace_period = "10s"
+    method = "GET"
+    path = "/livez"
+
+[[vm]]
+  memory = "512mb"
+  cpu_kind = "shared"
+  cpus = 1

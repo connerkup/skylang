@@ -7,8 +7,10 @@ import type {
   ForgeAnalysisResult,
   ForgeExecuteResult,
   HoverResult,
+  ImportKind,
   SeedStateResult,
   WasmAnalysisResult,
+  WasmImportResult,
 } from "./types";
 
 interface SkyLangWasmExports extends WebAssembly.Exports {
@@ -27,6 +29,7 @@ interface SkyLangWasmExports extends WebAssembly.Exports {
   wasm_execute_forge: (ptr: number, len: number) => bigint;
   wasm_analyze_clay: (ptr: number, len: number) => bigint;
   wasm_execute_clay: (ptr: number, len: number) => bigint;
+  wasm_import: (ptr: number, len: number) => bigint;
 }
 
 const enc = new TextEncoder();
@@ -184,6 +187,26 @@ export async function seedLoomState(source: string): Promise<SeedStateResult> {
   const u64 = exp.wasm_seed_state(ptr, bytes.length);
   exp.wasm_dealloc(ptr, bytes.length);
   return readPacked(exp, u64) as SeedStateResult;
+}
+
+export async function importSourceWasm(
+  kind: ImportKind,
+  source: string,
+  name?: string
+): Promise<WasmImportResult> {
+  const exp = await getWasm();
+  const t0 = performance.now();
+  const payload = JSON.stringify(name ? { kind, source, name } : { kind, source });
+  const bytes = enc.encode(payload);
+  const ptr = exp.wasm_alloc(bytes.length);
+  if (bytes.length > 0) {
+    new Uint8Array(exp.memory.buffer).set(bytes, ptr);
+  }
+  const u64 = exp.wasm_import(ptr, bytes.length);
+  exp.wasm_dealloc(ptr, bytes.length);
+  const parsed = readPacked(exp, u64) as Omit<WasmImportResult, "elapsed_ms">;
+  const elapsed_ms = Math.round((performance.now() - t0) * 1000) / 1000;
+  return { ...parsed, elapsed_ms };
 }
 
 export async function executeLoomContract(req: ExecuteRequest): Promise<ExecuteResult> {
