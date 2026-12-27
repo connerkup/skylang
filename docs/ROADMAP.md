@@ -7,17 +7,17 @@ Two planes share this repo:
 - **Plane B (product):** the Loom compiler, locked zero-dependency Rust `skylang-e3` proof checker, Z3 automation oracle, production emitters (PostgreSQL + TypeScript/Express), embedded Forge/Clay Wasm 1.0 fabric, Studio, LSP, the Rust crates, and the browser Academy. This is where active work happens.
 - **Plane A (formally archived historical research track, 2026-12-25):** the minimal-TCB Clay `Y0 -> bare-metal ELF` self-host climb, sealed at `W landed`. Formally archived as a product goal (not a future destination); see [`ADR_RUST_TOOLCHAIN_AND_Y0_ARCHIVE.md`](ADR_RUST_TOOLCHAIN_AND_Y0_ARCHIVE.md). Its historical status is preserved verbatim below.
 
-**ADR:** [`ADR_RUST_TOOLCHAIN_AND_Y0_ARCHIVE.md`](ADR_RUST_TOOLCHAIN_AND_Y0_ARCHIVE.md) · **Release notes:** [`V1_RELEASE_NOTES.md`](V1_RELEASE_NOTES.md) · [`V1_1_RELEASE_NOTES.md`](V1_1_RELEASE_NOTES.md) · [`V1_2_RELEASE_NOTES.md`](V1_2_RELEASE_NOTES.md) · [`V1_3_RELEASE_NOTES.md`](V1_3_RELEASE_NOTES.md) · [`V1_4_RELEASE_NOTES.md`](V1_4_RELEASE_NOTES.md) · [`V1_6_RELEASE_NOTES.md`](V1_6_RELEASE_NOTES.md) · [`V1_7_RELEASE_NOTES.md`](V1_7_RELEASE_NOTES.md) · **Benchmarks:** [`BENCHMARKS.md`](BENCHMARKS.md) · **Spec:** [`LANGUAGE_SPEC_V1.md`](LANGUAGE_SPEC_V1.md) · **Changelog:** [`../DEVLOG.md`](../DEVLOG.md)
+**ADR:** [`ADR_RUST_TOOLCHAIN_AND_Y0_ARCHIVE.md`](ADR_RUST_TOOLCHAIN_AND_Y0_ARCHIVE.md) · **Release notes:** [`V1_RELEASE_NOTES.md`](V1_RELEASE_NOTES.md) · [`V1_1_RELEASE_NOTES.md`](V1_1_RELEASE_NOTES.md) · [`V1_2_RELEASE_NOTES.md`](V1_2_RELEASE_NOTES.md) · [`V1_3_RELEASE_NOTES.md`](V1_3_RELEASE_NOTES.md) · [`V1_4_RELEASE_NOTES.md`](V1_4_RELEASE_NOTES.md) · [`V1_6_RELEASE_NOTES.md`](V1_6_RELEASE_NOTES.md) · [`V1_7_RELEASE_NOTES.md`](V1_7_RELEASE_NOTES.md) · [`V1_8_RELEASE_NOTES.md`](V1_8_RELEASE_NOTES.md) · **Benchmarks:** [`BENCHMARKS.md`](BENCHMARKS.md) · **Spec:** [`LANGUAGE_SPEC_V1.md`](LANGUAGE_SPEC_V1.md) · **Changelog:** [`../DEVLOG.md`](../DEVLOG.md)
 
 ---
 
-## Plane B: honest altitude (2026-12-25, `v1.7.0` / `main` `v1.8.0-dev`)
+## Plane B: honest altitude (2026-12-26, `v1.8.0`)
 
 Since `v1.4.0`, Plane B has shipped:
 
 - **`v1.6.0`:** Effect-safe polyglot fabrics, read-side queries with FK joins and cursor pagination, Verified Screens v2 (`mirrors`, `scope`, `scoped state`, `collection`, `canDispatch`, `check-ui`, `ui-conformance`), UIVerify benchmarks, and the 60-second client-side Wasm interactive demo.
 - **`v1.7.0`:** Five Loom compiler gap closures surfaced by real-world full-stack apps (`launchfizz_core`, `vesperspatial_core`, `documenso/documenso`, `calcom/cal.com`, `dubinc/dub`) plus JWT hardening on generated workflow HTTP endpoints.
-- **`v1.8.0-dev` (`main` at `8957b9a`, PRs `#128` to `#134`):** Solidity-style typed `error` and reusable `guard` (`uses`), XState-style `when` screen blocks and Effect-TS exhaustive `on reject Target.Case`, `default principal` + `caller` injection and workflow `retry_policy`, unbounded `Text` scalar type, `Db.delete(...)` and `Db.where` `contains`/`starts_with`/`in_list`, `workflow` `if/else` branching and screen-to-workflow `send`, first-class `cron` triggers with constant-time auth, and `CreateAppOptions` middleware/route hooks.
+- **`v1.8.0` (`R1` to `R12`, PRs `#125` to `#155`):** Loom ergonomics (`error`, `guard`/`uses`, `when`, exhaustive `on reject Target.Case`, `default principal` + `caller`, `retry_policy`, `Text`, `Db.delete`, `Db.where` `||`/`!`/`contains`/`starts_with`/`in_list`, `workflow if/else`, `cron`, `CreateAppOptions`), full zero-Python static Rust `skylang` binary with optional external `z3` SMT-LIB2 bridge, brownfield `skylang import sql|prisma|express|project`, `--target node|rust|go` emitters with loops/FK joins/SSE seams/live fabric dispatch, native `check-ui`/`ui-conformance`/`fabric new`/`merge`/`studio`, zero-dependency Rust Forge `.z -> .wasm` compiler, and `services/registry/` dogfood control plane with live compiled Rust `CertVerifier`.
 
 Baseline layer breakdown (original `v1.4.0` snapshot, updated through `v1.8.0-dev` above):
 
@@ -94,17 +94,29 @@ Native `check` certifies standalone specs with `transitions`, `policy`, `refine`
 
 ---
 
-## Next Product Milestone: Python Toolchain Retirement (`R1` to `R4`)
+## Completed Milestone: Python Toolchain Retirement (`R1` to `R12`, shipped in `v1.8.0`)
 
-Per [`ADR_RUST_TOOLCHAIN_AND_Y0_ARCHIVE.md`](ADR_RUST_TOOLCHAIN_AND_Y0_ARCHIVE.md) (accepted 2026-12-25), SkyLang's next product toolchain milestone is **retiring Python from the compiler and CLI toolchain** by graduating the zero-dependency Rust stack (`skylang-core`, `skylang-e3`, `skylang-wasm`) into a single static `skylang` binary that emits standard production targets (PostgreSQL + TypeScript/Express today; optional `--target rust` and `--target workers` later).
+Per [`ADR_RUST_TOOLCHAIN_AND_Y0_ARCHIVE.md`](ADR_RUST_TOOLCHAIN_AND_Y0_ARCHIVE.md), SkyLang graduated its zero-dependency Rust stack (`skylang-core`, `skylang-e3`, `skylang-wasm`) into a single static zero-Python `skylang` binary (`v1.8.0`). The legacy Python compiler (`src/skylang/`) remains solely as a differential test oracle.
 
-| Phase | Focus | Exit Gate |
+| Phase | Focus | Status |
 |---|---|---|
-| **R1** | Rust frontend & ergonomics parity (`screen`, `when`, `on reject`, `error`, `guard`/`uses`, `default principal`, `retry_policy`, `Text`, `Db.delete`, `contains`/`starts_with`/`in_list`, `workflow if/else`, `cron`, `stream`, `fabrics`, `seam`/`stitch`, `Page<E, N>`, `Db.where` `\|\|`/`!`, `desugar_ergonomics`) | 100% parse + Contract IR parity on all examples and v1.7/v1.8 fixtures; zero silent skips (`LXE303`). |
-| **R2** | Native Rust production emitters (`skylang-emit`: SQL DDL, migrations, Express routers + `server.ts`, OpenAPI 3.0.3, `client.ts`, `screens/*.ts`) | Differential build and behavioral parity against the Python reference compiler. |
-| **R3** | Optional external `z3` binary over SMT-LIB2 pipes for out-of-E3 obligations (`WorldDiff`, `screen` Z3 verification, quantifiers, nonlinear/two-state invariants) | End-to-end check/build/worlds with zero Python runtime; `--no-z3` / `--strict-no-oracle` work with zero external binaries. |
-| **R4** | Single static binary distribution (GitHub Releases, `cargo install`, Homebrew, `npx`) and deprecation of Python as a required user runtime | Clean-machine install and build without Python; differential CI oracle retired once parity holds. |
-| **Post-R2 (optional)** | `--target rust` (Axum + SQLx) and `--target workers` (Cloudflare Workers) | Targets stand on LLVM/Rust/V8 rather than bespoke ELF codegen. |
+| **R1** | Rust frontend, AST, ergonomics desugaring, Contract IR `v1.5` parity (`#136` to `#138`) | **Done (`v1.8.0`)** |
+| **R2** | Native Rust emitters: SQL, OpenAPI, screens, migrations, Express routers, `server.ts`, `client.ts` (`#139` to `#142`) | **Done (`v1.8.0`)** |
+| **R3** | Optional external `z3` binary over SMT-LIB2 pipes (`#143`) | **Done (`v1.8.0`)** |
+| **R4** | Single static `skylang` CLI, native LSP/MCP, Alpine 3.20 zero-Python CI (`#144`) | **Done (`v1.8.0`)** |
+| **R5** | Brownfield importers: `skylang import sql\|prisma\|express\|project` hardened on 8 OSS repos (`#145` to `#146`) | **Done (`v1.8.0`)** |
+| **R6 / R7** | `--target rust` (Axum + SQLx) and `--target go` (`net/http` + `pgx/v5`) full parity (`#147`, `#148`, `#150`, `#151`) | **Done (`v1.8.0`)** |
+| **R8** | Zero-Python `check-ui`, `fabric new`, `merge`/`git-merge-driver`, expanded Z3 obligations (`#149`) | **Done (`v1.8.0`)** |
+| **R9** | Zero-Python Rust `skylang studio` HTTP/SSE server + Loom UI membrane dogfooding (`#152`) | **Done (`v1.8.0`)** |
+| **R10** | SkyLang-built `services/registry/` control plane across Node/Rust/Go on live PG16 (`#153`) | **Done (`v1.8.0`)** |
+| **R11** | Zero-Python `ui-conformance`, `ui_ir.v0.1`, Rust Forge `.z -> .wasm`, fabric bundling (`#154`) | **Done (`v1.8.0`)** |
+| **R12** | Rust/Go loops, `List<T>`, FK `include:` joins, SSE `seam` routes, live `CertVerifier` dispatch (`#155`) | **Done (`v1.8.0`)** |
+
+### Next Tracks (Post-`v1.8.0`)
+
+- **Public showcase and live dogfood deploy:** Refresh `site/` (`skylang.dev`) and `academy/` (`learn.skylang.dev`) with a 5-minute brownfield + agent-guardrail walkthrough, and deploy `services/registry/` (compiled via `--target rust` or `--target go` + PG16) as a live cert-attestation endpoint.
+- **Real-world production port:** Port one real backend slice through `skylang import project` -> verified `.lx` -> `--target rust` or `--target node` to surface operational friction.
+- **Optional follow-ons:** In-process Wasm execution of Forge `.z` modules inside Rust/Go targets, formal deprecation/archival of `src/skylang/`, and larger LoRA fine-tuning on the stabilized `v1.8` language.
 
 ---
 

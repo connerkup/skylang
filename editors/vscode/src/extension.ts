@@ -11,7 +11,7 @@ export function activate(context: vscode.ExtensionContext): void {
   const cfg = vscode.workspace.getConfiguration("skylang");
   const cmd = cfg.get<string>("executablePath", "skylang");
   const noZ3 = cfg.get<boolean>("noZ3", false);
-  const useNativeLsp = cfg.get<boolean>("useNativeLsp", false);
+  const useNativeLsp = cfg.get<boolean>("useNativeLsp", true);
   const args = useNativeLsp ? ["lsp", "--native"] : noZ3 ? ["lsp", "--no-z3"] : ["lsp"];
 
   const serverOptions: ServerOptions = {

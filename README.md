@@ -6,7 +6,7 @@ AI coding tools collapsed the cost of generating boilerplate, shifting the real 
 
 SkyLang separates **what must never break** from **how arbitrary or low-level code executes**. You declare invariants, state machines, authorization policies, and atomic contracts in **Loom** (`.lx`), isolate foreign runtimes and systems kernels behind explicit `fabric` / `seam` / `stitch` boundaries (or verified **Forge** `.z` -> **Clay** `.ly` -> WebAssembly 1.0 kernels), check source-bound **E3** proof certificates in zero-dependency Rust/WebAssembly (`skylang-e3`, `skylang-core`, `skylang-wasm`) with Z3 as the automation oracle, and emit verified PostgreSQL, TypeScript, Wasm, and OpenAPI artifacts in one pass.
 
-Status: `v1.7.0` (`main`: `v1.8.0-dev`) · MIT Licensed · Live Browser IDE: [`https://learn.skylang.dev`](https://learn.skylang.dev) · [`Language Spec`](docs/LANGUAGE_SPEC_V1.md) · [`v1.7.0 Release Notes`](docs/V1_7_RELEASE_NOTES.md) · [`Toolchain ADR`](docs/ADR_RUST_TOOLCHAIN_AND_Y0_ARCHIVE.md) · [`Benchmarks`](docs/BENCHMARKS.md) · [`CHANGELOG`](CHANGELOG.md) · [`Roadmap`](docs/ROADMAP.md) · Determinism and formal verification only (zero LLMs inside SkyLang).
+Status: `v1.8.0` · MIT Licensed · Live Browser IDE: [`https://learn.skylang.dev`](https://learn.skylang.dev) · [`Language Spec`](docs/LANGUAGE_SPEC_V1.md) · [`v1.8.0 Release Notes`](docs/V1_8_RELEASE_NOTES.md) · [`Toolchain ADR`](docs/ADR_RUST_TOOLCHAIN_AND_Y0_ARCHIVE.md) · [`Benchmarks`](docs/BENCHMARKS.md) · [`CHANGELOG`](CHANGELOG.md) · [`Roadmap`](docs/ROADMAP.md) · Determinism and formal verification only (zero LLMs inside SkyLang).
 
 ## At a Glance (Loom `.lx`)
 
@@ -55,16 +55,30 @@ SkyLang is built around four unifying ideas ([`AGENTS.md`](AGENTS.md), [`docs/in
 3. **Progressive Typing & Progressive Seams ("a dial, not a cliff"):** Beginners get safe bounded types (`Int`, `Quantity`, `Currency`, `Timestamp`, `Ref<Entity>`, `Optional<T>`, bounded `List<T, N>`, `refine`), automatic invariant/policy/lifecycle proofs, and safe default seams out of the box. When you need full systems freedom, opt in explicitly to **Forge** `.z` -> **Clay** `.ly` -> Wasm 1.0 compute kernels, `unbounded fn` (fuel traps + runtime `ensures` checks), `@infinite`/`@unchecked` seam waivers (`LXV003`), or custom polyglot `fabric` bridges ([`PROGRESSIVE_TYPING_V0.1.md`](docs/PROGRESSIVE_TYPING_V0.1.md)).
 4. **Truth by Construction (Tiny Audited E3 Core + Z3 Automation Oracle):** Inspired by Lean's small trusted kernel paired with SMT automation ([`MOUTH_E_Z3_TCB.md`](docs/MOUTH_E_Z3_TCB.md), [`E3_CONTRACT_IR_V1.md`](docs/E3_CONTRACT_IR_V1.md)). Zero-dependency Rust and WebAssembly checkers (`skylang-e3`, `skylang-core`, `skylang-wasm`) verify source-bound `skylang.proof_cert.v2` certificates (`ir_farkas`, `ir_transitions`, `ir_policy`, `interval_bound`) natively and client-side in the browser, while Z3 serves as the push-button automation oracle, counterexample generator, and `WorldDiff` engine outside the product TCB.
 
-## Honest Status: Shipped (`v1.4.0` to `v1.7.0` + `v1.8.0-dev`) vs. Open Milestones
+## Install (Zero-Python Static Binary)
+
+SkyLang `v1.8.0` ships as a single static `skylang` binary with zero Python runtime required.
+
+- **GitHub Releases:** Download `skylang-linux-x86_64-musl.tar.gz`, `skylang-darwin-arm64.tar.gz`, or `skylang-windows-x86_64.zip` from [`v1.8.0` Releases](https://github.com/connerkup/skylang/releases/tag/v1.8.0) and verify with `SHA256SUMS.txt`.
+- **Homebrew:** Install from [`packaging/homebrew/skylang.rb`](packaging/homebrew/skylang.rb).
+- **`npx` launcher:** [`packaging/npx`](packaging/npx) (`@skylang/cli`) delegates to `SKYLANG_BIN`, a local `rust/target/release/skylang`, `~/.skylang/bin/skylang`, or `skylang` on `PATH`.
+- **Cargo (from source):**
+  ```bash
+  cargo install --path rust/crates/skylang-core --bin skylang
+  ```
+- **VS Code extension:** Install `skylang-vscode-1.8.0.vsix` from the release assets (`skylang.useNativeLsp` defaults to `true`).
+- **Optional external solver:** Install `z3` on `PATH` only if you need SMT discharge beyond the built-in zero-dependency constructive E3 verifier.
+
+## Honest Status: Shipped (`v1.4.0` to `v1.8.0`) vs. Next Tracks
 
 | Track | Status | Scope & Tracking |
 |---|---|---|
-| **Loom, Z3, WorldDiff, Migrations, Workflows & Verified Screens** | **Shipped (`v1.4.0` to `v1.8.0-dev`)** | Pythonic `.lx` + brace syntax, `record`/`type` ADTs, `Map`/`Duration`, `ref<Entity>`/`policy`/`transitions`/`relation`, Waves 1-5 (`distinct`, `==>`, `if-then-else`, `-x`/`%`, `forall`/`exists`/`sum`/`count`, `xs[i]`, `pairwise` invariants, partial unique indexes, verified `query ... ensures`), `dof`/`refines`/`skylang worlds`/`skylang collapse`, `WorldDiff`, durable PostgreSQL `workflow` sagas (`if/else`, `retry_policy`, JWT hardening), Verified Screens v2 (`mirrors`, `scope`, `collection`, `when`, exhaustive `on reject`, workflow `send`), `error`/`guard` (`uses`), `default principal`, `Text`, `Db.delete` + `contains`/`starts_with`/`in_list`, `cron` + `CreateAppOptions`, `skylang studio` |
-| **Forge `.z` -> Clay `.ly` -> Wasm 1.0 (embedded compute fabric)** | **Shipped (`v1.4.0`)** | Inductive `while`/`for` + `forall` + `unbounded fn` fuel traps, composite `record`/`List<T, N>` ABI, dynamic `memory.grow`, browser VM runtime |
-| **Zero-Dep Rust TCB, Re-Locked E3 v2 & Browser Academy** | **Shipped (`v1.4.0` to `v1.6.0`)** | `skylang-e3` (re-locked E3 v2 with C2 `ir_non_vacuity`, [#3](https://github.com/connerkup/skylang/issues/3)) + `skylang-core` (20/20 structural parity, multi-file imports `v1.3-5` [#2](https://github.com/connerkup/skylang/issues/2), native LSP) + `skylang-wasm` (virtual file map, Live Run, Forge/Clay) + SkyLang Academy (`learn.skylang.dev`) + 60s interactive demo ([#16](https://github.com/connerkup/skylang/issues/16), [#28](https://github.com/connerkup/skylang/issues/28)) |
-| **Agent DX, Semantic Git Merge, Packaging & Benchmarks** | **Shipped (`v1.4.0` to `v1.6.0`)** | `skylang init` & `skylang doctor` ([#4](https://github.com/connerkup/skylang/issues/4)), PyPI/crates.io/Marketplace release automation ([#5](https://github.com/connerkup/skylang/issues/5)), `skylang.dev` landing ([#8](https://github.com/connerkup/skylang/issues/8)), `skylang.repair.v1` + `skylang mcp` ([#10](https://github.com/connerkup/skylang/issues/10)), `skylang git-merge` driver ([#11](https://github.com/connerkup/skylang/issues/11)), `ClearLedger-Crucible`, `AllocVerify`, and `UIVerify` benchmarks ([`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)) |
-| **Next Product Milestone: Python Toolchain Retirement (`R1` to `R4`)** | **Active** | Graduate zero-dependency Rust (`skylang-core` + `skylang-e3` + `skylang-emit`) into a single static `skylang` binary with optional external Z3 SMT-LIB2 oracle, retiring Python as a compiler/CLI prerequisite ([`docs/ADR_RUST_TOOLCHAIN_AND_Y0_ARCHIVE.md`](docs/ADR_RUST_TOOLCHAIN_AND_Y0_ARCHIVE.md)) |
-| **Polyglot Fabric Maturity** | **Shipped core / ongoing** | Effect-safe Python/TypeScript/Rust/Go/C++ fabric adapters and JVM/Java runtime expansion ([#12](https://github.com/connerkup/skylang/issues/12)) |
+| **Zero-Python Static `skylang` Toolchain (`R1` to `R12`)** | **Shipped (`v1.8.0`)** | Full Rust parser/desugaring (`skylang.contract_ir.v1.5`), native emitters (`--target node\|rust\|go`), optional external `z3` SMT-LIB2 bridge, `import sql\|prisma\|express\|project`, `check-ui`, `ui-conformance`, `fabric new`, `merge`/`git-merge`, `studio`, Forge `.z -> .wasm`, fabric bundling, native `lsp` and `mcp` |
+| **Loom, Z3, WorldDiff, Migrations, Workflows & Verified Screens** | **Shipped (`v1.4.0` to `v1.8.0`)** | Pythonic `.lx` + brace syntax, `record`/`type` ADTs, `Map`/`Duration`, `ref<Entity>`/`policy`/`transitions`/`relation`, Waves 1-5 (`distinct`, `==>`, `if-then-else`, `-x`/`%`, `forall`/`exists`/`sum`/`count`, `xs[i]`, `pairwise` invariants, partial unique indexes, verified `query ... ensures`), `dof`/`refines`/`skylang worlds`/`skylang collapse`, `WorldDiff`, durable PostgreSQL `workflow` sagas (`if/else`, `retry_policy`, JWT hardening), Verified Screens v2 (`mirrors`, `scope`, `collection`, `when`, exhaustive `on reject`, workflow `send`), `error`/`guard` (`uses`), `default principal`, `Text`, `Db.delete` + `contains`/`starts_with`/`in_list`, `cron` + `CreateAppOptions`, `skylang studio` |
+| **Multi-Target Backends & Dogfood Registry (`services/registry/`)** | **Shipped (`v1.8.0`)** | `--target node` (Express/Knex + `client.ts`), `--target rust` (Axum + SQLx), `--target go` (`net/http` + `pgx/v5`) with bounded loops, `List<T>`, FK `include:` joins, SSE `seam` routes, and live compiled Rust `CertVerifier` fabric dispatch tested on PostgreSQL 16 (not yet publicly deployed) |
+| **Forge `.z` -> Clay `.ly` -> Wasm 1.0 (embedded compute fabric)** | **Shipped (`v1.4.0`, Rust in `v1.8.0`)** | Zero-dep Rust `.z -> .wasm` compiler (`forge_wasm.rs`), inductive `while`/`for` + `forall` + `unbounded fn` fuel traps, composite `record`/`List<T, N>` ABI, dynamic `memory.grow`, browser VM runtime |
+| **Zero-Dep Rust TCB, Re-Locked E3 v2 & Browser Academy** | **Shipped (`v1.4.0` to `v1.8.0`)** | `skylang-e3` (re-locked E3 v2 with C2 `ir_non_vacuity`, [#3](https://github.com/connerkup/skylang/issues/3)) + `skylang-core` + `skylang-wasm` + SkyLang Academy (`learn.skylang.dev`, v1.3 curriculum) + 60s interactive demo ([#16](https://github.com/connerkup/skylang/issues/16), [#28](https://github.com/connerkup/skylang/issues/28)) |
+| **Agent DX, Semantic Git Merge, Packaging & Benchmarks** | **Shipped (`v1.4.0` to `v1.8.0`)** | `skylang init`/`doctor`/`mcp`/`git-merge`, 11 synchronized release manifests, multi-OS static binary release workflow, `ClearLedger-Crucible`, `AllocVerify`, and `UIVerify` benchmarks ([`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)) |
 | **Plane A Research Archive (`Clay Y0 -> ELF`)** | **Formally Archived (`W landed`)** | Historical bare-metal self-host research (`bootstrap/y0/`, `kernel/`); retired as a product goal ([`docs/ADR_RUST_TOOLCHAIN_AND_Y0_ARCHIVE.md`](docs/ADR_RUST_TOOLCHAIN_AND_Y0_ARCHIVE.md), [`docs/TCB_MVP.md`](docs/TCB_MVP.md)) |
 
 ## Interactive SkyLang Academy (`https://learn.skylang.dev`)
@@ -97,20 +111,15 @@ Measured locally on `E3Bench` (Windows, Python 3.11.7 vs `rustc 1.91.1 --release
 
 ## Live Interactive Workbench (`skylang studio`)
 
-Launch the local, disk-synced Laser Forge Workbench against the multi-file **Helios Grid Control Tower** (`examples/grid_control_tower/`):
+Launch the zero-Python native Rust HTTP/1.1 + SSE Laser Forge Workbench against the multi-file **Helios Grid Control Tower** (`examples/grid_control_tower/`):
 
 ```bash
 git clone https://github.com/connerkup/skylang.git
 cd skylang
-python -m venv .venv
-# Linux/macOS: source .venv/bin/activate
-# Windows PowerShell: .\.venv\Scripts\Activate.ps1
-pip install -e ".[dev]"
-
-npm --prefix tooling/tscheck ci
 npm --prefix studio ci
 npm --prefix studio run build
 
+# Run with the static skylang binary (zero Python required)
 skylang studio examples/grid_control_tower
 ```
 
@@ -189,8 +198,17 @@ skylang merge examples/laser_forge/worlddiff/base.lx examples/laser_forge/worldd
 # Launch the local disk-synced workbench
 skylang studio examples/grid_control_tower
 
-# Emit a standalone runnable Node/Express + PostgreSQL 16 service + typed client.ts SDK + reactive UI
+# Emit a standalone runnable service (--target node, rust, or go)
 skylang build examples/grid_control_tower --out dist/helios-service
+skylang build services/registry --target rust --out dist/registry-rust
+skylang build services/registry --target go --out dist/registry-go
+
+# Import an existing SQL, Prisma, Express, or full project directory into .lx + lift plan
+skylang import project ./my-express-app --out ./lifted-spec
+
+# Run screen conformance checks and UI boundary checks with zero Python
+skylang check-ui ./ui/src
+skylang ui-conformance dist/helios-service --bundle ./ui/dist/app.js
 ```
 
 Fail-closed compilation: if resolution, capability checks (`guarantees`), surface checks, Forge verification (`LZF001`), or any proof obligation (`LXV001`, `LXE302`, `LXE303`) fails (`sat`, `timeout`, or `unknown`), compilation halts and emits zero application code.
@@ -217,14 +235,13 @@ SkyLang keeps its verification TCB small and strictly isolated from UI/IDE shell
 | Layer | Path | Role & Status |
 |---|---|---|
 | Zero-Dep Rust E3 Checker | `rust/crates/skylang-e3/` | `std`-only SHA-256, canonical JSON, exact Rationals, Contract IR `v1.4` obligation derivation, and all witness verifiers including C2 `ir_non_vacuity` (`skylang-verify`) |
-| Zero-Dep Rust Frontend, Prover & LSP | `rust/crates/skylang-core/` | `std`-only Loom brace+indent parser (20/20 structural example parity, fail-closed `LXE303`), constructive E3 prover, and JSON-RPC 2.0 stdio LSP (`skylang-native`) |
+| Zero-Dep Rust Frontend, Prover, Emitters & CLI | `rust/crates/skylang-core/` | `std`-only Loom parser/desugaring, multi-file `project.rs`, constructive E3 v2 prover, Contract IR `v1.5`, optional external `z3` SMT-LIB2 bridge, `--target node\|rust\|go` emitters, brownfield `import`, Rust Forge-Wasm compiler, native `studio`, `ui-conformance`, `check-ui`, `mcp`, and JSON-RPC 2.0 `lsp` (`skylang`, `skylang-native`) |
+| SkyLang Registry Control Plane (Dogfood) | `services/registry/` | `SkyLangRegistryCore.lx`, `SkyLangRegistry.lx`, and live compiled Rust `CertVerifier` fabric validated across Node, Rust, and Go targets on PostgreSQL 16 |
 | Zero-Dep Rust WebAssembly Compiler | `rust/crates/skylang-wasm/` | `wasm32-unknown-unknown` Loom analyzer, E3 v2 verifier, hover, SQL/TS preview, Live Run Loom interpreter, and Forge `.z` / Clay `.ly` browser compiler + VM |
 | SkyLang Academy & Landing Site (Non-TCB) | `academy/`, `site/` | React 18 + Vite interactive browser IDE (`https://learn.skylang.dev`, 22 lessons + 13 Sandbox templates on `skylang_wasm.wasm`) and static `https://skylang.dev` landing page linking directly to GitHub and Academy |
-| Loom Frontend, Verifier & Emitters | `src/skylang/loom/` | Reference Lark LALR(1) + Pythonic frontend, multi-file imports, Z3 verifier & `ProofCache`, `DoF`/`WorldDiff`/`Refinement`, SQL/TS/OpenAPI/migration emitters |
-| Python Constructive Kernel & Fabrics | `src/skylang/kernel_e3/`, `src/skylang/fabrics/` | Zero-Z3 Python E3 kernel (`<900` LOC checker, `<1000` LOC prover) and pluggable polyglot `FabricAdapter` registry |
-| Forge Verified Compute Kernels | `src/skylang/forge/` | `.z` parser, Z3 safe-`i64` verifier (`LZF001`), inductive loops + fuel-trapped `unbounded fn`, Forge-to-Clay lowering |
-| Clay (`Y0`) & Minimal-TCB Research | `src/skylang/clay/`, `bootstrap/y0/`, `kernel/` | Wasm 1.0 backend compiler (`ForgeWasmCompiler`) plus preserved Plane A self-hosting research (`W landed`, explicit locks in [`docs/TCB_MVP.md`](docs/TCB_MVP.md)) |
-| Studio Workbench & VS Code Extension | `studio/`, `src/skylang/studio_server.py`, `editors/vscode/` | Local disk-synced HTTP/SSE workbench and TypeScript VS Code extension supporting both Python and `--native` Rust LSPs |
+| Legacy Python Reference Oracle (Optional) | `src/skylang/loom/`, `src/skylang/kernel_e3/`, `src/skylang/fabrics/` | Optional Lark/Z3 reference compiler retained for differential parity tests in CI |
+| Forge Reference & Clay (`Y0`) Research | `src/skylang/forge/`, `src/skylang/clay/`, `bootstrap/y0/`, `kernel/` | Reference `.z` verifier/Wasm compiler plus preserved Plane A self-hosting research (`W landed`, explicit locks in [`docs/TCB_MVP.md`](docs/TCB_MVP.md)) |
+| Studio Workbench & VS Code Extension | `studio/`, `rust/crates/skylang-core/src/studio.rs`, `editors/vscode/` | Local disk-synced HTTP/SSE workbench (dogfooding `StudioWorkbench.lx`) and TypeScript VS Code extension defaulting to the native Rust LSP (`skylang.useNativeLsp: true`) |
 | Examples & Verification Harnesses | `examples/`, `tooling/tscheck/`, `tests/` | `polyglot_control_plane`, `grid_control_tower`, `multi_fabric_showcase`, `laser_forge`, `golden_medusa`, `tsc` + transactional Node/PG16 test harnesses |
 
 ## Docs to Read Next
@@ -234,7 +251,7 @@ SkyLang keeps its verification TCB small and strictly isolated from UI/IDE shell
 - When to use Loom or a fabric, scaffold an implementation, and call it from a workflow. [`docs/FABRICS.md`](docs/FABRICS.md)
 - Verify Loom screens, bind browser history, and check React rendering. [`docs/SCREENS.md`](docs/SCREENS.md)
 - [`docs/ROADMAP.md`](docs/ROADMAP.md): Measured Rust/Wasm parity altitude and Plane A research summary.
-- [`docs/V1_4_RELEASE_NOTES.md`](docs/V1_4_RELEASE_NOTES.md): `v1.4.0` release notes (`v1.1` through `v1.3` linked from `docs/INDEX.md`).
+- [`docs/V1_8_RELEASE_NOTES.md`](docs/V1_8_RELEASE_NOTES.md): `v1.8.0` release notes (`v1.1` through `v1.7` linked from `docs/INDEX.md`).
 - [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md): Reproducible 36-trial 4-arm empirical benchmark report (`ClearLedger-Crucible` + `AllocVerify`, Python vs TypeScript vs Dafny 4.11 vs SkyLang).
 - [`docs/intent/skylang-v0.4-v0.6-north-star.md`](docs/intent/skylang-v0.4-v0.6-north-star.md) & [`docs/intent/skylang-v0.3-complete-spine.md`](docs/intent/skylang-v0.3-complete-spine.md): North-star architecture and computation spine specs.
 - [`docs/CRAFT_METAPHORS_V0.1.md`](docs/CRAFT_METAPHORS_V0.1.md), [`docs/GUARANTEE_BOUNDARY_V0.1.md`](docs/GUARANTEE_BOUNDARY_V0.1.md), [`docs/STITCH_V0.1.md`](docs/STITCH_V0.1.md), [`docs/PROGRESSIVE_TYPING_V0.1.md`](docs/PROGRESSIVE_TYPING_V0.1.md), [`docs/LOGICAL_WORLDS_AND_DOF_V0.1.md`](docs/LOGICAL_WORLDS_AND_DOF_V0.1.md): Core design specs for fabrics, seams, stitches, progressive typing, and Degrees of Freedom.

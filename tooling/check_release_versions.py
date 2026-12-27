@@ -45,8 +45,12 @@ def collect_versions(root: Path = ROOT) -> dict[str, str]:
         "editors/vscode/package.json",
         "academy/package.json",
         "studio/package.json",
+        "packaging/npx/package.json",
     ):
         versions[rel] = str(json.loads((root / rel).read_text(encoding="utf-8")).get("version", ""))
+    brew_text = (root / "packaging" / "homebrew" / "skylang.rb").read_text(encoding="utf-8")
+    brew_m = re.search(r'^\s*version\s+"([^"]+)"', brew_text, re.M)
+    versions["packaging/homebrew/skylang.rb"] = brew_m.group(1) if brew_m else "<missing>"
     return versions
 
 
