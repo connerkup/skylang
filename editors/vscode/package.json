@@ -2,7 +2,7 @@
   "name": "skylang-vscode",
   "displayName": "SkyLang (Loom & Forge)",
   "description": "Deterministic Language Server, diagnostics, hover proof tiers, go-to-definition, and syntax highlighting for SkyLang (.lx, .z).",
-  "version": "1.7.0",
+  "version": "1.8.0",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -63,8 +63,8 @@
         },
         "skylang.useNativeLsp": {
           "type": "boolean",
-          "default": false,
-          "description": "Use the zero-dependency Rust skylang-native LSP server (--native)."
+          "default": true,
+          "description": "Use the zero-dependency Rust skylang LSP server (enabled by default in v1.8.0; disable to use the legacy Python LSP)."
         }
       }
     }

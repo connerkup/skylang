@@ -7,14 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-26
+
+Ships the zero-Python static `skylang` toolchain (`R1` through `R12`), brownfield importers, `--target rust` and `--target go` production backends, native `skylang studio`, zero-dependency Rust Forge `.z -> .wasm` compilation, fabric bundling, and the SkyLang-built Registry control plane. Full release notes: [`docs/V1_8_RELEASE_NOTES.md`](docs/V1_8_RELEASE_NOTES.md).
+
 ### Added
 
-- Phase R1-B (`skylang-core`): Replaced skip stubs with full structured ASTs and parsers for `query`, `workflow`, and `screen` (including `Page<E, N>`, `Db.sum`/`min`/`max`/`group` metadata, multi-line workflow clauses, `if/else`, `on outcome`, `retry_policy` expansion, `when` nested/multi-arm merging, exhaustive `on reject Target.Case`, `mirrors`, `scope`, `scoped state`, `collection`, `route`, and `send` vs `send =`). Extended `ergonomics.rs` (`LXU101`/`LXU103`/`LXU109`/`LXU110`, `query` guards/caller, `workflow` retry_policy/caller propagation) and `cron` workflow validation (`LXR002`/`LXR008`), added `skylang-native parse --detail [--desugar]`, and added `tests/test_r1_rust_full_ast_parity.py`.
-- Phase R1-A (`skylang-core` & `skylang-wasm`): Added zero-dependency Rust parsing, idempotent ergonomics desugaring (`src/ergonomics.rs`), multi-file merging, Contract IR (`skylang.contract_ir.v1.5`) parity, and constructive E3 verification for v1.7/v1.8 Loom constructs (`error`, composable hygienic `guard`/`uses`, `default principal` + implicit `caller`, `retry_policy`, `cron`, `abstract contract`, `collapse`, contract modifiers, `Text`, `Db.delete`, `Db.where`, `Db.count`/`sum`/`min`/`max`/`group`, nested generic types, and `/* ... */` block comments). Also aligned `skylang verify-cert --source` and `tooling/contract_ir_parity.py` to run `desugar_ergonomics` before emitting Contract IR.
+- Multi-target full expressiveness and live Registry fabric (`#155`, `R12`): Added `List<T>`, indexing, `.length`, `null` lowering, bounded `for`/`while` loops (`LOOP_LIMIT_EXCEEDED`), principal-field SQL predicate pushdown, policy-checked FK `include:` joins, SSE `seam` routes, and live subprocess `fabric` dispatch (retries, `SKYLANG_IDEMPOTENCY_KEY`, compensation) across `--target rust` and `--target go`; wired compiled Rust `CertVerifier` live into `services/registry/SkyLangRegistry.lx`.
+- Zero-Python `ui-conformance`, Rust Forge-Wasm compiler, and fabric bundling (`#154`, `R11`): Embedded `ui_conformance.mjs` for native `skylang ui-conformance`, emitted `skylang.ui_ir.v0.1`, added zero-dep Wasm-safe `forge_wasm.rs` (`.z -> .wasm`), and bundled compiled native fabrics and Wasm assets in `skylang build` (with `--no-compile-fabrics` opt-out).
+- SkyLang-built Registry and cert attestation control plane (`#153`, `R10`): Added `services/registry/` (`SkyLangRegistryCore.lx`, `SkyLangRegistry.lx`, `fabrics/CertVerifier/`) verified across `node`, `rust`, and `go` targets with live PostgreSQL 16 conformance tests.
+- Zero-Python `skylang studio` server and Loom UI membrane dogfooding (`#152`, `R9`): Added native Rust HTTP/1.1 + SSE `studio.rs` and dogfooded `StudioWorkbench.lx` inside `studio/`.
+- `--target rust` (Axum + SQLx) and `--target go` (`net/http` + `pgx/v5`) emitters with full policy, transition, outbox, query, workflow, `cron`, and observability parity (`#147`, `#148`, `#150`, `#151`, `R6`/`R7`).
+- Native zero-Python `check-ui`, `fabric new`, `merge`/`git-merge-driver`, and expanded Z3 obligations (`#149`, `R8`).
+- Brownfield importers (`#145`, `#146`, `R5`): Zero-Python `skylang import sql|prisma|express|project` and MCP tool hardened against 8 open-source repositories.
+- Unified static `skylang` binary, native LSP, native MCP, and zero-Python Alpine 3.20 CI (`#144`, `R4`).
+- Optional external `z3` SMT-LIB2 subprocess bridge (`#143`, `R3`).
+- Native zero-dependency Rust production emitters (`#139` to `#142`, `R2-A`, `R2-B`, `R2-C1`, `R2-C2`): SQL DDL, OpenAPI 3.0.3, screens, lockfile schema-diff migrations, TypeScript/Express routers, `server.ts`, `client.ts`, outbox, Terraform, and build bundle.
+- Full Loom AST and corpus parity (`#136` to `#138`, `R1-A`, `R1-B`, `R1-C`): Replaced skip stubs with structured parsers, `ergonomics.rs` desugaring, `skylang.contract_ir.v1.5` parity, and `skylang-native parse --detail [--desugar]`.
+- Loom `v1.8` expressiveness (`#125` to `#134`): `Db.where` `||`/`!`/column comparisons/`contains`/`starts_with`/`in_list`, multi-file hardening, `skylang migrate` index/unique/enum evolution, typed `error` and reusable `guard`/`uses`, XState-style `when` and exhaustive `on reject Target.Case`, `default principal` + implicit `caller`, `retry_policy`, unbounded `Text`, `Db.delete`, `workflow if/else`, screen-to-workflow `send`, `cron` triggers, and `CreateAppOptions`.
 
 ### Changed
 
-- Formally archived the legacy Plane A bare-metal host-retirement goal (`Loom -> Forge -> Clay Y0 -> ELF`, sealed at `W landed`) as historical research and adopted the Rust static-binary Python toolchain retirement roadmap (`R1` to `R4`) in [`docs/ADR_RUST_TOOLCHAIN_AND_Y0_ARCHIVE.md`](docs/ADR_RUST_TOOLCHAIN_AND_Y0_ARCHIVE.md), updating `docs/ROADMAP.md`, `docs/ARCHITECTURE_SPECIFICATION.md`, `docs/SKYLANG_STACK_IDENTITY.md`, `docs/FULL_ROADMAP_TO_HOST_RETIREMENT.md`, `README.md`, and `AGENTS.md`.
+- Synchronized 11 release manifests to `1.8.0` (adding `packaging/homebrew/skylang.rb` and `packaging/npx/package.json` to `tooling/check_release_versions.py`), defaulted `skylang.useNativeLsp` to `true` in `editors/vscode`, expanded Loom TextMate grammar for `v1.5` to `v1.8`, smoke-tested static release binaries across Linux/macOS/Windows, recomputed `SHA256SUMS.txt` across all release assets, and gated PyPI OIDC upload behind `vars.ENABLE_PYPI_PUBLISH == 'true'`.
+- Formally archived the legacy Plane A bare-metal host-retirement goal (`Loom -> Forge -> Clay Y0 -> ELF`, sealed at `W landed`) as historical research and adopted the Rust static-binary Python toolchain retirement roadmap (`R1` to `R4`) in [`docs/ADR_RUST_TOOLCHAIN_AND_Y0_ARCHIVE.md`](docs/ADR_RUST_TOOLCHAIN_AND_Y0_ARCHIVE.md) (`#135`), updating `docs/ROADMAP.md`, `docs/ARCHITECTURE_SPECIFICATION.md`, `docs/SKYLANG_STACK_IDENTITY.md`, `docs/FULL_ROADMAP_TO_HOST_RETIREMENT.md`, `README.md`, and `AGENTS.md`.
 
 ## [1.7.0] - 2026-12-24
 

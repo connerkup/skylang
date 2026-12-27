@@ -16,6 +16,11 @@
         {
           "name": "comment.line.number-sign.loom",
           "match": "#.*$"
+        },
+        {
+          "name": "comment.block.loom",
+          "begin": "/\\*",
+          "end": "\\*/"
         }
       ]
     },
@@ -46,7 +51,7 @@
       "patterns": [
         {
           "name": "keyword.control.loom",
-          "match": "\\b(system|dof|entity|invariant|unique|index|store|enum|adt|contract|guarantee|require|workflow|surface|fabric|forge|import|from|stitch|seam|refines|on|emit|step|compensate|invoke|else|if|else|return|let|auth|roles|manifest|pool_size|memory_mb)\\b"
+          "match": "\\b(system|dof|entity|invariant|unique|index|store|enum|adt|contract|guarantee|require|requires|ensure|ensures|workflow|surface|fabric|fabrics|forge|import|from|stitch|seam|refines|on|emit|step|compensate|invoke|if|elif|else|return|let|auth|roles|manifest|pool_size|memory_mb|principal|policy|record|type|transitions|refine|relation|query|screen|when|mirrors|scope|scoped|state|collection|route|send|reject|error|guard|uses|default|caller|retry_policy|cron|abstract|collapse|for|while|match|in|delete|where|stream|view|effect|fn|timeout_ms|idempotency|include|order_by|limit|cursor)\\b"
         }
       ]
     },
@@ -54,7 +59,7 @@
       "patterns": [
         {
           "name": "storage.type.loom",
-          "match": "\\b(UUID|String|Quantity|Money|Boolean|Timestamp|JSON|Int|Float|Relational)\\b"
+          "match": "\\b(UUID|String|Text|Quantity|Money|Currency|Boolean|Bool|Timestamp|JSON|Int|Float|Relational|Ref|Optional|List|Map|Page|Duration|Enum)\\b"
         }
       ]
     },

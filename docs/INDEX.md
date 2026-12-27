@@ -7,9 +7,9 @@ Guide to documentation across Plane B (the Loom/Forge/Clay production compiler, 
 | Document | Audience & Summary |
 |---|---|
 | [`README.md`](../README.md) | Project overview, `skylang studio` workbench quickstart, 3-minute showcase, guarantee table, and trinary architecture map |
-| [`docs/ROADMAP.md`](ROADMAP.md) | Current Plane B altitude (`v1.4.0`), measured Rust parser gap, and active `v1.5.0` native parity plan; Plane A status preserved below |
+| [`docs/ROADMAP.md`](ROADMAP.md) | Current Plane B altitude (`v1.8.0`), completed `R1` to `R12` zero-Python toolchain roadmap, and archived Plane A research summary |
 | [`docs/LANGUAGE_SPEC_V1.md`](LANGUAGE_SPEC_V1.md) | v1 language specification |
-| [`docs/V1_RELEASE_NOTES.md`](V1_RELEASE_NOTES.md) · [`V1_1`](V1_1_RELEASE_NOTES.md) · [`V1_2`](V1_2_RELEASE_NOTES.md) · [`V1_3`](V1_3_RELEASE_NOTES.md) · [`V1_4`](V1_4_RELEASE_NOTES.md) | Release notes: v1.0 (E3 depth, collapse, fabrics, scalable runtime, LSP), v1.1 (Rust verifier, prover, native LSP, OSS readiness), v1.2 (Wasm compiler, Academy), v1.3 (parser/proof parity, Contract IR `v1.3`, Live Run, Forge/Clay Wasm), v1.4 (re-locked E3 v2 C2, multi-file native/Wasm, Waves 1-5, `skylang.repair.v1` + `mcp`, `git-merge`, 36-trial benchmarks) |
+| [`docs/V1_RELEASE_NOTES.md`](V1_RELEASE_NOTES.md) · [`V1_1`](V1_1_RELEASE_NOTES.md) · [`V1_2`](V1_2_RELEASE_NOTES.md) · [`V1_3`](V1_3_RELEASE_NOTES.md) · [`V1_4`](V1_4_RELEASE_NOTES.md) · [`V1_6`](V1_6_RELEASE_NOTES.md) · [`V1_7`](V1_7_RELEASE_NOTES.md) · [`V1_8`](V1_8_RELEASE_NOTES.md) | Release notes: v1.0 to v1.4, v1.6 (fabrics, queries, Verified Screens v2, 60s demo), v1.7 (real-world Loom gap closures, JWT workflow hardening), and v1.8 (zero-Python static `skylang` binary, Rust/Go targets, brownfield importer, native Studio, Forge-Wasm, Registry dogfooding) |
 | [`docs/BENCHMARKS.md`](BENCHMARKS.md) | Reproducible 36-trial 4-arm empirical report (`ClearLedger-Crucible` + `AllocVerify`: Python, TypeScript, Dafny 4.11 + Python, SkyLang) |
 | [`docs/AGENT_REPAIR_AND_MCP.md`](AGENT_REPAIR_AND_MCP.md) | Structured `skylang.repair.v1` JSON repair payloads and zero-dependency stdlib `skylang mcp` guardrail server |
 | [`docs/FABRICS.md`](FABRICS.md) | When to use Loom or a fabric, scaffolding, workflow calls, and runtime errors |
@@ -31,7 +31,7 @@ Guide to documentation across Plane B (the Loom/Forge/Clay production compiler, 
 | Path | Role |
 |---|---|
 | [`rust/crates/skylang-e3/`](../rust/crates/skylang-e3/) | SHA-256, canonical JSON, exact rationals, all 9 E3 witness verifiers; `skylang-verify` binary (`skylang verify-cert --native`) |
-| [`rust/crates/skylang-core/`](../rust/crates/skylang-core/) | Loom parser (20/20 structural example parity, fail-closed `LXE303`), multi-file `project.rs`, constructive E3 v2 prover, Contract IR `v1.4`, JSON-RPC 2.0 LSP; `skylang-native` binary (`skylang lsp --native`) |
+| [`rust/crates/skylang-core/`](../rust/crates/skylang-core/) | Zero-Python `skylang` CLI, full Loom parser/desugaring, multi-file `project.rs`, constructive E3 v2 prover, Contract IR `v1.5`, optional external Z3 SMT-LIB2 bridge, `node`/`rust`/`go` emitters, brownfield importer, Rust Forge-Wasm compiler, native Studio HTTP/SSE server, MCP, and JSON-RPC 2.0 LSP |
 | [`rust/crates/skylang-wasm/`](../rust/crates/skylang-wasm/) | `wasm32-unknown-unknown` analyzer, E3 v2 certificate verifier, hover, SQL/TypeScript preview, Live Run Loom interpreter, and Forge `.z` / Clay `.ly` compiler and VM for the Academy |
 
 ## Loom Semantics, Verification & WorldDiff Design Docs

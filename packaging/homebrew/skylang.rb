@@ -1,7 +1,7 @@
 class Skylang < Formula
   desc "Zero-dependency verified Loom compiler, proof verifier, LSP, and MCP CLI"
   homepage "https://learn.skylang.dev"
-  version "1.7.0"
+  version "1.8.0"
   license "MIT"
 
   on_macos do
