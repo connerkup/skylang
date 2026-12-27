@@ -374,9 +374,14 @@ jobs:
           npm --prefix tooling/tscheck ci
           npm --prefix benchmarks/uiverify ci
 
+      - name: Build release skylang binary
+        run: |
+          cargo build --release --workspace --manifest-path rust/Cargo.toml
+
       - name: Execute emitted artifacts & SQL migrations against PostgreSQL 16
         env:
           LX_DATABASE_URL: postgresql://lx:lx@127.0.0.1:5432/lx
+          SKYLANG_STAGE0_CARGO_TARGET_DIR: ${{ runner.temp }}/stage0-rust
         run: |
           pytest -v tests/test_postgres_integration.py tests/test_postgres_laser_forge.py tests/test_postgres_grid_control_tower.py tests/test_postgres_build.py tests/test_postgres_query_joins.py tests/test_postgres_query_pagination.py tests/test_postgres_query_aggregates.py tests/test_v08_durable_workflows.py tests/test_workflow_fabric_calls.py tests/test_v10_scalable_runtime.py tests/test_emitter_security_and_idempotency.py
           pytest -v tests/test_r6_rust_axum_target.py
@@ -391,5 +396,4 @@ jobs:
           SKYLANG_STAGE1_DOCKER_TEST_IMAGE: postgres:16-alpine
         run: |
           export PATH="/usr/lib/postgresql/16/bin:$PATH"
-          cargo build --release --workspace --manifest-path rust/Cargo.toml
           pytest -v -W error tests/test_benchmark_stage0.py tests/test_benchmark_stage1_harness.py tests/test_benchmark_stage1_host_cli.py tests/test_allocverify_stage0.py tests/test_payoutrail_stage0.py tests/test_uiverify_stage0.py tests/test_uiverify_stage1.py

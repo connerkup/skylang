@@ -539,9 +539,21 @@ fn emit_principal_struct(p: &Principal, refinements: &BTreeMap<String, Refinemen
         format!("pub struct {sname} {{"),
     ];
     for f in &p.fields {
+        let ident = rs_ident(&f.name);
+        let raw_snake = snake_col(&f.name);
+        if f.name != ident {
+            if raw_snake != f.name {
+                lines.push(format!(
+                    "    #[serde(rename = {:?}, alias = {:?})]",
+                    f.name, raw_snake
+                ));
+            } else {
+                lines.push(format!("    #[serde(rename = {:?})]", f.name));
+            }
+        }
         lines.push(format!(
             "    pub {}: {},",
-            rs_ident(&f.name),
+            ident,
             rs_internal_type(&f.type_name, refinements)
         ));
     }
@@ -2847,4 +2859,54 @@ CMD [\"app\"]\n"
     files.insert("Dockerfile".to_string(), dockerfile);
     files.insert("docker-compose.yml".to_string(), compose.to_string());
     Ok(files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::{Field, Span};
+
+    #[test]
+    fn principal_struct_emits_camel_rename_and_snake_alias() {
+        let p = Principal {
+            name: "Publisher".to_string(),
+            fields: vec![
+                Field {
+                    name: "id".to_string(),
+                    type_name: "UUID".to_string(),
+                    type_args: Vec::new(),
+                    span: Span::zero(),
+                },
+                Field {
+                    name: "orgId".to_string(),
+                    type_name: "UUID".to_string(),
+                    type_args: Vec::new(),
+                    span: Span::zero(),
+                },
+                Field {
+                    name: "type".to_string(),
+                    type_name: "String".to_string(),
+                    type_args: Vec::new(),
+                    span: Span::zero(),
+                },
+                Field {
+                    name: "role".to_string(),
+                    type_name: "Enum(Member, Admin)".to_string(),
+                    type_args: vec!["Member".to_string(), "Admin".to_string()],
+                    span: Span::zero(),
+                },
+            ],
+            span: Span::zero(),
+        };
+        let emitted = emit_principal_struct(&p, &BTreeMap::new());
+        assert!(emitted.contains("    pub id: String,\n"));
+        assert!(!emitted.contains("#[serde(rename = \"id\""));
+        assert!(emitted.contains(
+            "    #[serde(rename = \"orgId\", alias = \"org_id\")]\n    pub org_id: String,\n"
+        ));
+        assert!(emitted.contains("    #[serde(rename = \"type\")]\n    pub r#type: String,\n"));
+        assert!(!emitted.contains("alias = \"type\""));
+        assert!(emitted.contains("    pub role: String,\n"));
+        assert!(!emitted.contains("#[serde(rename = \"role\""));
+    }
 }

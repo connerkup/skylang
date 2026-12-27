@@ -1366,6 +1366,7 @@ fn cmd_emit_ts(args: &[String]) -> i32 {
 
 fn find_executable(name: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
+    #[allow(unused_mut)]
     let mut names = vec![name.to_string()];
     #[cfg(windows)]
     {
@@ -1406,6 +1407,112 @@ fn resolve_confined_asset(base_dir: &Path, raw_rel: &str) -> Result<PathBuf, Str
     Ok(canon)
 }
 
+fn parse_cargo_bin_names(cargo_toml_text: &str) -> Vec<String> {
+    let mut bin_names = Vec::new();
+    let mut pkg_names = Vec::new();
+    let mut section = "";
+    for raw_line in cargo_toml_text.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let hdr = line.trim();
+            section = match hdr {
+                "[[bin]]" => "bin",
+                "[package]" => "package",
+                _ => "other",
+            };
+            continue;
+        }
+        if section != "bin" && section != "package" {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        if k.trim() != "name" {
+            continue;
+        }
+        let val = v.trim().trim_matches('"').trim_matches('\'').trim();
+        if !val.is_empty() {
+            if section == "bin" {
+                bin_names.push(val.to_string());
+            } else {
+                pkg_names.push(val.to_string());
+            }
+        }
+    }
+    bin_names.extend(pkg_names);
+    bin_names
+}
+
+fn is_non_empty_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn find_compiled_cargo_binary(rel_dir: &Path, cargo_toml: &Path) -> Option<PathBuf> {
+    if let Ok(text) = fs::read_to_string(cargo_toml) {
+        for raw_name in parse_cargo_bin_names(&text) {
+            let mut candidates = vec![raw_name.clone()];
+            let underscore = raw_name.replace('-', "_");
+            if underscore != raw_name {
+                candidates.push(underscore);
+            }
+            for cand in candidates {
+                let fname = if cfg!(windows) {
+                    format!("{cand}.exe")
+                } else {
+                    cand
+                };
+                let p = rel_dir.join(fname);
+                if is_non_empty_executable_file(&p) {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    let mut entries: Vec<(String, PathBuf)> = fs::read_dir(rel_dir)
+        .ok()?
+        .flatten()
+        .filter_map(|ent| {
+            let fname = ent.file_name().to_str()?.to_string();
+            Some((fname, ent.path()))
+        })
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    for (fname, p) in entries {
+        if fname.starts_with('.') {
+            continue;
+        }
+        if !is_non_empty_executable_file(&p) {
+            continue;
+        }
+        let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+        if cfg!(windows) {
+            if ext == "exe" {
+                return Some(p);
+            }
+        } else if ext.is_empty() {
+            return Some(p);
+        }
+    }
+    None
+}
+
 fn compile_native_fabric(
     lang: &str,
     src_canon: &Path,
@@ -1442,24 +1549,7 @@ fn compile_native_fabric(
                         return Err(format!("cargo build failed for fabric {fabric_name}"));
                     }
                     let rel_dir = tmp_root.join("release");
-                    let mut found: Option<PathBuf> = None;
-                    if let Ok(entries) = fs::read_dir(&rel_dir) {
-                        for ent in entries.flatten() {
-                            let p = ent.path();
-                            if p.is_file() {
-                                let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
-                                if cfg!(windows) {
-                                    if ext == "exe" {
-                                        found = Some(p);
-                                        break;
-                                    }
-                                } else if ext.is_empty() {
-                                    found = Some(p);
-                                    break;
-                                }
-                            }
-                        }
-                    }
+                    let found = find_compiled_cargo_binary(&rel_dir, &cargo_toml);
                     let Some(bin_path) = found else {
                         let _ = fs::remove_dir_all(&tmp_root);
                         return Err(format!("no compiled binary found for Rust fabric {fabric_name}"));
@@ -2499,5 +2589,75 @@ pub fn run_cli(args: &[String]) -> i32 {
             eprintln!("unknown subcommand: {other}");
             2
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "skylang_cli_test_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_test_bin(path: &Path, bytes: &[u8]) {
+        fs::write(path, bytes).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    #[test]
+    fn find_compiled_cargo_binary_skips_cargo_lock_and_uses_manifest_name() {
+        let root = make_temp_dir("manifest");
+        let rel = root.join("release");
+        fs::create_dir_all(&rel).unwrap();
+        let cargo_toml = root.join("Cargo.toml");
+        fs::write(
+            &cargo_toml,
+            "[package]\nname = \"skylang_fabric_certverifier\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(rel.join(".cargo-lock"), b"").unwrap();
+        let bin_name = if cfg!(windows) {
+            "skylang_fabric_certverifier.exe"
+        } else {
+            "skylang_fabric_certverifier"
+        };
+        let expected = rel.join(bin_name);
+        write_test_bin(&expected, b"bin-payload");
+        let found = find_compiled_cargo_binary(&rel, &cargo_toml);
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(found, Some(expected));
+    }
+
+    #[test]
+    fn find_compiled_cargo_binary_fallback_skips_dotfiles_and_empty_files() {
+        let root = make_temp_dir("fallback");
+        let rel = root.join("release");
+        fs::create_dir_all(&rel).unwrap();
+        let cargo_toml = root.join("Cargo.toml");
+        fs::write(&cargo_toml, "").unwrap();
+        fs::write(rel.join(".cargo-lock"), b"").unwrap();
+        fs::write(rel.join(".hidden"), b"hidden").unwrap();
+        let empty_name = if cfg!(windows) { "a_empty.exe" } else { "a_empty" };
+        let valid_name = if cfg!(windows) { "z_valid.exe" } else { "z_valid" };
+        write_test_bin(&rel.join(empty_name), b"");
+        let expected = rel.join(valid_name);
+        write_test_bin(&expected, b"valid-bin");
+        let found = find_compiled_cargo_binary(&rel, &cargo_toml);
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(found, Some(expected));
     }
 }
