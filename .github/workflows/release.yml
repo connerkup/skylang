@@ -96,7 +96,7 @@ jobs:
             archive: skylang-linux-x86_64-musl.tar.gz
             rustflags: "-C target-feature=+crt-static"
             ext: ""
-          - os: macos-latest
+          - os: macos-15
             target: aarch64-apple-darwin
             archive: skylang-darwin-arm64.tar.gz
             rustflags: ""
