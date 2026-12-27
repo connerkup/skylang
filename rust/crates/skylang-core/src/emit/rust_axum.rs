@@ -488,7 +488,7 @@ fn emit_cargo_toml(pkg_name: &str, has_auth: bool, has_seams: bool, has_fabrics:
     let mut deps = format!(
         "axum = \"0.7\"\n\
 tokio = {{ version = \"1\", features = [{}] }}\n\
-sqlx = {{ version = \"0.8\", default-features = false, features = [\"runtime-tokio\", \"postgres\", \"json\"] }}\n\
+sqlx = {{ version = \"0.8\", default-features = false, features = [\"runtime-tokio\", \"tls-rustls\", \"postgres\", \"json\"] }}\n\
 serde = {{ version = \"1\", features = [\"derive\"] }}\n\
 serde_json = \"1\"\n\
 uuid = {{ version = \"1\", features = [\"v4\"] }}\n",
@@ -2791,8 +2791,12 @@ async fn main() {{\n\
         .ok()\n\
         .and_then(|s| s.parse().ok())\n\
         .unwrap_or(3000);\n\
+    let max_conns: u32 = std::env::var(\"DATABASE_MAX_CONNECTIONS\")\n\
+        .ok()\n\
+        .and_then(|s| s.parse().ok())\n\
+        .unwrap_or(10);\n\
     let pool = PgPoolOptions::new()\n\
-        .max_connections(10)\n\
+        .max_connections(max_conns)\n\
         .connect(&db_url)\n\
         .await\n\
         .expect(\"failed to connect to PostgreSQL\");\n\
