@@ -50,6 +50,8 @@ Commands:\n\
   merge        Semantic 3-way merge of .lx files via Z3\n\
   git-merge-driver  Git custom merge driver for .lx files (base ours theirs)\n\
   studio       Launch zero-Python local SkyLang Studio HTTP + SSE workbench\n\
+  publish      Verify locally with E3 and publish a .lx package to the registry\n\
+  registry     Inspect the SkyLang registry (health | list | snippet <uuid>)\n\
   init         Scaffold a starter SkyLang project (--template e3|loom-forge)\n\
   import       Import SQL, Prisma, Express, or full project dir into .lx + lift plan\n\
   doctor       Check skylang, E3 kernel, and optional Z3/Node/PostgreSQL tools\n\
@@ -2507,6 +2509,649 @@ fn cmd_merge(args: &[String], write_ours: bool) -> i32 {
     }
 }
 
+fn json_str_field<'a>(val: &'a JsonValue, key: &str) -> Option<&'a str> {
+    val.as_object()?.get(key)?.as_str()
+}
+
+fn gen_uuid_v4_like(seed: &str) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let input = format!("{nanos}:{}:{seq}:{seed}", std::process::id());
+    let hex = skylang_e3::sha256::sha256_hex(input.as_bytes());
+    let b = hex.as_bytes();
+    format!(
+        "{}-4{}-8{}-{}",
+        std::str::from_utf8(&b[0..8]).unwrap_or("00000000"),
+        std::str::from_utf8(&b[9..12]).unwrap_or("000"),
+        std::str::from_utf8(&b[13..16]).unwrap_or("000"),
+        format!(
+            "{}-{}",
+            std::str::from_utf8(&b[16..20]).unwrap_or("0000"),
+            std::str::from_utf8(&b[20..32]).unwrap_or("000000000000")
+        )
+    )
+}
+
+fn b64url_decode(input: &str) -> Option<Vec<u8>> {
+    fn val(c: u8) -> Option<u8> {
+        match c {
+            b'A'..=b'Z' => Some(c - b'A'),
+            b'a'..=b'z' => Some(c - b'a' + 26),
+            b'0'..=b'9' => Some(c - b'0' + 52),
+            b'-' => Some(62),
+            b'_' => Some(63),
+            _ => None,
+        }
+    }
+    let trimmed = input.trim_end_matches('=');
+    let bytes = trimmed.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
+    let mut i = 0;
+    while i < bytes.len() {
+        let a = val(bytes[i])?;
+        let b = if i + 1 < bytes.len() { val(bytes[i + 1])? } else { return None };
+        out.push((a << 2) | (b >> 4));
+        if i + 2 < bytes.len() {
+            let c = val(bytes[i + 2])?;
+            out.push(((b & 0x0f) << 4) | (c >> 2));
+            if i + 3 < bytes.len() {
+                let d = val(bytes[i + 3])?;
+                out.push(((c & 0x03) << 6) | d);
+            }
+        }
+        i += 4;
+    }
+    Some(out)
+}
+
+fn extract_jwt_org_id(token: &str) -> Option<String> {
+    let payload_b64 = token.split('.').nth(1)?;
+    let bytes = b64url_decode(payload_b64)?;
+    let text = String::from_utf8(bytes).ok()?;
+    let val = parse_json(&text).ok()?;
+    json_str_field(&val, "orgId")
+        .or_else(|| json_str_field(&val, "org_id"))
+        .map(str::to_string)
+}
+
+fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while pos < raw.len() {
+        let rel_end = raw[pos..]
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .ok_or_else(|| "invalid chunked HTTP framing".to_string())?;
+        let size_line = std::str::from_utf8(&raw[pos..pos + rel_end])
+            .map_err(|_| "invalid chunk size encoding".to_string())?;
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| format!("invalid chunk size: {size_hex}"))?;
+        pos += rel_end + 2;
+        if size == 0 {
+            break;
+        }
+        if pos + size > raw.len() {
+            return Err("truncated chunked HTTP body".to_string());
+        }
+        out.extend_from_slice(&raw[pos..pos + size]);
+        pos += size;
+        if raw.get(pos..pos + 2) == Some(b"\r\n") {
+            pos += 2;
+        }
+    }
+    Ok(out)
+}
+
+fn curl_escape_cfg(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+struct TempFileGuard(PathBuf);
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn http_request_json(
+    method: &str,
+    url: &str,
+    bearer: Option<&str>,
+    body: Option<&str>,
+) -> Result<(u16, String), String> {
+    if let Some(rest) = url.strip_prefix("http://") {
+        use std::io::{Read, Write};
+        use std::net::{TcpStream, ToSocketAddrs};
+        let (authority, path) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, "/"),
+        };
+        let (host_header, connect_addr) = if authority.contains(':') {
+            (authority.to_string(), authority.to_string())
+        } else {
+            (authority.to_string(), format!("{authority}:80"))
+        };
+        let addr = connect_addr
+            .to_socket_addrs()
+            .map_err(|e| format!("failed to resolve {connect_addr}: {e}"))?
+            .next()
+            .ok_or_else(|| format!("no address for {connect_addr}"))?;
+        let mut stream = TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(10))
+            .map_err(|e| format!("HTTP connect failed: {e}"))?;
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
+        let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(30)));
+        let payload = body.unwrap_or("").as_bytes();
+        let mut req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: skylang-cli/1.8.0\r\nConnection: close\r\n"
+        );
+        if let Some(tok) = bearer {
+            req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+        }
+        if body.is_some() {
+            req.push_str("Content-Type: application/json\r\n");
+            req.push_str(&format!("Content-Length: {}\r\n", payload.len()));
+        }
+        req.push_str("\r\n");
+        stream
+            .write_all(req.as_bytes())
+            .and_then(|_| {
+                if !payload.is_empty() {
+                    stream.write_all(payload)
+                } else {
+                    Ok(())
+                }
+            })
+            .map_err(|e| format!("HTTP write failed: {e}"))?;
+        let mut resp_bytes = Vec::new();
+        stream
+            .read_to_end(&mut resp_bytes)
+            .map_err(|e| format!("HTTP read failed: {e}"))?;
+        let hdr_end = resp_bytes
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .ok_or_else(|| "invalid HTTP response (missing header separator)".to_string())?;
+        let hdr_str = String::from_utf8_lossy(&resp_bytes[..hdr_end]);
+        let status_line = hdr_str.lines().next().unwrap_or("");
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| format!("invalid HTTP status line: {status_line}"))?;
+        let is_chunked = hdr_str.lines().any(|l| {
+            let low = l.to_ascii_lowercase();
+            low.starts_with("transfer-encoding:") && low.contains("chunked")
+        });
+        let raw_body = &resp_bytes[hdr_end + 4..];
+        let body_bytes = if is_chunked {
+            decode_chunked_body(raw_body)?
+        } else {
+            raw_body.to_vec()
+        };
+        let body_str = String::from_utf8_lossy(&body_bytes).to_string();
+        return Ok((status, body_str));
+    }
+
+    if url.starts_with("https://") {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let curl = find_executable("curl")
+            .ok_or_else(|| "curl is required for HTTPS requests".to_string())?;
+        let mut cfg = format!(
+            "silent\nshow-error\nrequest = \"{}\"\nurl = \"{}\"\nuser-agent = \"skylang-cli/1.8.0\"\nwrite-out = \"\\n%{{http_code}}\"\n",
+            curl_escape_cfg(method),
+            curl_escape_cfg(url)
+        );
+        if let Some(tok) = bearer {
+            cfg.push_str(&format!(
+                "header = \"Authorization: Bearer {}\"\n",
+                curl_escape_cfg(tok)
+            ));
+        }
+        let mut _tmp_guard: Option<TempFileGuard> = None;
+        if let Some(b) = body {
+            let tmp_path = std::env::temp_dir().join(format!(
+                "skylang_http_{}_{}.json",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+            fs::write(&tmp_path, b)
+                .map_err(|e| format!("failed to write request body: {e}"))?;
+            cfg.push_str("header = \"Content-Type: application/json\"\n");
+            cfg.push_str(&format!(
+                "data-binary = \"@{}\"\n",
+                curl_escape_cfg(&tmp_path.to_string_lossy())
+            ));
+            _tmp_guard = Some(TempFileGuard(tmp_path));
+        }
+        let mut child = Command::new(curl)
+            .args(["-K", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("failed to spawn curl: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(cfg.as_bytes());
+        }
+        let out = child
+            .wait_with_output()
+            .map_err(|e| format!("curl failed: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "HTTPS request failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        let combined = String::from_utf8_lossy(&out.stdout).to_string();
+        let (resp_body, code_str) = combined
+            .rsplit_once('\n')
+            .ok_or_else(|| "missing HTTP status trailer from curl".to_string())?;
+        let status: u16 = code_str
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid HTTP status from curl: {code_str}"))?;
+        return Ok((status, resp_body.to_string()));
+    }
+
+    Err(format!("unsupported URL scheme: {url}"))
+}
+
+fn emit_cli_err(json_out: bool, code: &str, message: &str) -> i32 {
+    if json_out {
+        let mut m = BTreeMap::new();
+        m.insert("ok".to_string(), JsonValue::Bool(false));
+        m.insert("error".to_string(), JsonValue::Str(code.to_string()));
+        m.insert("message".to_string(), JsonValue::Str(message.to_string()));
+        println!("{}", to_canonical_json(&JsonValue::Object(m)));
+    } else {
+        eprintln!("{code}: {message}");
+    }
+    2
+}
+
+fn cmd_publish(args: &[String]) -> i32 {
+    let mut target: Option<String> = None;
+    let mut pkg_name: Option<String> = None;
+    let mut version: Option<String> = None;
+    let mut org_id: Option<String> = std::env::var("SKYLANG_REGISTRY_ORG")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let mut registry = std::env::var("SKYLANG_REGISTRY_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "https://registry.skylang.dev".to_string());
+    let mut token: Option<String> = std::env::var("SKYLANG_REGISTRY_TOKEN")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let mut dry_run = false;
+    let mut json_out = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dry-run" => dry_run = true,
+            "--json" => json_out = true,
+            "--name" => {
+                i += 1;
+                if i < args.len() {
+                    pkg_name = Some(args[i].clone());
+                }
+            }
+            "--version" => {
+                i += 1;
+                if i < args.len() {
+                    version = Some(args[i].clone());
+                }
+            }
+            "--org" => {
+                i += 1;
+                if i < args.len() {
+                    org_id = Some(args[i].clone());
+                }
+            }
+            "--registry" => {
+                i += 1;
+                if i < args.len() {
+                    registry = args[i].clone();
+                }
+            }
+            "--token" => {
+                i += 1;
+                if i < args.len() {
+                    token = Some(args[i].clone());
+                }
+            }
+            s if !s.starts_with('-') => target = Some(s.to_string()),
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let Some(path) = target else {
+        eprintln!("Usage: skylang publish <file.lx|dir> --name <pkg> --version <ver> [--org <uuid>] [--registry <url>] [--token <jwt>] [--dry-run] [--json]");
+        return 2;
+    };
+    let Some(name) = pkg_name.filter(|s| !s.trim().is_empty()) else {
+        return emit_cli_err(json_out, "MISSING_NAME", "--name is required");
+    };
+    let Some(ver) = version.filter(|s| !s.trim().is_empty()) else {
+        return emit_cli_err(json_out, "MISSING_VERSION", "--version is required");
+    };
+
+    let target_path = Path::new(&path);
+    let src_file = match resolve_entry_file(target_path) {
+        Ok((_, entry)) => entry,
+        Err(e) => return emit_cli_err(json_out, "SOURCE_NOT_FOUND", &e),
+    };
+    let source_lx = match fs::read_to_string(&src_file) {
+        Ok(s) => s,
+        Err(e) => return emit_cli_err(json_out, "SOURCE_READ_ERROR", &e.to_string()),
+    };
+
+    let mut prog = match load_target(&path, target_path.is_dir()) {
+        Ok(p) => p,
+        Err(e) => return emit_cli_err(json_out, &e.code, &e.message),
+    };
+    if let Err(e) = desugar_ergonomics(&mut prog) {
+        return emit_cli_err(json_out, &e.code, &e.message);
+    }
+    let rep = verify_program_constructive(&prog);
+    if rep.halted || !rep.passed {
+        let msg = rep
+            .diagnostics
+            .first()
+            .map(|d| format!("{}: {}", d.code, d.message))
+            .unwrap_or_else(|| "constructive E3 verification failed".to_string());
+        return emit_cli_err(json_out, "VERIFY_HALTED", &msg);
+    }
+    let Some(cert) = rep.proof_certificate else {
+        return emit_cli_err(json_out, "MISSING_CERT", "no proof certificate emitted");
+    };
+    let expected_ir = match try_contract_ir(&prog) {
+        Ok(Some(ir)) => ir,
+        Ok(None) => return emit_cli_err(json_out, "MISSING_SYSTEM", "source declares no system"),
+        Err(e) => return emit_cli_err(json_out, &e.code, &e.message),
+    };
+    let local_check = verify_proof_certificate(&cert, true, Some(&expected_ir));
+    if !local_check.ok {
+        return emit_cli_err(json_out, "CERT_VERIFY_FAILED", &local_check.reason);
+    }
+    let cert_sha256 = json_str_field(&cert, "certificate_sha256")
+        .unwrap_or("")
+        .to_string();
+    let cert_json = to_canonical_json(&cert);
+
+    if dry_run {
+        if json_out {
+            let mut m = BTreeMap::new();
+            m.insert("ok".to_string(), JsonValue::Bool(true));
+            m.insert("dry_run".to_string(), JsonValue::Bool(true));
+            m.insert("name".to_string(), JsonValue::Str(name));
+            m.insert("version".to_string(), JsonValue::Str(ver));
+            m.insert("obligations_count".to_string(), JsonValue::Int(local_check.checked_count as i128));
+            m.insert("cert_sha256".to_string(), JsonValue::Str(cert_sha256));
+            println!("{}", to_canonical_json(&JsonValue::Object(m)));
+        } else {
+            println!(
+                "DRY_RUN_OK name={name} version={ver} obligations={} cert_sha256={cert_sha256}",
+                local_check.checked_count
+            );
+        }
+        return 0;
+    }
+
+    let Some(tok) = token else {
+        return emit_cli_err(
+            json_out,
+            "MISSING_TOKEN",
+            "provide --token <jwt> or set SKYLANG_REGISTRY_TOKEN",
+        );
+    };
+    let org = match org_id.or_else(|| extract_jwt_org_id(&tok)) {
+        Some(o) if !o.trim().is_empty() => o,
+        _ => {
+            return emit_cli_err(
+                json_out,
+                "MISSING_ORG",
+                "provide --org <uuid>, set SKYLANG_REGISTRY_ORG, or include orgId in JWT",
+            );
+        }
+    };
+
+    let base = registry.trim_end_matches('/');
+    let release_id = gen_uuid_v4_like(&format!("rel:{name}:{ver}"));
+    let attest_id = gen_uuid_v4_like(&format!("att:{release_id}"));
+
+    let create_body = to_canonical_json(&JsonValue::Object(BTreeMap::from([
+        ("id".to_string(), JsonValue::Str(release_id.clone())),
+        ("orgId".to_string(), JsonValue::Str(org.clone())),
+        ("name".to_string(), JsonValue::Str(name.clone())),
+        ("version".to_string(), JsonValue::Str(ver.clone())),
+    ])));
+    let (create_status, create_resp) = match http_request_json(
+        "POST",
+        &format!("{base}/api/createrelease"),
+        Some(&tok),
+        Some(&create_body),
+    ) {
+        Ok(r) => r,
+        Err(e) => return emit_cli_err(json_out, "HTTP_ERROR", &e),
+    };
+    if create_status != 200 {
+        return emit_cli_err(
+            json_out,
+            "CREATE_RELEASE_FAILED",
+            &format!("HTTP {create_status}: {create_resp}"),
+        );
+    }
+
+    let wf_body = to_canonical_json(&JsonValue::Object(BTreeMap::from([
+        ("releaseId".to_string(), JsonValue::Str(release_id.clone())),
+        ("attestId".to_string(), JsonValue::Str(attest_id.clone())),
+        ("orgId".to_string(), JsonValue::Str(org.clone())),
+        ("certJson".to_string(), JsonValue::Str(cert_json)),
+        ("sourceLx".to_string(), JsonValue::Str(source_lx)),
+    ])));
+    let (wf_status, wf_resp_raw) = match http_request_json(
+        "POST",
+        &format!("{base}/api/workflows/verifyAndPublish"),
+        Some(&tok),
+        Some(&wf_body),
+    ) {
+        Ok(r) => r,
+        Err(e) => return emit_cli_err(json_out, "HTTP_ERROR", &e),
+    };
+    let wf_parsed = match parse_json(&wf_resp_raw) {
+        Ok(v) => v,
+        Err(_) => {
+            return emit_cli_err(
+                json_out,
+                "INVALID_SERVER_RESPONSE",
+                &format!("HTTP {wf_status}: {wf_resp_raw}"),
+            );
+        }
+    };
+    let wf_ok = wf_parsed
+        .as_object()
+        .and_then(|m| m.get("ok"))
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    let wf_state = json_str_field(&wf_parsed, "status").unwrap_or("unknown");
+    if wf_status != 200 || !wf_ok || wf_state != "completed" {
+        let code = json_str_field(&wf_parsed, "error").unwrap_or("PUBLISH_REJECTED");
+        return emit_cli_err(
+            json_out,
+            code,
+            &format!("workflow status={wf_state} HTTP={wf_status}"),
+        );
+    }
+    let run_id = json_str_field(&wf_parsed, "runId")
+        .unwrap_or("")
+        .to_string();
+
+    let mut server_cert_step = JsonValue::Null;
+    if !run_id.is_empty() {
+        if let Ok((st, raw)) =
+            http_request_json("GET", &format!("{base}/api/workflows/{run_id}"), None, None)
+        {
+            if st == 200 {
+                if let Ok(run_doc) = parse_json(&raw) {
+                    if let Some(cs) = run_doc
+                        .as_object()
+                        .and_then(|m| m.get("run"))
+                        .and_then(JsonValue::as_object)
+                        .and_then(|m| m.get("step_results"))
+                        .and_then(JsonValue::as_object)
+                        .and_then(|m| m.get("cert_step"))
+                    {
+                        server_cert_step = cs.clone();
+                    }
+                }
+            }
+        }
+    }
+
+    if json_out {
+        let mut m = BTreeMap::new();
+        m.insert("ok".to_string(), JsonValue::Bool(true));
+        m.insert("status".to_string(), JsonValue::Str(wf_state.to_string()));
+        m.insert("name".to_string(), JsonValue::Str(name));
+        m.insert("version".to_string(), JsonValue::Str(ver));
+        m.insert("release_id".to_string(), JsonValue::Str(release_id));
+        m.insert("attest_id".to_string(), JsonValue::Str(attest_id));
+        m.insert("run_id".to_string(), JsonValue::Str(run_id));
+        m.insert("obligations_count".to_string(), JsonValue::Int(local_check.checked_count as i128));
+        m.insert("cert_sha256".to_string(), JsonValue::Str(cert_sha256));
+        m.insert("cert_step".to_string(), server_cert_step);
+        println!("{}", to_canonical_json(&JsonValue::Object(m)));
+    } else {
+        println!(
+            "PUBLISH_OK name={name} version={ver} release_id={release_id} run_id={run_id} obligations={} cert_sha256={cert_sha256}",
+            local_check.checked_count
+        );
+    }
+    0
+}
+
+fn cmd_registry(args: &[String]) -> i32 {
+    if args.is_empty() {
+        eprintln!("Usage: skylang registry <health|list|snippet <uuid>> [--limit <n>] [--registry <url>] [--json]");
+        return 2;
+    }
+    let sub = args[0].as_str();
+    let mut registry = std::env::var("SKYLANG_REGISTRY_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "https://registry.skylang.dev".to_string());
+    let mut json_out = false;
+    let mut limit: Option<String> = None;
+    let mut snippet_id: Option<String> = None;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => json_out = true,
+            "--registry" => {
+                i += 1;
+                if i < args.len() {
+                    registry = args[i].clone();
+                }
+            }
+            "--limit" => {
+                i += 1;
+                if i < args.len() {
+                    limit = Some(args[i].clone());
+                }
+            }
+            s if !s.starts_with('-') && snippet_id.is_none() => snippet_id = Some(s.to_string()),
+            _ => {}
+        }
+        i += 1;
+    }
+    let base = registry.trim_end_matches('/');
+    match sub {
+        "health" => match http_request_json("GET", &format!("{base}/api/health"), None, None) {
+            Ok((200, raw)) => {
+                println!("{raw}");
+                0
+            }
+            Ok((st, raw)) => emit_cli_err(json_out, "HTTP_ERROR", &format!("HTTP {st}: {raw}")),
+            Err(e) => emit_cli_err(json_out, "HTTP_ERROR", &e),
+        },
+        "list" => {
+            let url = match limit {
+                Some(n) => format!("{base}/api/listpublishedreleases?limit={n}"),
+                None => format!("{base}/api/listpublishedreleases"),
+            };
+            match http_request_json("GET", &url, None, None) {
+                Ok((200, raw)) => {
+                    if json_out {
+                        println!("{raw}");
+                    } else if let Ok(v) = parse_json(&raw) {
+                        let items = v
+                            .as_object()
+                            .and_then(|m| m.get("items"))
+                            .and_then(JsonValue::as_array);
+                        if let Some(arr) = items {
+                            for it in arr {
+                                let name = json_str_field(it, "name").unwrap_or("?");
+                                let ver = json_str_field(it, "version").unwrap_or("?");
+                                let status = json_str_field(it, "status").unwrap_or("?");
+                                let id = json_str_field(it, "id").unwrap_or("?");
+                                println!("{name}@{ver} [{status}] ({id})");
+                            }
+                        }
+                    } else {
+                        println!("{raw}");
+                    }
+                    0
+                }
+                Ok((st, raw)) => emit_cli_err(json_out, "HTTP_ERROR", &format!("HTTP {st}: {raw}")),
+                Err(e) => emit_cli_err(json_out, "HTTP_ERROR", &e),
+            }
+        }
+        "snippet" => {
+            let Some(sid) = snippet_id else {
+                return emit_cli_err(json_out, "MISSING_ID", "usage: skylang registry snippet <uuid>");
+            };
+            match http_request_json(
+                "GET",
+                &format!("{base}/api/getsnippet?id={sid}"),
+                None,
+                None,
+            ) {
+                Ok((200, raw)) => {
+                    if json_out {
+                        println!("{raw}");
+                    } else if let Ok(v) = parse_json(&raw) {
+                        if let Some(code) = json_str_field(&v, "source_code") {
+                            print!("{code}");
+                            if !code.ends_with('\n') {
+                                println!();
+                            }
+                        } else {
+                            println!("{raw}");
+                        }
+                    } else {
+                        println!("{raw}");
+                    }
+                    0
+                }
+                Ok((st, raw)) => emit_cli_err(json_out, "HTTP_ERROR", &format!("HTTP {st}: {raw}")),
+                Err(e) => emit_cli_err(json_out, "HTTP_ERROR", &e),
+            }
+        }
+        other => emit_cli_err(json_out, "UNKNOWN_SUBCOMMAND", other),
+    }
+}
+
 fn cmd_studio(args: &[String]) -> i32 {
     let mut target: Option<PathBuf> = None;
     let mut host = "127.0.0.1".to_string();
@@ -2579,6 +3224,8 @@ pub fn run_cli(args: &[String]) -> i32 {
         "merge" => cmd_merge(&args[1..], false),
         "git-merge-driver" => cmd_merge(&args[1..], true),
         "studio" => cmd_studio(&args[1..]),
+        "publish" => cmd_publish(&args[1..]),
+        "registry" => cmd_registry(&args[1..]),
         "init" => cmd_init(&args[1..]),
         "import" => cmd_import(&args[1..]),
         "doctor" => cmd_doctor(&args[1..]),
@@ -2659,5 +3306,120 @@ mod tests {
         let found = find_compiled_cargo_binary(&rel, &cargo_toml);
         let _ = fs::remove_dir_all(&root);
         assert_eq!(found, Some(expected));
+    }
+
+    #[test]
+    fn extract_jwt_org_id_supports_camel_and_snake() {
+        // {"orgId":"org-camel"} -> eyJvcmdJZCI6Im9yZy1jYW1lbCJ9
+        let camel_tok = "a.eyJvcmdJZCI6Im9yZy1jYW1lbCJ9.c";
+        assert_eq!(extract_jwt_org_id(camel_tok).as_deref(), Some("org-camel"));
+        // {"org_id":"org-snake"} -> eyJvcmdfaWQiOiJvcmctc25ha2UifQ
+        let snake_tok = "a.eyJvcmdfaWQiOiJvcmctc25ha2UifQ.c";
+        assert_eq!(extract_jwt_org_id(snake_tok).as_deref(), Some("org-snake"));
+        assert_eq!(extract_jwt_org_id("invalid"), None);
+    }
+
+    #[test]
+    fn decode_chunked_body_decodes_multiple_chunks() {
+        let raw = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        assert_eq!(decode_chunked_body(raw).unwrap(), b"hello world");
+    }
+
+    #[test]
+    fn cmd_publish_dry_run_and_loopback_handshake() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let dir = make_temp_dir("publish");
+        let lx_path = dir.join("mini.lx");
+        fs::write(
+            &lx_path,
+            r#"system MiniPub {
+  entity Counter {
+    id: UUID
+    n: Quantity
+    invariant nonneg: n >= 0
+  }
+  store Db: Relational<Counter>
+  contract Bump(id: UUID) {
+    guarantee: Atomic
+    onExecute {
+      c = Db.get(Counter, id) else reject("MISSING")
+      ensure c.n <= 100 else reject("CAP")
+      c.n = c.n + 1
+      Db.save(c)
+    }
+  }
+}
+"#,
+        )
+        .unwrap();
+
+        let rc_dry = cmd_publish(&[
+            lx_path.to_string_lossy().to_string(),
+            "--name".to_string(),
+            "mini-pub".to_string(),
+            "--version".to_string(),
+            "1.0.0".to_string(),
+            "--dry-run".to_string(),
+            "--json".to_string(),
+        ]);
+        assert_eq!(rc_dry, 0);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let mut seen_paths = Vec::new();
+            for _ in 0..3 {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut buf = vec![0u8; 65536];
+                let n = sock.read(&mut buf).unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first_line = req.lines().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("").to_string();
+                let body = match path.as_str() {
+                    "/api/createrelease" => r#"{"ok":true,"contract":"CreateRelease"}"#,
+                    "/api/workflows/verifyAndPublish" => {
+                        r#"{"ok":true,"runId":"run-1","status":"completed","completedSteps":["verify_step","cert_step","attest_step","publish_step"]}"#
+                    }
+                    "/api/workflows/run-1" => {
+                        r#"{"ok":true,"run":{"status":"completed","step_results":{"cert_step":{"checkedCount":2,"certSha256":"sha256:abc"}}}}"#
+                    }
+                    _ => r#"{"ok":false,"error":"UNEXPECTED"}"#,
+                };
+                seen_paths.push(path);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).unwrap();
+            }
+            seen_paths
+        });
+
+        let tok = "a.eyJvcmdJZCI6IjExMTExMTExLTExMTEtMTExMS0xMTExLTExMTExMTExMTExMSJ9.c";
+        let rc_live = cmd_publish(&[
+            lx_path.to_string_lossy().to_string(),
+            "--name".to_string(),
+            "mini-pub".to_string(),
+            "--version".to_string(),
+            "1.0.0".to_string(),
+            "--registry".to_string(),
+            format!("http://{addr}"),
+            "--token".to_string(),
+            tok.to_string(),
+            "--json".to_string(),
+        ]);
+        let seen = handle.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(rc_live, 0);
+        assert_eq!(
+            seen,
+            vec![
+                "/api/createrelease".to_string(),
+                "/api/workflows/verifyAndPublish".to_string(),
+                "/api/workflows/run-1".to_string(),
+            ]
+        );
     }
 }

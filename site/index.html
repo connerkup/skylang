@@ -107,7 +107,10 @@
                 Loading real <code>skylang_wasm.wasm</code> compiler...
               </p>
             </div>
-            <span id="pg-wasm-badge" class="status-pill">loading skylang_wasm.wasm...</span>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <a id="pg-registry-badge" href="https://registry.skylang.dev" target="_blank" rel="noreferrer" class="status-pill">Live Registry</a>
+              <span id="pg-wasm-badge" class="status-pill">loading skylang_wasm.wasm...</span>
+            </div>
           </div>
 
           <div class="pg-toolbar">
@@ -121,6 +124,7 @@
               <button type="button" id="pg-btn-unit" class="btn btn-secondary">Run Unit Test (Happy Path)</button>
               <button type="button" id="pg-btn-fix" class="btn btn-primary">Apply 1-Line Fix</button>
               <button type="button" id="pg-btn-tamper" class="btn btn-secondary" disabled>Tamper 1 Byte of Cert</button>
+              <button type="button" id="pg-btn-share" class="btn btn-secondary">Share Link</button>
               <button type="button" id="pg-btn-cheat" class="btn btn-ghost">Try Vacuous Spec</button>
             </div>
           </div>

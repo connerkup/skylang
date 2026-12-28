@@ -8,8 +8,27 @@ Status: Live at https://registry.skylang.dev (`--target rust` + compiled `CertVe
 
 - `SkyLangRegistryCore.lx`: Constructive-E3-verifiable core (`skylang check --no-z3` + `skylang verify-cert --strict-no-oracle --source`).
 - `SkyLangRegistry.lx`: Full service adding `RegistryEvents` atomic outbox emits, cursor-paginated queries, aggregates, live `CertVerifier` fabric invocation, and the durable `VerifyAndPublish` saga workflow with reverse compensation via `YankRelease`.
-- `fabrics/CertVerifier/`: Compiled Rust fabric executable invoked live by `VerifyAndPublish`'s `cert_step`. Rejects `obligationsCount <= 0` with `ZERO_OBLIGATIONS` (triggering compensation of `verify_step` via `YankRelease`) and returns deterministic digest `value * 31 + 7` otherwise.
-- `deploy/`: Ready-to-run zero-Python `Dockerfile`, `docker-compose.yml`, `fly.toml`, and `deploy/cf-proxy/` (Cloudflare Worker custom-domain proxy for `registry.skylang.dev`).
+- `fabrics/CertVerifier/`: Compiled Rust fabric executable linking `skylang-e3` and `skylang-core` (zero external crates). Invoked live by `VerifyAndPublish`'s `cert_step` to run strict no-oracle, source-bound proof certificate verification (`verify_proof_certificate(cert, true, Some(&expected_ir))`). Rejects invalid JSON, missing source, oracle fallbacks (`ORACLE_TIER_REJECTED`), hash tampering (`CERT_HASH_MISMATCH`), and source/IR mismatches (`SOURCE_IR_MISMATCH`), triggering automatic compensation of `verify_step` via `YankRelease`.
+- `deploy/`: Ready-to-run zero-Python `Dockerfile`, `docker-compose.yml`, `fly.toml`, and `deploy/cf-proxy/` (Cloudflare Worker custom-domain proxy with CORS and 32 KB snippet guard for `registry.skylang.dev`).
+
+## CLI Usage (`skylang publish` & `skylang registry`)
+
+```sh
+# Local strict E3 preflight check (zero Python)
+skylang publish services/registry/SkyLangRegistryCore.lx --name skylang-registry-core --version 1.8.2 --dry-run --json
+
+# Publish to live registry (reads SKYLANG_REGISTRY_TOKEN and auto-extracts orgId from JWT)
+skylang publish services/registry/SkyLangRegistryCore.lx --name skylang-registry-core --version 1.8.2 --registry https://registry.skylang.dev --json
+
+# Inspect published releases and shared playground snippets
+skylang registry health
+skylang registry list --limit 20
+skylang registry snippet <snippet-uuid>
+```
+
+## Public Snippet Sharing
+
+`skylang.dev` and `learn.skylang.dev` (sandbox mode) call `POST https://registry.skylang.dev/api/sharepublicsnippet` (no JWT required, capped at 32 KB at the Cloudflare edge) and reload shared snippets via `GET https://registry.skylang.dev/api/getsnippet?id=<uuid>`.
 
 ## Build Locally (zero Python)
 

@@ -23,6 +23,7 @@ system SkyLangRegistryCore {
     orgId: UUID
     releaseId: UUID
     obligationsCount: Quantity
+    certSha256: String
     status: Enum(Recorded, Revoked)
     transitions status {
       Recorded -> Revoked
@@ -79,12 +80,12 @@ system SkyLangRegistryCore {
       Db.save(r)
     }
   }
-  contract RecordAttestation(actor: Publisher, id: UUID, orgId: UUID, releaseId: UUID, obligationsCount: Quantity) {
+  contract RecordAttestation(actor: Publisher, id: UUID, orgId: UUID, releaseId: UUID, obligationsCount: Quantity, certSha256: String) {
     guarantee: Atomic
     onExecute {
       ensure actor.orgId == orgId || actor.role == Admin else reject("FORBIDDEN")
       ensure obligationsCount >= 1 && obligationsCount <= 100000 else reject("ZERO_OBLIGATIONS")
-      a = CertAttestation(id: id, orgId: orgId, releaseId: releaseId, obligationsCount: obligationsCount, status: Recorded)
+      a = CertAttestation(id: id, orgId: orgId, releaseId: releaseId, obligationsCount: obligationsCount, certSha256: certSha256, status: Recorded)
       AttestDb.save(a)
     }
   }

@@ -379,7 +379,29 @@ function initPlaygroundAndImporter() {
   const outputPre = document.getElementById("pg-output");
   const btnUnit = document.getElementById("pg-btn-unit");
   const btnFix = document.getElementById("pg-btn-fix");
+const REGISTRY_BASE = "https://registry.skylang.dev";
+
+async function sha256HexBrowser(text) {
+  if (globalThis.crypto?.subtle) {
+    const digest = await globalThis.crypto.subtle.digest("SHA-256", enc.encode(text));
+    return Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+  }
+  return "0".repeat(64);
+}
+
+function makeUuidBrowser() {
+  if (globalThis.crypto?.randomUUID) return globalThis.crypto.randomUUID();
+  return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
+    const r = (Math.random() * 16) | 0;
+    return (c === "x" ? r : (r & 0x3) | 0x8).toString(16);
+  });
+}
+
   const btnCheat = document.getElementById("pg-btn-cheat");
+  const btnShare = document.getElementById("pg-btn-share");
+  const registryBadge = document.getElementById("pg-registry-badge");
   const btnTamper = document.getElementById("pg-btn-tamper");
   const wasmBadge = document.getElementById("pg-wasm-badge");
 
@@ -630,7 +652,100 @@ function initPlaygroundAndImporter() {
     }
   });
 
-  selectScenario("reserve");
+  btnShare?.addEventListener("click", async () => {
+    const srcText = editor.value;
+    if (!srcText.trim()) return;
+    const origLabel = btnShare.textContent || "Share Link";
+    btnShare.disabled = true;
+    btnShare.textContent = "Sharing...";
+    try {
+      const id = makeUuidBrowser();
+      const sourceHash = await sha256HexBrowser(srcText);
+      const lang = !isCustomLoom && activeKind() === "forge" ? "Forge" : "Loom";
+      const title = isCustomLoom
+        ? "Shared Imported Snippet"
+        : SCENARIOS[currentKey]?.title || "Shared Snippet";
+      const resp = await fetch(`${REGISTRY_BASE}/api/sharepublicsnippet`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          id,
+          title,
+          lang,
+          sourceCode: srcText,
+          sourceHash,
+          verified: Boolean(lastAnalysis?.passed),
+          obligationsCount: Number(lastAnalysis?.obligations_count ?? 0),
+        }),
+      });
+      if (!resp.ok) {
+        const errData = await resp.json().catch(() => ({}));
+        throw new Error(errData.error || `HTTP ${resp.status}`);
+      }
+      const shareUrl = `${window.location.origin}/?snippet=${encodeURIComponent(id)}#playground`;
+      window.history.replaceState(null, "", `?snippet=${encodeURIComponent(id)}#playground`);
+      try {
+        await navigator.clipboard.writeText(shareUrl);
+      } catch {}
+      if (unitBanner) {
+        unitBanner.hidden = false;
+        unitBanner.className = "pg-unit-banner ok";
+        unitBanner.textContent = `Shared via registry.skylang.dev (copied): ${shareUrl}`;
+      }
+    } catch (err) {
+      if (unitBanner) {
+        unitBanner.hidden = false;
+        unitBanner.className = "pg-unit-banner fail";
+        unitBanner.textContent = `Share failed: ${String(err)}`;
+      }
+    } finally {
+      btnShare.disabled = false;
+      btnShare.textContent = origLabel;
+    }
+  });
+
+  if (registryBadge) {
+    fetch(`${REGISTRY_BASE}/api/listpublishedreleases?limit=20`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (data && Array.isArray(data.items) && data.items.length > 0) {
+          registryBadge.textContent = `Registry Live · ${data.items.length} published`;
+        } else {
+          registryBadge.textContent = "Registry Live";
+        }
+      })
+      .catch(() => {
+        registryBadge.textContent = "Live Registry";
+      });
+  }
+
+  const sharedSnippetId = new URLSearchParams(window.location.search).get("snippet");
+  if (sharedSnippetId) {
+    fetch(`${REGISTRY_BASE}/api/getsnippet?id=${encodeURIComponent(sharedSnippetId)}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (data && typeof data.source_code === "string" && data.source_code.length > 0) {
+          if (data.lang === "Forge") {
+            selectScenario("forge");
+          }
+          isCustomLoom = data.lang !== "Forge";
+          editor.value = data.source_code;
+          if (explain) {
+            explain.textContent = `Loaded shared snippet from registry.skylang.dev: ${data.title || sharedSnippetId}`;
+          }
+          if (unitBanner) {
+            unitBanner.hidden = false;
+            unitBanner.className = "pg-unit-banner ok";
+            unitBanner.textContent = `Loaded shared snippet: ${data.title || sharedSnippetId}`;
+          }
+          void runAnalyze();
+          document.getElementById("playground")?.scrollIntoView({ behavior: "smooth", block: "start" });
+        }
+      })
+      .catch(() => {});
+  } else {
+    selectScenario("reserve");
+  }
 
   // Brownfield importer section (#import)
   const impSource = document.getElementById("imp-source");

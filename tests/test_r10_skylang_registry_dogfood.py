@@ -126,7 +126,17 @@ def _build_go(go_bin: str, dist: Path) -> Path:
     return out_bin
 
 
-def _run_registry_conformance(base: str, db_url: str, schema_name: str, secret: str, expected_target: str) -> None:
+def _run_registry_conformance(
+    base: str,
+    db_url: str,
+    schema_name: str,
+    secret: str,
+    expected_target: str,
+    cert_json_str: str,
+    source_lx: str,
+    *,
+    run_cli_publish: bool = False,
+) -> None:
     import psycopg
 
     ready = False
@@ -168,27 +178,44 @@ def _run_registry_conformance(base: str, db_url: str, schema_name: str, secret: 
     st, err = _http_json("POST", f"{base}/api/publishrelease", {"id": r1}, h1)
     assert st == 409 and err["error"] == "INVALID_TRANSITION"
 
-    # Durable workflow success: Draft -> Verified -> CertVerifier digest -> Attestation Recorded -> Published + outbox emit
+    # Durable workflow success: Draft -> Verified -> real skylang-e3 CertVerifier -> Attestation Recorded -> Published + outbox emit
+    cert_obj = json.loads(cert_json_str)
+    expected_sha = cert_obj["certificate_sha256"]
     st, wf_ok = _http_json(
         "POST",
         f"{base}/api/workflows/verifyAndPublish",
-        {"releaseId": r1, "attestId": str(uuid.uuid4()), "orgId": org1, "obligationsCount": 5},
+        {
+            "releaseId": r1,
+            "attestId": str(uuid.uuid4()),
+            "orgId": org1,
+            "certJson": cert_json_str,
+            "sourceLx": source_lx,
+        },
         h1,
     )
-    assert st == 200 and wf_ok["ok"] is True and wf_ok["status"] == "completed"
+    assert st == 200 and wf_ok["ok"] is True and wf_ok["status"] == "completed", wf_ok
     assert "cert_step" in wf_ok["completedSteps"]
     st, wf_ok_state = _http_json("GET", f"{base}/api/workflows/{wf_ok['runId']}")
-    assert st == 200 and wf_ok_state["run"]["step_results"]["cert_step"] == 162
+    cert_res = wf_ok_state["run"]["step_results"]["cert_step"]
+    assert st == 200 and cert_res["checkedCount"] >= 1 and cert_res["certSha256"] == expected_sha, wf_ok_state
 
-    # Durable workflow failure in CertVerifier fabric step (0 obligations) compensates step 1 via YankRelease
+    # Durable workflow failure: 1-byte tampered cert triggers CERT_HASH_MISMATCH and compensates step 1 via YankRelease
+    tampered_obj = dict(cert_obj)
+    tampered_obj["certificate_sha256"] = "sha256:" + ("0" * 64)
     st, wf_bad = _http_json(
         "POST",
         f"{base}/api/workflows/verifyAndPublish",
-        {"releaseId": r2, "attestId": str(uuid.uuid4()), "orgId": org1, "obligationsCount": 0},
+        {
+            "releaseId": r2,
+            "attestId": str(uuid.uuid4()),
+            "orgId": org1,
+            "certJson": json.dumps(tampered_obj),
+            "sourceLx": source_lx,
+        },
         h1,
     )
-    assert st == 200 and wf_bad["ok"] is False and wf_bad["status"] == "compensated"
-    assert wf_bad["error"] == "ZERO_OBLIGATIONS"
+    assert st == 200 and wf_bad["ok"] is False and wf_bad["status"] == "compensated", wf_bad
+    assert wf_bad["error"] == "CERT_HASH_MISMATCH", wf_bad
     st, wf_state = _http_json("GET", f"{base}/api/workflows/{wf_bad['runId']}")
     assert st == 200 and wf_state["run"]["status"] == "compensated"
     assert [s["status"] for s in wf_state["steps"]] == ["compensated", "failed"]
@@ -199,8 +226,19 @@ def _run_registry_conformance(base: str, db_url: str, schema_name: str, secret: 
         assert statuses[r1] == "Published"
         assert statuses[r2] == "Yanked"
         assert statuses[r3] == "Draft"
+        attest_row = conn.execute(
+            "SELECT obligations_count::bigint, cert_sha256 FROM certattestations WHERE release_id = %s",
+            (r1,),
+        ).fetchone()
+        assert attest_row is not None and attest_row[0] == cert_res["checkedCount"] and attest_row[1] == expected_sha
         outbox_cnt = conn.execute("SELECT COUNT(*) FROM lx_outbox").fetchone()[0]
         assert outbox_cnt == 1
+
+    # Public published releases and attestations queries
+    st, pub_rel = _http_json("GET", f"{base}/api/listpublishedreleases?limit=20")
+    assert st == 200 and any(it["id"] == r1 and it["status"] == "Published" for it in pub_rel["items"])
+    st, rel_att = _http_json("GET", f"{base}/api/listreleaseattestations?releaseId={r1}")
+    assert st == 200 and len(rel_att["items"]) == 1 and rel_att["items"][0]["cert_sha256"] == expected_sha
 
     # Downloads, cursor pagination, aggregates, snippets
     for _ in range(3):
@@ -224,6 +262,63 @@ def _run_registry_conformance(base: str, db_url: str, schema_name: str, secret: 
     assert st == 200
     st, snips = _http_json("GET", f"{base}/api/listsnippets?orgId={org1}")
     assert st == 200 and len(snips["items"]) == 1
+
+    # Public snippet share (no JWT required) + retrieval
+    pub_snip_id = str(uuid.uuid4())
+    pub_src = "system DemoSnippet { entity X { id: UUID } store Db: Relational<X> }"
+    pub_hash = hashlib.sha256(pub_src.encode("utf-8")).hexdigest()
+    st, _ = _http_json(
+        "POST",
+        f"{base}/api/sharepublicsnippet",
+        {
+            "id": pub_snip_id,
+            "title": "Public Demo",
+            "lang": "Loom",
+            "sourceCode": pub_src,
+            "sourceHash": pub_hash,
+            "verified": True,
+            "obligationsCount": 1,
+        },
+    )
+    assert st == 200
+    st, got_snip = _http_json("GET", f"{base}/api/getsnippet?id={pub_snip_id}")
+    assert st == 200 and got_snip["source_code"] == pub_src and got_snip["lang"] == "Loom" and got_snip["verified"] is True
+
+    if run_cli_publish:
+        cli_env = _zero_python_env()
+        cli_env["SKYLANG_REGISTRY_TOKEN"] = _make_hs256_jwt(
+            {"id": str(uuid.uuid4()), "orgId": org1, "role": "Member"},
+            secret,
+        )
+        cli_proc = subprocess.run(
+            [
+                str(SKYLANG_BIN),
+                "publish",
+                str(CORE_LX),
+                "--name",
+                "skylang-core-cli",
+                "--version",
+                "1.8.2",
+                "--registry",
+                base,
+                "--json",
+            ],
+            capture_output=True,
+            timeout=60,
+            env=cli_env,
+        )
+        assert cli_proc.returncode == 0, (
+            f"skylang publish failed:\nstdout={cli_proc.stdout.decode('utf-8', errors='replace')}\n"
+            f"stderr={cli_proc.stderr.decode('utf-8', errors='replace')}"
+        )
+        cli_out = json.loads(cli_proc.stdout.decode("utf-8"))
+        assert cli_out["ok"] is True and cli_out["status"] == "completed", cli_out
+        with psycopg.connect(db_url, autocommit=True) as conn:
+            conn.execute(f'SET search_path TO "{schema_name}"')
+            row = conn.execute(
+                "SELECT status FROM packagereleases WHERE name = 'skylang-core-cli' AND version = '1.8.2'"
+            ).fetchone()
+            assert row is not None and row[0] == "Published"
 
     with urllib.request.urlopen(f"{base}/metrics", timeout=5) as resp:
         txt = resp.read().decode("utf-8")
@@ -300,7 +395,12 @@ def test_r10_registry_live_postgres_rust_and_go(tmp_path: Path) -> None:
     go_bin = shutil.which("go")
     assert cargo is not None and go_bin is not None
 
-    # 1. Rust Axum live conformance (with compiled CertVerifier fabric)
+    core_dist = tmp_path / "core_cert"
+    _run_skylang(["build", str(CORE_LX), "--target", "rust", "--out", str(core_dist), "--json"])
+    cert_json_str = (core_dist / "proof_cert.json").read_text(encoding="utf-8")
+    source_lx = CORE_LX.read_text(encoding="utf-8")
+
+    # 1. Rust Axum live conformance (with compiled skylang-e3 CertVerifier fabric + skylang publish CLI)
     rs_dist = tmp_path / "reg_rust"
     _run_skylang(
         ["build", str(FULL_LX), "--target", "rust", "--skip-verify", "--out", str(rs_dist), "--json"],
@@ -327,7 +427,16 @@ def test_r10_registry_live_postgres_rust_and_go(tmp_path: Path) -> None:
     rs_env["PORT"] = str(rs_port)
     rs_srv = subprocess.Popen([str(rs_bin)], cwd=rs_dist, env=rs_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
-        _run_registry_conformance(f"http://127.0.0.1:{rs_port}", db_url, rs_schema, "reg-secret-rust", "rust-axum")
+        _run_registry_conformance(
+            f"http://127.0.0.1:{rs_port}",
+            db_url,
+            rs_schema,
+            "reg-secret-rust",
+            "rust-axum",
+            cert_json_str,
+            source_lx,
+            run_cli_publish=True,
+        )
     finally:
         rs_srv.terminate()
         rs_srv.wait(timeout=5)
@@ -354,7 +463,15 @@ def test_r10_registry_live_postgres_rust_and_go(tmp_path: Path) -> None:
     go_env["PORT"] = str(go_port)
     go_srv = subprocess.Popen([str(go_srv_bin)], cwd=go_dist, env=go_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
-        _run_registry_conformance(f"http://127.0.0.1:{go_port}", db_url, go_schema, "reg-secret-go", "go-pgx")
+        _run_registry_conformance(
+            f"http://127.0.0.1:{go_port}",
+            db_url,
+            go_schema,
+            "reg-secret-go",
+            "go-pgx",
+            cert_json_str,
+            source_lx,
+        )
     finally:
         go_srv.terminate()
         go_srv.wait(timeout=5)
