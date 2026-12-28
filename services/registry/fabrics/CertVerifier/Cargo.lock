@@ -3,5 +3,20 @@
 version = 4
 
 [[package]]
+name = "skylang-core"
+version = "1.8.0"
+dependencies = [
+ "skylang-e3",
+]
+
+[[package]]
+name = "skylang-e3"
+version = "1.8.0"
+
+[[package]]
 name = "skylang_fabric_certverifier"
 version = "0.1.0"
+dependencies = [
+ "skylang-core",
+ "skylang-e3",
+]
