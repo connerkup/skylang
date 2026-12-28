@@ -2440,6 +2440,7 @@ pub struct Metrics {\n\
 pub struct AppState {\n\
     pub pool: PgPool,\n\
     pub jwt_secret: String,\n\
+    pub cors_origins: Vec<String>,\n\
     pub metrics: Arc<Metrics>,\n\
     pub seam_channels: Arc<std::collections::HashMap<String, tokio::sync::broadcast::Sender<String>>>,\n\
 }\n\n\
@@ -2485,12 +2486,26 @@ fn now_epoch_ms() -> i64 {\n\
         .map(|d| d.as_millis() as i64)\n\
         .unwrap_or(0)\n\
 }\n\n\
+fn cors_origin_for(headers: &HeaderMap, allowed: &[String]) -> Option<String> {\n\
+    if allowed.is_empty() {\n\
+        return None;\n\
+    }\n\
+    let origin = headers.get(\"origin\").and_then(|v| v.to_str().ok())?;\n\
+    if allowed.iter().any(|o| o == \"*\") {\n\
+        return Some(\"*\".to_string());\n\
+    }\n\
+    if allowed.iter().any(|o| o == origin) {\n\
+        return Some(origin.to_string());\n\
+    }\n\
+    None\n\
+}\n\n\
 async fn trace_middleware(\n\
     axum::extract::State(state): axum::extract::State<AppState>,\n\
     req: axum::extract::Request,\n\
     next: Next,\n\
 ) -> Response {\n\
     let is_wf = req.uri().path().starts_with(\"/api/workflows/\") && req.method() == axum::http::Method::POST;\n\
+    let cors_origin = cors_origin_for(req.headers(), &state.cors_origins);\n\
     let tp = req\n\
         .headers()\n\
         .get(\"traceparent\")\n\
@@ -2502,6 +2517,22 @@ async fn trace_middleware(\n\
             let s = &uuid::Uuid::new_v4().simple().to_string()[..16];\n\
             format!(\"00-{t}-{s}-01\")\n\
         });\n\
+    if req.method() == axum::http::Method::OPTIONS {\n\
+        let mut resp = StatusCode::NO_CONTENT.into_response();\n\
+        if let Ok(hv) = HeaderValue::from_str(&tp) {\n\
+            resp.headers_mut().insert(\"traceparent\", hv);\n\
+        }\n\
+        if let Some(ref orig) = cors_origin {\n\
+            if let Ok(hv) = HeaderValue::from_str(orig) {\n\
+                resp.headers_mut().insert(\"access-control-allow-origin\", hv);\n\
+            }\n\
+            resp.headers_mut().insert(\"access-control-allow-methods\", HeaderValue::from_static(\"GET, POST, OPTIONS\"));\n\
+            resp.headers_mut().insert(\"access-control-allow-headers\", HeaderValue::from_static(\"authorization, content-type, idempotency-key, traceparent\"));\n\
+            resp.headers_mut().insert(\"access-control-max-age\", HeaderValue::from_static(\"86400\"));\n\
+            resp.headers_mut().insert(\"vary\", HeaderValue::from_static(\"Origin\"));\n\
+        }\n\
+        return resp;\n\
+    }\n\
     let mut resp = next.run(req).await;\n\
     state.metrics.http_requests.fetch_add(1, Ordering::Relaxed);\n\
     let sc = resp.status().as_u16();\n\
@@ -2513,6 +2544,12 @@ async fn trace_middleware(\n\
     }\n\
     if let Ok(hv) = HeaderValue::from_str(&tp) {\n\
         resp.headers_mut().insert(\"traceparent\", hv);\n\
+    }\n\
+    if let Some(ref orig) = cors_origin {\n\
+        if let Ok(hv) = HeaderValue::from_str(orig) {\n\
+            resp.headers_mut().insert(\"access-control-allow-origin\", hv);\n\
+        }\n\
+        resp.headers_mut().insert(\"vary\", HeaderValue::from_static(\"Origin\"));\n\
     }\n\
     resp\n\
 }\n"
@@ -2553,7 +2590,14 @@ async fn trace_middleware(\n\
     let payload_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD\n\
         .decode(p)\n\
         .map_err(|_| ApiError::new(StatusCode::UNAUTHORIZED, \"UNAUTHORIZED\"))?;\n\
-    serde_json::from_slice::<T>(&payload_bytes)\n\
+    let claims: serde_json::Value = serde_json::from_slice(&payload_bytes)\n\
+        .map_err(|_| ApiError::new(StatusCode::UNAUTHORIZED, \"UNAUTHORIZED\"))?;\n\
+    if let Some(exp) = claims.get(\"exp\").and_then(|v| v.as_i64()) {\n\
+        if now_epoch_ms() / 1000 >= exp {\n\
+            return Err(ApiError::new(StatusCode::UNAUTHORIZED, \"TOKEN_EXPIRED\"));\n\
+        }\n\
+    }\n\
+    serde_json::from_value::<T>(claims)\n\
         .map_err(|_| ApiError::new(StatusCode::UNAUTHORIZED, \"UNAUTHORIZED\"))\n\
 }\n"
                 .to_string(),
@@ -2799,6 +2843,12 @@ async fn main() {{\n\
     let jwt_secret = std::env::var(\"JWT_SECRET\")\n\
         .or_else(|_| std::env::var(\"SKYLANG_JWT_SECRET\"))\n\
         .unwrap_or_else(|_| \"dev-secret\".to_string());\n\
+    let cors_origins: Vec<String> = std::env::var(\"CORS_ALLOW_ORIGINS\")\n\
+        .unwrap_or_default()\n\
+        .split(',')\n\
+        .map(|s| s.trim().to_string())\n\
+        .filter(|s| !s.is_empty())\n\
+        .collect();\n\
     let port: u16 = std::env::var(\"PORT\")\n\
         .ok()\n\
         .and_then(|s| s.parse().ok())\n\
@@ -2814,7 +2864,7 @@ async fn main() {{\n\
         .expect(\"failed to connect to PostgreSQL\");\n\
     let mut seam_channels = std::collections::HashMap::new();\n\
 {seam_inits}\
-    let app = app_router(AppState {{ pool, jwt_secret, metrics: Arc::new(Metrics::default()), seam_channels: Arc::new(seam_channels) }});\n\
+    let app = app_router(AppState {{ pool, jwt_secret, cors_origins, metrics: Arc::new(Metrics::default()), seam_channels: Arc::new(seam_channels) }});\n\
     let listener = tokio::net::TcpListener::bind((\"0.0.0.0\", port))\n\
         .await\n\
         .expect(\"failed to bind listener\");\n\
@@ -2908,5 +2958,20 @@ mod tests {
         assert!(!emitted.contains("alias = \"type\""));
         assert!(emitted.contains("    pub role: String,\n"));
         assert!(!emitted.contains("#[serde(rename = \"role\""));
+    }
+
+    #[test]
+    fn rust_axum_emits_cors_middleware_and_jwt_exp_check() {
+        let src = "system CorsJwtTest:\n  principal User:\n    sub: UUID\n";
+        let prog = crate::parser::parse_source(src).expect("parse should succeed");
+        let files = emit_rust_axum_files(&prog.systems[0], "{}").expect("emit should succeed");
+        let lib = files.get("src/lib.rs").expect("lib.rs");
+        let main = files.get("src/main.rs").expect("main.rs");
+        assert!(lib.contains("pub cors_origins: Vec<String>"));
+        assert!(lib.contains("fn cors_origin_for("));
+        assert!(lib.contains("axum::http::Method::OPTIONS"));
+        assert!(lib.contains("access-control-allow-origin"));
+        assert!(lib.contains("TOKEN_EXPIRED"));
+        assert!(main.contains("CORS_ALLOW_ORIGINS"));
     }
 }
