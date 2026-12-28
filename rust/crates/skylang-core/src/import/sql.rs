@@ -343,8 +343,54 @@ fn map_sql_type(
     }
 }
 
+fn strip_matching_outer_parens(s: &str) -> &str {
+    let mut cur = s.trim();
+    loop {
+        if !(cur.starts_with('(') && cur.ends_with(')')) {
+            break;
+        }
+        let bytes = cur.as_bytes();
+        let mut depth = 0usize;
+        let mut in_str = false;
+        let mut matches_outer = true;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_str {
+                if b == b'\'' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                        i += 2;
+                        continue;
+                    }
+                    in_str = false;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'\'' {
+                in_str = true;
+            } else if b == b'(' {
+                depth += 1;
+            } else if b == b')' {
+                depth = depth.saturating_sub(1);
+                if depth == 0 && i + 1 < bytes.len() {
+                    matches_outer = false;
+                    break;
+                }
+            }
+            i += 1;
+        }
+        if matches_outer && depth == 0 {
+            cur = cur[1..cur.len() - 1].trim();
+        } else {
+            break;
+        }
+    }
+    cur
+}
+
 fn try_parse_in_enum_check(check_body: &str) -> Option<(String, Vec<String>)> {
-    let trimmed = check_body.trim().trim_matches(|c| c == '(' || c == ')').trim();
+    let trimmed = strip_matching_outer_parens(check_body);
     let upper = trimmed.to_ascii_uppercase();
     let in_pos = upper.find(" IN ")?;
     let col = unquote_ident(&trimmed[..in_pos]);
@@ -491,15 +537,27 @@ fn try_lift_simple_check(
 
 fn find_keyword_paren(s: &str, keyword: &str) -> Option<(String, usize)> {
     let upper = s.to_ascii_uppercase();
-    let pos = upper.find(keyword)?;
-    let rest = &s[pos + keyword.len()..];
-    let ws = rest.len() - rest.trim_start().len();
-    let open = pos + keyword.len() + ws;
-    if open < s.len() && s.as_bytes()[open] == b'(' {
-        extract_balanced_parens(s, open)
-    } else {
-        None
+    let kw_upper = keyword.to_ascii_uppercase();
+    let ub = upper.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = upper[start..].find(&kw_upper) {
+        let pos = start + rel;
+        let end = pos + kw_upper.len();
+        let before_ok = pos == 0
+            || !(ub[pos - 1].is_ascii_alphanumeric() || ub[pos - 1] == b'_');
+        let after_ok = end == ub.len()
+            || !(ub[end].is_ascii_alphanumeric() || ub[end] == b'_');
+        if before_ok && after_ok {
+            let rest = &s[end..];
+            let ws = rest.len() - rest.trim_start().len();
+            let open = end + ws;
+            if open < s.len() && s.as_bytes()[open] == b'(' {
+                return extract_balanced_parens(s, open);
+            }
+        }
+        start = pos + 1;
     }
+    None
 }
 
 fn find_references_table(s: &str) -> Option<String> {
@@ -943,22 +1001,71 @@ pub(crate) fn extract_sql_entities(
         return Err("no CREATE TABLE statements found in SQL input".to_string());
     }
 
+    let known_entities: std::collections::BTreeSet<String> =
+        entities.iter().map(|e| e.name.clone()).collect();
+
     for (eidx, col, target) in pending_fks {
+        let ent_name = entities[eidx].name.clone();
         if let Some(f) = entities[eidx].fields.iter_mut().find(|f| f.name == col) {
-            let base = format!("Ref<{target}>");
-            f.loom_type = if f.nullable {
-                format!("Optional<{base}>")
+            if known_entities.contains(&target) {
+                let base = format!("Ref<{target}>");
+                f.loom_type = if f.nullable {
+                    format!("Optional<{base}>")
+                } else {
+                    base
+                };
+                f.fk_target = Some(target);
+                f.enum_values.clear();
             } else {
-                base
-            };
-            f.fk_target = Some(target);
-            f.enum_values.clear();
+                f.loom_type = if f.nullable {
+                    "Optional<UUID>".to_string()
+                } else {
+                    "UUID".to_string()
+                };
+                f.fk_target = None;
+                warnings.push(format!(
+                    "external FK target `{target}` on {ent_name}.{} not declared in SQL bundle; normalized to UUID",
+                    f.name
+                ));
+            }
         }
     }
 
-    // Lift simple CHECK constraints; emit complex ones into lift_plan.
+    // Normalize inline FKs pointing to external tables not present in this SQL bundle.
+    for ent in &mut entities {
+        for f in &mut ent.fields {
+            if let Some(target) = f.fk_target.clone() {
+                if !known_entities.contains(&target) {
+                    f.loom_type = if f.nullable {
+                        "Optional<UUID>".to_string()
+                    } else {
+                        "UUID".to_string()
+                    };
+                    f.fk_target = None;
+                    warnings.push(format!(
+                        "external FK target `{target}` on {}.{} not declared in SQL bundle; normalized to UUID",
+                        ent.name, f.name
+                    ));
+                }
+            }
+        }
+    }
+
+    // Lift simple CHECK constraints and enum IN checks; emit complex ones into lift_plan.
     for (eidx, cname, chk) in pending_checks {
         let ent = &mut entities[eidx];
+        if let Some((ecol, vals)) = try_parse_in_enum_check(&chk) {
+            if let Some(f) = ent.fields.iter_mut().find(|f| f.name == ecol) {
+                let base = format!("Enum({})", vals.join(", "));
+                f.loom_type = if f.nullable {
+                    format!("Optional<{base}>")
+                } else {
+                    base
+                };
+                f.enum_values = vals;
+                continue;
+            }
+        }
         let mut col_map = BTreeMap::new();
         for f in &ent.fields {
             col_map.insert(f.name.to_ascii_lowercase(), f.name.clone());
@@ -1022,4 +1129,33 @@ pub fn import_sql(source: &str, system_name: Option<&str>) -> Result<ImportResul
         extra_tasks,
         warnings,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn import_sql_handles_lowercase_in_enums_alter_check_and_external_auth_fk() {
+        let ddl = r#"
+CREATE TABLE launch_blueprints (
+    id UUID PRIMARY KEY,
+    owner_id UUID NOT NULL REFERENCES auth.users(id),
+    status TEXT NOT NULL CHECK (status IN ('draft', 'ready', 'archived')),
+    current_step INT NOT NULL DEFAULT 1
+);
+ALTER TABLE launch_blueprints
+    ADD CONSTRAINT launch_blueprints_current_step_check CHECK (current_step >= 1 AND current_step <= 5),
+    ADD CONSTRAINT launch_blueprints_tier_check CHECK (tier IN ('free', 'pro'));
+ALTER TABLE launch_blueprints ADD COLUMN tier TEXT NOT NULL DEFAULT 'free';
+ALTER TABLE launch_blueprints ADD COLUMN mode TEXT CHECK (mode IN ('fast', 'thorough'));
+"#;
+        let res = import_sql(ddl, Some("LaunchFizzTest")).expect("import should succeed");
+        assert!(res.source_lx.contains("ownerId: UUID"));
+        assert!(!res.source_lx.contains("Ref<User>"));
+        assert!(res.source_lx.contains("status: Enum(Draft, Ready, Archived)"));
+        assert!(res.source_lx.contains("mode: Optional<Enum(Fast, Thorough)>"));
+        assert!(res.source_lx.contains("currentStep >= 1 && currentStep <= 5"));
+        assert!(res.warnings.iter().any(|w| w.contains("external FK target `User`")));
+    }
 }
