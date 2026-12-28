@@ -12,6 +12,9 @@ interface CodeEditorProps {
   onRunVerify: () => void;
   onCopy: () => void;
   copied: boolean;
+  onShare?: () => void;
+  sharing?: boolean;
+  shareStatus?: string | null;
   filename?: string;
   sandboxHeader?: React.ReactNode;
 }
@@ -62,6 +65,9 @@ export function CodeEditor({
   onRunVerify,
   onCopy,
   copied,
+  onShare,
+  sharing,
+  shareStatus,
   filename,
   sandboxHeader,
 }: CodeEditorProps) {
@@ -138,6 +144,17 @@ export function CodeEditor({
           <button type="button" className="btn-ghost" onClick={onCopy}>
             {copied ? "Copied" : "Copy"}
           </button>
+          {onShare && (
+            <button
+              type="button"
+              className="btn-ghost"
+              onClick={onShare}
+              disabled={Boolean(sharing)}
+              title="Save and copy shareable registry.skylang.dev link"
+            >
+              {sharing ? "Sharing..." : shareStatus || "Share Link"}
+            </button>
+          )}
           <button type="button" className="btn-primary btn-sm" onClick={onRunVerify} title="Ctrl+Enter">
             Verify (Ctrl+Enter)
           </button>

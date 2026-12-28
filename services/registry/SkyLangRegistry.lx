@@ -4,6 +4,10 @@ system SkyLangRegistry {
     orgId: UUID
     role: Enum(Member, Admin)
   }
+  record CertVerificationResult {
+    checkedCount: Quantity
+    certSha256: String
+  }
   entity PackageRelease {
     id: UUID
     orgId: UUID
@@ -23,6 +27,7 @@ system SkyLangRegistry {
     orgId: UUID
     releaseId: UUID
     obligationsCount: Quantity
+    certSha256: String
     status: Enum(Recorded, Revoked)
     transitions status {
       Recorded -> Revoked
@@ -33,16 +38,21 @@ system SkyLangRegistry {
     id: UUID
     orgId: UUID
     title: String
+    lang: Enum(Loom, Forge, Clay)
+    sourceCode: Text
     sourceHash: String
+    verified: Bool
+    obligationsCount: Quantity
     views: Quantity
     invariant nonneg_views: views >= 0
+    invariant nonneg_snip_obs: obligationsCount >= 0
   }
   store Db: Relational<PackageRelease>
   store AttestDb: Relational<CertAttestation>
   store SnippetDb: Relational<PlaygroundSnippet>
   stream RegistryEvents: Event<String>
   fabric CertVerifier (rust) from "./fabrics/CertVerifier/src/main.rs" {
-    fn verify_cert_hash(value: Int) -> Int
+    fn verify_e3_cert(certJson: Text, sourceLx: Text) -> CertVerificationResult
   }
   policy release_tenant on update PackageRelease: actor.orgId == row.orgId || actor.role == Admin
   policy attest_tenant on update CertAttestation: actor.orgId == row.orgId || actor.role == Admin
@@ -81,12 +91,12 @@ system SkyLangRegistry {
       Db.save(r)
     }
   }
-  contract RecordAttestation(actor: Publisher, id: UUID, orgId: UUID, releaseId: UUID, obligationsCount: Quantity) {
+  contract RecordAttestation(actor: Publisher, id: UUID, orgId: UUID, releaseId: UUID, obligationsCount: Quantity, certSha256: String) {
     guarantee: Atomic
     onExecute {
       ensure actor.orgId == orgId || actor.role == Admin else reject("FORBIDDEN")
       ensure obligationsCount >= 1 && obligationsCount <= 100000 else reject("ZERO_OBLIGATIONS")
-      a = CertAttestation(id: id, orgId: orgId, releaseId: releaseId, obligationsCount: obligationsCount, status: Recorded)
+      a = CertAttestation(id: id, orgId: orgId, releaseId: releaseId, obligationsCount: obligationsCount, certSha256: certSha256, status: Recorded)
       AttestDb.save(a)
     }
   }
@@ -103,13 +113,29 @@ system SkyLangRegistry {
     guarantee: Atomic
     onExecute {
       ensure actor.orgId == orgId || actor.role == Admin else reject("FORBIDDEN")
-      s = PlaygroundSnippet(id: id, orgId: orgId, title: title, sourceHash: sourceHash, views: 0)
+      s = PlaygroundSnippet(id: id, orgId: orgId, title: title, lang: Loom, sourceCode: "", sourceHash: sourceHash, verified: false, obligationsCount: 0, views: 0)
+      SnippetDb.save(s)
+    }
+  }
+  contract SharePublicSnippet(id: UUID, title: String, lang: Enum(Loom, Forge, Clay), sourceCode: Text, sourceHash: String, verified: Bool, obligationsCount: Quantity) {
+    guarantee: Atomic
+    onExecute {
+      ensure obligationsCount >= 0 && obligationsCount <= 100000 else reject("INVALID_OBLIGATIONS")
+      s = PlaygroundSnippet(id: id, orgId: "00000000-0000-0000-0000-000000000000", title: title, lang: lang, sourceCode: sourceCode, sourceHash: sourceHash, verified: verified, obligationsCount: obligationsCount, views: 0)
       SnippetDb.save(s)
     }
   }
 
   query ListOrgReleases(orgId: UUID) -> Page<PackageRelease, 2> {
     rows = Db.where(PackageRelease, r => r.orgId == orgId)
+    return rows
+  }
+  query ListPublishedReleases() -> Page<PackageRelease, 20> {
+    rows = Db.where(PackageRelease, r => r.status == Published)
+    return rows
+  }
+  query ListReleaseAttestations(releaseId: UUID) -> Page<CertAttestation, 10> {
+    rows = AttestDb.where(CertAttestation, a => a.releaseId == releaseId)
     return rows
   }
   query CountOrgReleases(orgId: UUID) -> Quantity {
@@ -124,11 +150,15 @@ system SkyLangRegistry {
     rows = SnippetDb.where(PlaygroundSnippet, s => s.orgId == orgId)
     return rows
   }
+  query GetSnippet(id: UUID) -> PlaygroundSnippet {
+    s = SnippetDb.get(PlaygroundSnippet, id) else reject("SNIPPET_NOT_FOUND")
+    return s
+  }
 
-  workflow VerifyAndPublish(actor: Publisher, releaseId: UUID, attestId: UUID, orgId: UUID, obligationsCount: Quantity) {
+  workflow VerifyAndPublish(actor: Publisher, releaseId: UUID, attestId: UUID, orgId: UUID, certJson: Text, sourceLx: Text) {
     verify_step: invoke VerifyRelease(id: releaseId) compensate YankRelease(id: releaseId)
-    cert_step: call CertVerifier.verify_cert_hash(value: obligationsCount) -> certDigest retries 1 timeout 5000
-    attest_step: invoke RecordAttestation(id: attestId, orgId: orgId, releaseId: releaseId, obligationsCount: obligationsCount)
+    cert_step: call CertVerifier.verify_e3_cert(certJson: certJson, sourceLx: sourceLx) -> certRes retries 0 timeout 5000
+    attest_step: invoke RecordAttestation(id: attestId, orgId: orgId, releaseId: releaseId, obligationsCount: certRes.checkedCount, certSha256: certRes.certSha256)
     publish_step: invoke PublishRelease(id: releaseId)
   }
 }

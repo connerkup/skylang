@@ -2,3 +2,7 @@
 name = "skylang_fabric_certverifier"
 version = "0.1.0"
 edition = "2021"
+
+[dependencies]
+skylang-e3 = { path = "../../../../rust/crates/skylang-e3" }
+skylang-core = { path = "../../../../rust/crates/skylang-core" }

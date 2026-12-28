@@ -20,6 +20,25 @@ import { analyzeClay, analyzeForge, analyzeLoom, hoverLoom, preloadWasm } from "
 
 const LS_PROGRESS_KEY = "skylang.academy.completed.v1";
 const LS_THEME_KEY = "skylang.academy.theme.v1";
+const REGISTRY_BASE = "https://registry.skylang.dev";
+
+async function sha256Hex(text: string): Promise<string> {
+  if (typeof crypto !== "undefined" && crypto.subtle) {
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+    return Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+  }
+  return "0".repeat(64);
+}
+
+function makeUuid(): string {
+  if (typeof crypto !== "undefined" && crypto.randomUUID) return crypto.randomUUID();
+  return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
+    const r = (Math.random() * 16) | 0;
+    return (c === "x" ? r : (r & 0x3) | 0x8).toString(16);
+  });
+}
 
 const EMPTY_LOOM_ANALYSIS: WasmAnalysisResult = {
   passed: false,
@@ -69,6 +88,8 @@ export function App() {
   const [liveRunTested, setLiveRunTested] = useState(false);
   const [focusLine, setFocusLine] = useState<number | null>(null);
   const [copied, setCopied] = useState(false);
+  const [sharing, setSharing] = useState(false);
+  const [shareStatus, setShareStatus] = useState<string | null>(null);
 
   const [theme, setTheme] = useState<"dark" | "light">(() => {
     try {
@@ -87,6 +108,29 @@ export function App() {
 
   useEffect(() => {
     preloadWasm().then(() => setWasmReady(true)).catch(() => setWasmReady(false));
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const snipId = new URLSearchParams(window.location.search).get("snippet");
+    if (!snipId) return;
+    fetch(`${REGISTRY_BASE}/api/getsnippet?id=${encodeURIComponent(snipId)}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (!data || typeof data.source_code !== "string" || !data.source_code.length) return;
+        const langMap: Record<string, SandboxLang> = {
+          Loom: "loom",
+          Forge: "forge",
+          Clay: "clay",
+        };
+        const mapped = langMap[String(data.lang)] ?? "loom";
+        setMode("sandbox");
+        setSandboxLang(mapped);
+        setSandboxId("shared-snippet");
+        setImportedName(typeof data.title === "string" && data.title ? data.title : snipId);
+        setSource(data.source_code);
+      })
+      .catch(() => {});
   }, []);
 
   const currentLesson = LESSONS[lessonIdx];
@@ -234,6 +278,57 @@ export function App() {
     setTimeout(() => setCopied(false), 1200);
   }
 
+  async function handleShare() {
+    if (!source.trim()) return;
+    setSharing(true);
+    setShareStatus(null);
+    try {
+      const id = makeUuid();
+      const sourceHash = await sha256Hex(source);
+      const langName = activeLang === "forge" ? "Forge" : activeLang === "clay" ? "Clay" : "Loom";
+      const verified =
+        activeLang === "forge"
+          ? Boolean(forgeAnalysis?.passed)
+          : activeLang === "clay"
+            ? Boolean(clayAnalysis?.passed)
+            : Boolean(analysis?.passed);
+      const obligationsCount =
+        activeLang === "loom" ? Number(analysis?.obligations_count ?? 0) : 0;
+      const title =
+        sandboxId === "custom-imported" || sandboxId === "shared-snippet"
+          ? importedName
+          : templatesFor(activeLang).find((t) => t.id === sandboxId)?.name ?? `Shared ${langName} Snippet`;
+      const resp = await fetch(`${REGISTRY_BASE}/api/sharepublicsnippet`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          id,
+          title,
+          lang: langName,
+          sourceCode: source,
+          sourceHash,
+          verified,
+          obligationsCount,
+        }),
+      });
+      if (!resp.ok) {
+        const errBody = await resp.json().catch(() => ({}));
+        throw new Error(errBody.error || `HTTP ${resp.status}`);
+      }
+      const nextQuery = `?mode=sandbox&snippet=${encodeURIComponent(id)}`;
+      window.history.replaceState(null, "", nextQuery);
+      const shareUrl = `${window.location.origin}/${nextQuery}`;
+      await navigator.clipboard?.writeText(shareUrl).catch(() => {});
+      setShareStatus("Link Copied");
+      setTimeout(() => setShareStatus(null), 2200);
+    } catch (err) {
+      setShareStatus(err instanceof Error ? `Err: ${err.message}` : "Share Failed");
+      setTimeout(() => setShareStatus(null), 3000);
+    } finally {
+      setSharing(false);
+    }
+  }
+
   const activeElapsedMs =
     mode === "demo"
       ? demoElapsedMs
@@ -328,6 +423,9 @@ export function App() {
           onRunVerify={() => void runVerify(source, activeLang)}
           onCopy={handleCopy}
           copied={copied}
+          onShare={mode === "sandbox" ? () => void handleShare() : undefined}
+          sharing={sharing}
+          shareStatus={shareStatus}
           sandboxHeader={
             mode === "sandbox" ? (
               <>
@@ -360,6 +458,9 @@ export function App() {
                   )}
                   {sandboxId === "custom-imported" && (
                     <option value="custom-imported">Imported: {importedName}</option>
+                  )}
+                  {sandboxId === "shared-snippet" && (
+                    <option value="shared-snippet">Shared: {importedName}</option>
                   )}
                   {templatesFor(sandboxLang).map((t) => (
                     <option key={t.id} value={t.id}>
