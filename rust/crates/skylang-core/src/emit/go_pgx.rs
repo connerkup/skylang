@@ -776,7 +776,12 @@ fn emit_contract_stmts(
             } => {
                 let cond = emit_expr(condition, bindings, enum_values, &empty_alias);
                 let rc = reject.as_deref().unwrap_or("PRECONDITION_FAILED");
-                out.push(format!("{indent}if !({cond}) {{ return nil, &apiError{{Status: http.StatusBadRequest, Code: {}}} }}", go_quote(rc)));
+                let status_expr = match rc {
+                    "FORBIDDEN" => "http.StatusForbidden",
+                    "INVALID_TRANSITION" => "http.StatusConflict",
+                    _ => "http.StatusBadRequest",
+                };
+                out.push(format!("{indent}if !({cond}) {{ return nil, &apiError{{Status: {status_expr}, Code: {}}} }}", go_quote(rc)));
             }
             Stmt::Let {
                 binding, value, ..
@@ -985,9 +990,28 @@ fn emit_contract_stmts(
                 for t in targets {
                     if let Expr::Name(binding) = t {
                         if let Some(ename) = bindings.get(binding) {
+                            let lb = go_local_ident(binding);
+                            if let Some(pv) = principal_var {
+                                if let Some(ent) = entities.get(ename.as_str()) {
+                                    for pol in policies {
+                                        if pol.entity != ent.name {
+                                            continue;
+                                        }
+                                        if !matches!(pol.action.as_deref(), None | Some("delete") | Some("update")) {
+                                            continue;
+                                        }
+                                        let mut alias_map = BTreeMap::new();
+                                        alias_map.insert("actor".to_string(), go_local_ident(pv));
+                                        alias_map.insert("row".to_string(), lb.clone());
+                                        let cond = emit_bool_expr(&pol.expr, bindings, enum_values, &alias_map);
+                                        out.push(format!(
+                                            "{indent}if !({cond}) {{ return nil, &apiError{{Status: http.StatusForbidden, Code: \"FORBIDDEN\"}} }}"
+                                        ));
+                                    }
+                                }
+                            }
                             let tbl = table_name(ename);
                             let sql = format!("DELETE FROM {tbl} WHERE id = $1::TEXT::uuid");
-                            let lb = go_local_ident(binding);
                             out.push(format!(
                                 "{indent}if _, _err := tx.Exec(ctx, {}, {lb}.Id); _err != nil {{ return nil, mapDBErr(_err) }}",
                                 go_quote(&sql)
@@ -1184,8 +1208,8 @@ fn emit_contract_handler(
     if let Some((_, pdecl)) = principal_info {
         let pstruct = go_export_name(&pdecl.name);
         lines.push(format!("\tvar _actor {pstruct}"));
-        lines.push("\tif !verifyJWTPrincipal(r, s.jwtSecret, &_actor) {".to_string());
-        lines.push("\t\twriteError(w, http.StatusUnauthorized, \"UNAUTHORIZED\")".to_string());
+        lines.push("\tif _ok, _errCode := verifyJWTPrincipal(r, s.jwtSecret, &_actor); !_ok {".to_string());
+        lines.push("\t\twriteError(w, http.StatusUnauthorized, _errCode)".to_string());
         lines.push("\t\treturn".to_string());
         lines.push("\t}".to_string());
     }
@@ -1692,7 +1716,7 @@ fn emit_query_handler(
     if let Some((_, pdecl)) = principal_info {
         let pstruct = go_export_name(&pdecl.name);
         lines.push(format!("\tvar _actor {pstruct}"));
-        lines.push("\tif !verifyJWTPrincipal(r, s.jwtSecret, &_actor) { writeError(w, http.StatusUnauthorized, \"UNAUTHORIZED\"); return }".to_string());
+        lines.push("\tif _ok, _errCode := verifyJWTPrincipal(r, s.jwtSecret, &_actor); !_ok { writeError(w, http.StatusUnauthorized, _errCode); return }".to_string());
     }
     lines.push(format!("\tvar input {input_struct}"));
     lines.push("\tif err := json.NewDecoder(r.Body).Decode(&input); err != nil { writeError(w, http.StatusBadRequest, \"INVALID_JSON\"); return }".to_string());
@@ -1710,7 +1734,7 @@ fn emit_query_handler(
     if let Some((_, pdecl)) = principal_info {
         let pstruct = go_export_name(&pdecl.name);
         lines.push(format!("\tvar _actor {pstruct}"));
-        lines.push("\tif !verifyJWTPrincipal(r, s.jwtSecret, &_actor) { writeError(w, http.StatusUnauthorized, \"UNAUTHORIZED\"); return }".to_string());
+        lines.push("\tif _ok, _errCode := verifyJWTPrincipal(r, s.jwtSecret, &_actor); !_ok { writeError(w, http.StatusUnauthorized, _errCode); return }".to_string());
     }
     lines.push("\t_qs := r.URL.Query()".to_string());
     lines.push("\t_ = _qs".to_string());
@@ -2182,7 +2206,7 @@ fn emit_workflow_handler(
     if let Some((_, pdecl)) = principal_info {
         let pstruct = go_export_name(&pdecl.name);
         lines.push(format!("\tvar _actor {pstruct}"));
-        lines.push("\tif !verifyJWTPrincipal(r, s.jwtSecret, &_actor) { writeError(w, http.StatusUnauthorized, \"UNAUTHORIZED\"); return }".to_string());
+        lines.push("\tif _ok, _errCode := verifyJWTPrincipal(r, s.jwtSecret, &_actor); !_ok { writeError(w, http.StatusUnauthorized, _errCode); return }".to_string());
     }
     lines.push("\tvar _wfInput map[string]any".to_string());
     lines.push("\tif err := json.NewDecoder(r.Body).Decode(&_wfInput); err != nil { writeError(w, http.StatusBadRequest, \"INVALID_JSON\"); return }".to_string());
@@ -2420,6 +2444,7 @@ func (h *sseHub) broadcast(name, msg string) {\n\
         "type server struct {{\n\
 \tpool             *pgxpool.Pool\n\
 \tjwtSecret        string\n\
+\tcorsOrigins      []string\n\
 {sse_field}\
 \thttpRequests     atomic.Uint64\n\
 \tinvariantRejects atomic.Uint64\n\
@@ -2473,8 +2498,27 @@ func newUUIDv4() string {\n\
 \tb[8] = (b[8] & 0x3f) | 0x80\n\
 \treturn fmt.Sprintf(\"%08x-%04x-%04x-%04x-%012x\", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])\n\
 }\n\n\
+func (s *server) corsOriginFor(origin string) string {\n\
+\tif origin == \"\" || len(s.corsOrigins) == 0 { return \"\" }\n\
+\tfor _, entry := range s.corsOrigins {\n\
+\t\tif entry == \"*\" { return \"*\" }\n\
+\t\tif entry == origin { return origin }\n\
+\t}\n\
+\treturn \"\"\n\
+}\n\n\
 func (s *server) withTrace(next http.Handler) http.Handler {\n\
 \treturn http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n\
+\t\torigin := strings.TrimSpace(r.Header.Get(\"Origin\"))\n\
+\t\tif allowed := s.corsOriginFor(origin); allowed != \"\" {\n\
+\t\t\tw.Header().Set(\"Access-Control-Allow-Origin\", allowed)\n\
+\t\t\tw.Header().Set(\"Access-Control-Allow-Methods\", \"GET, POST, OPTIONS\")\n\
+\t\t\tw.Header().Set(\"Access-Control-Allow-Headers\", \"authorization, content-type, idempotency-key, traceparent\")\n\
+\t\t\tw.Header().Set(\"Vary\", \"Origin\")\n\
+\t\t}\n\
+\t\tif r.Method == http.MethodOptions {\n\
+\t\t\tw.WriteHeader(http.StatusNoContent)\n\
+\t\t\treturn\n\
+\t\t}\n\
 \t\ttp := strings.TrimSpace(r.Header.Get(\"traceparent\"))\n\
 \t\tif tp == \"\" {\n\
 \t\t\tvar tb [16]byte; var sb [8]byte\n\
@@ -2613,20 +2657,25 @@ func (s *server) handleResumeWorkflows(w http.ResponseWriter, r *http.Request) {
 
     if decls_str.contains("verifyJWTPrincipal(") {
         body.push(
-            "func verifyJWTPrincipal(r *http.Request, secret string, dst any) bool {\n\
+            "func verifyJWTPrincipal(r *http.Request, secret string, dst any) (bool, string) {\n\
 \tauth := r.Header.Get(\"Authorization\")\n\
 \ttoken, ok := strings.CutPrefix(auth, \"Bearer \")\n\
-\tif !ok { return false }\n\
+\tif !ok { return false, \"UNAUTHORIZED\" }\n\
 \tparts := strings.Split(token, \".\")\n\
-\tif len(parts) != 3 { return false }\n\
+\tif len(parts) != 3 { return false, \"UNAUTHORIZED\" }\n\
 \tsigBytes, err := base64.RawURLEncoding.DecodeString(parts[2])\n\
-\tif err != nil { return false }\n\
+\tif err != nil { return false, \"UNAUTHORIZED\" }\n\
 \tmac := hmac.New(sha256.New, []byte(secret))\n\
 \tmac.Write([]byte(parts[0] + \".\" + parts[1]))\n\
-\tif !hmac.Equal(mac.Sum(nil), sigBytes) { return false }\n\
+\tif !hmac.Equal(mac.Sum(nil), sigBytes) { return false, \"UNAUTHORIZED\" }\n\
 \tpayloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])\n\
-\tif err != nil { return false }\n\
-\treturn json.Unmarshal(payloadBytes, dst) == nil\n\
+\tif err != nil { return false, \"UNAUTHORIZED\" }\n\
+\tvar claims struct { Exp *float64 `json:\"exp\"` }\n\
+\tif json.Unmarshal(payloadBytes, &claims) == nil && claims.Exp != nil && int64(*claims.Exp) <= time.Now().Unix() {\n\
+\t\treturn false, \"TOKEN_EXPIRED\"\n\
+\t}\n\
+\tif json.Unmarshal(payloadBytes, dst) != nil { return false, \"UNAUTHORIZED\" }\n\
+\treturn true, \"\"\n\
 }\n"
                 .to_string(),
         );
@@ -2736,10 +2785,14 @@ func (s *server) handleOpenAPI(w http.ResponseWriter, r *http.Request) {{\n\
     ));
 
     body.push("func newHandler(pool *pgxpool.Pool, jwtSecret string) http.Handler {".to_string());
+    body.push("\tvar corsOrigins []string".to_string());
+    body.push("\tfor _, raw := range strings.Split(os.Getenv(\"CORS_ALLOW_ORIGINS\"), \",\") {".to_string());
+    body.push("\t\tif o := strings.TrimSpace(raw); o != \"\" { corsOrigins = append(corsOrigins, o) }".to_string());
+    body.push("\t}".to_string());
     if has_seams {
-        body.push("\ts := &server{pool: pool, jwtSecret: jwtSecret, sse: newSSEHub()}".to_string());
+        body.push("\ts := &server{pool: pool, jwtSecret: jwtSecret, corsOrigins: corsOrigins, sse: newSSEHub()}".to_string());
     } else {
-        body.push("\ts := &server{pool: pool, jwtSecret: jwtSecret}".to_string());
+        body.push("\ts := &server{pool: pool, jwtSecret: jwtSecret, corsOrigins: corsOrigins}".to_string());
     }
     body.push("\tmux := http.NewServeMux()".to_string());
     body.push("\tmux.HandleFunc(\"GET /livez\", s.handleLivez)".to_string());
@@ -2923,5 +2976,50 @@ system MiniGo {
         let main_go = files.get("main.go").expect("main.go");
         assert!(main_go.contains("func (sr *statusRecorder) Flush()"));
         assert!(main_go.contains("func (sr *statusRecorder) Unwrap() http.ResponseWriter"));
+    }
+
+    #[test]
+    fn go_pgx_emits_cors_jwt_exp_ensure_statuses_and_delete_policy() {
+        let src = r#"
+system DeletePolGoTest {
+  principal User {
+    sub: UUID
+  }
+  entity Doc {
+    id: UUID
+    ownerId: UUID
+  }
+  store Docs: Relational<Doc>
+  policy doc_owner on update Doc: actor.sub == row.ownerId
+  contract RemoveDoc(actor: User, id: UUID) {
+    guarantee: Atomic
+    onExecute {
+      d = Docs.get(Doc, id) else reject("NOT_FOUND")
+      ensure d.ownerId == actor.sub else reject("FORBIDDEN")
+      ensure d.id != id else reject("INVALID_TRANSITION")
+      Docs.delete(d)
+    }
+  }
+}
+"#;
+        let prog = parse_source(src).expect("parse should succeed");
+        let files = emit_go_pgx_files(&prog.systems[0], "{}").expect("emit should succeed");
+        let main_go = files.get("main.go").expect("main.go");
+        assert!(main_go.contains("CORS_ALLOW_ORIGINS"));
+        assert!(main_go.contains("http.MethodOptions"));
+        assert!(main_go.contains("Access-Control-Allow-Origin"));
+        assert!(main_go.contains("TOKEN_EXPIRED"));
+        assert!(main_go.contains("time.Now().Unix()"));
+        assert!(main_go.contains("\"time\""));
+        assert!(main_go.contains("Status: http.StatusForbidden, Code: \"FORBIDDEN\""));
+        assert!(main_go.contains("Status: http.StatusConflict, Code: \"INVALID_TRANSITION\""));
+        let del_pos = main_go
+            .find("DELETE FROM docs WHERE id = $1::TEXT::uuid")
+            .expect("DELETE sql");
+        let pre_del = &main_go[..del_pos];
+        assert!(
+            pre_del.contains("if !(((actor.Sub) == (d.OwnerId))) { return nil, &apiError{Status: http.StatusForbidden, Code: \"FORBIDDEN\"} }"),
+            "expected delete policy check before DELETE:\n{pre_del}"
+        );
     }
 }
