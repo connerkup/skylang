@@ -395,7 +395,7 @@ PLUS_OP: "+"
 MINUS_OP: "-"
 PRODUCT_OP: "*" | "/" | "%"
 
-ON_POLICY_ACTION.2: /(?<=[ \t])on[ \t]+(?:create|update|read)(?=[ \t]+[A-Za-z_])/
+ON_POLICY_ACTION.2: /(?<=[ \t])on[ \t]+(?:create|update|read|delete)(?=[ \t]+[A-Za-z_])/
 ON_SCOPE.2: /(?<=[ \t])on[ \t]+(?:create|update)(?=[ \t]*(?::|[A-Za-z_]))/
 LINEAR: "linear"
 IDENT: /[A-Za-z][A-Za-z0-9_]*|_[A-Za-z0-9_]+/

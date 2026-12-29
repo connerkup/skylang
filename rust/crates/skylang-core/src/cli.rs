@@ -372,6 +372,9 @@ fn cmd_check(args: &[String]) -> i32 {
         }
         Ok(prog) => {
             let mut rep = verify_program_constructive(&prog);
+            if !strict_no_oracle {
+                crate::verify_surface::discharge_queries_and_screens(&prog, &mut rep);
+            }
             let can_use_z3 = use_z3 && !no_z3 && !strict_no_oracle;
             let has_hard_err = rep.diagnostics.iter().any(|d| {
                 d.code != "LXE301"
@@ -1811,6 +1814,7 @@ fn cmd_build(args: &[String]) -> i32 {
         None
     } else {
         let mut rep = verify_program_constructive(&prog);
+        crate::verify_surface::discharge_queries_and_screens(&prog, &mut rep);
         if rep.halted || !rep.passed {
             let has_hard_err = rep.diagnostics.iter().any(|d| {
                 d.code != "LXE301"

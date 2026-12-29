@@ -651,7 +651,7 @@ fn emit_policy_and_transition_checks(
             let action_ok = match pol.action.as_deref() {
                 Some("create") => is_constructed,
                 Some("update") => !is_constructed,
-                Some("read") => false,
+                Some("read") | Some("delete") => false,
                 _ => true,
             };
             if !action_ok {
@@ -3040,6 +3040,53 @@ system DeletePolTest {
         assert!(
             pre_del.contains("if !(((actor.sub) == (d.owner_id))) { return Err(ApiError::new(StatusCode::FORBIDDEN, \"FORBIDDEN\")); }"),
             "expected delete policy check before DELETE"
+        );
+    }
+
+    #[test]
+    fn rust_axum_runs_on_delete_policy_only_on_delete() {
+        let src = r#"
+system OnDeleteRs {
+  principal User {
+    sub: UUID
+  }
+  entity Doc {
+    id: UUID
+    ownerId: UUID
+  }
+  store Docs: Relational<Doc>
+  policy doc_del on delete Doc: actor.sub == row.ownerId
+
+  contract CreateDoc(actor: User, id: UUID) {
+    guarantee: Atomic
+    onExecute {
+      d = Doc(id: id, ownerId: actor.sub)
+      Docs.save(d)
+    }
+  }
+  contract DeleteDoc(actor: User, id: UUID) {
+    guarantee: Atomic
+    onExecute {
+      d = Docs.get(Doc, id) else reject("NOT_FOUND")
+      Docs.delete(d)
+    }
+  }
+}
+"#;
+        let prog = crate::parser::parse_source(src).expect("parse should succeed");
+        let files = emit_rust_axum_files(&prog.systems[0], "{}").expect("emit should succeed");
+        let lib = files.get("src/lib.rs").expect("lib.rs");
+        let create_start = lib.find("async fn exec_create_doc(").expect("exec_create_doc");
+        let del_start = lib.find("async fn exec_delete_doc(").expect("exec_delete_doc");
+        let create_body = &lib[create_start..del_start];
+        let del_body = &lib[del_start..];
+        assert!(
+            !create_body.contains("StatusCode::FORBIDDEN"),
+            "on delete policy must not run on create/save:\n{create_body}"
+        );
+        assert!(
+            del_body.contains("if !(((actor.sub) == (d.owner_id))) { return Err(ApiError::new(StatusCode::FORBIDDEN, \"FORBIDDEN\")); }"),
+            "on delete policy must run before DELETE:\n{del_body}"
         );
     }
 }

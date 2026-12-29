@@ -75,6 +75,33 @@ fn parse_relation_fk(line: &str) -> Option<String> {
     list.into_iter().next()
 }
 
+fn parse_prisma_map_attr(line: &str, attr: &str) -> Option<String> {
+    let bytes = line.as_bytes();
+    let mut search_from = 0;
+    while let Some(rel) = line[search_from..].find(attr) {
+        let pos = search_from + rel;
+        if attr == "@map" && pos > 0 && bytes[pos - 1] == b'@' {
+            search_from = pos + attr.len();
+            continue;
+        }
+        let after = line[pos + attr.len()..].trim_start();
+        if let Some(inner) = after.strip_prefix('(') {
+            if let Some(end) = inner.find(')') {
+                let mut arg = inner[..end].trim();
+                if let Some(rest) = arg.strip_prefix("name:") {
+                    arg = rest.trim();
+                }
+                let unquoted = arg.trim_matches('"').trim();
+                if !unquoted.is_empty() {
+                    return Some(unquoted.to_string());
+                }
+            }
+        }
+        search_from = pos + attr.len();
+    }
+    None
+}
+
 /// Extract entities and lift tasks from Prisma schema text (Wasm-safe).
 pub(crate) fn extract_prisma_entities(
     source: &str,
@@ -150,8 +177,15 @@ pub(crate) fn extract_prisma_entities(
         let mut uniques: Vec<Vec<String>> = Vec::new();
         let mut indexes: Vec<Vec<String>> = Vec::new();
         let mut fk_upgrades: BTreeMap<String, String> = BTreeMap::new();
+        let mut mapped_table: Option<String> = None;
 
         for line in &body {
+            if line.starts_with("@@map") {
+                if let Some(tbl) = parse_prisma_map_attr(line, "@@map") {
+                    mapped_table = Some(tbl);
+                }
+                continue;
+            }
             if line.starts_with("@@id") {
                 let cols = parse_bracket_ident_list(line);
                 if !cols.is_empty() && !uniques.contains(&cols) {
@@ -251,8 +285,11 @@ pub(crate) fn extract_prisma_entities(
             if is_unique {
                 uniques.push(vec![field_name.clone()]);
             }
+            let mapped_col = parse_prisma_map_attr(line, "@map")
+                .filter(|c| c != &field_name);
             fields.push(ImportedField {
                 name: field_name,
+                source_name: mapped_col,
                 loom_type: loom_ty,
                 original_type: raw_ty.to_string(),
                 nullable,
@@ -278,7 +315,7 @@ pub(crate) fn extract_prisma_entities(
 
         entities.push(ImportedEntity {
             name: ent_name,
-            source_name: raw_name,
+            source_name: mapped_table.unwrap_or(raw_name),
             fields,
             invariants: Vec::new(),
             uniques,
@@ -308,4 +345,31 @@ pub fn import_prisma(source: &str, system_name: Option<&str>) -> Result<ImportRe
         extra_tasks,
         warnings,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_prisma_map_and_double_map_metadata() {
+        let schema = r#"
+model Website {
+  id     String @id @map("website_id") @db.Uuid
+  userId String @map("user_id") @db.Uuid
+  name   String
+  @@map("website")
+}
+"#;
+        let res = import_prisma(schema, Some("MappedApp")).expect("import prisma");
+        assert!(res.verified_e3);
+        assert!(res.source_lx.contains("// @map table=website"));
+        assert_eq!(res.schema_mappings.len(), 1);
+        let m = &res.schema_mappings[0];
+        assert_eq!(m.entity, "Website");
+        assert_eq!(m.table, "website");
+        assert_eq!(m.columns.get("id").map(String::as_str), Some("website_id"));
+        assert_eq!(m.columns.get("userId").map(String::as_str), Some("user_id"));
+        assert!(!m.columns.contains_key("name"));
+    }
 }
