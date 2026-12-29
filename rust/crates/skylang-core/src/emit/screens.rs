@@ -2491,6 +2491,7 @@ function rejectCode(error: unknown): string {
   return error !== null && typeof error === "object" && "code" in error && typeof error.code === "string"
     ? error.code : "REQUEST_FAILED";
 }
+void [unwrapOptional, unwrapOr, equal, rejectCode];
 "#;
 
 const STORE_TEMPLATE: &str = r#"
@@ -2502,6 +2503,7 @@ export interface ScreenOptions {
 }
 
 export function createScreen(client: ScreenClient, opts: ScreenOptions = {}) {
+  void client;
   let state = Object.freeze(initialState());
 $trace_setup
   let lastRefusal: string | null = null;
