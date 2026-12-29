@@ -20,6 +20,7 @@ pub const LIFT_PLAN_SCHEMA: &str = "skylang.lift_plan.v1";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportedField {
     pub name: String,
+    pub source_name: Option<String>,
     pub loom_type: String,
     pub original_type: String,
     pub nullable: bool,
@@ -27,6 +28,27 @@ pub struct ImportedField {
     pub is_unique: bool,
     pub fk_target: Option<String>,
     pub enum_values: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SchemaMapping {
+    pub entity: String,
+    pub table: String,
+    pub columns: BTreeMap<String, String>,
+}
+
+impl SchemaMapping {
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        m.insert("entity".to_string(), JsonValue::Str(self.entity.clone()));
+        m.insert("table".to_string(), JsonValue::Str(self.table.clone()));
+        let mut cols = BTreeMap::new();
+        for (k, v) in &self.columns {
+            cols.insert(k.clone(), JsonValue::Str(v.clone()));
+        }
+        m.insert("columns".to_string(), JsonValue::Object(cols));
+        JsonValue::Object(m)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,6 +116,7 @@ pub struct ImportResult {
     pub contracts_imported: usize,
     pub invariants_inferred: Vec<(String, String, String)>,
     pub lift_plan: Vec<LiftTask>,
+    pub schema_mappings: Vec<SchemaMapping>,
     pub warnings: Vec<String>,
     pub source_lx: String,
     pub verified_e3: bool,
@@ -130,6 +153,17 @@ impl ImportResult {
             "lift_plan".to_string(),
             JsonValue::Array(self.lift_plan.iter().map(LiftTask::to_json).collect()),
         );
+        if !self.schema_mappings.is_empty() {
+            m.insert(
+                "schema_mappings".to_string(),
+                JsonValue::Array(
+                    self.schema_mappings
+                        .iter()
+                        .map(SchemaMapping::to_json)
+                        .collect(),
+                ),
+            );
+        }
         m.insert(
             "warnings".to_string(),
             JsonValue::Array(self.warnings.iter().cloned().map(JsonValue::Str).collect()),
@@ -169,6 +203,17 @@ impl ImportResult {
             "lift_plan".to_string(),
             JsonValue::Array(self.lift_plan.iter().map(LiftTask::to_json).collect()),
         );
+        if !self.schema_mappings.is_empty() {
+            m.insert(
+                "schema_mappings".to_string(),
+                JsonValue::Array(
+                    self.schema_mappings
+                        .iter()
+                        .map(SchemaMapping::to_json)
+                        .collect(),
+                ),
+            );
+        }
         m.insert(
             "warnings".to_string(),
             JsonValue::Array(self.warnings.iter().cloned().map(JsonValue::Str).collect()),
@@ -411,6 +456,7 @@ fn ensure_entity_ids(entities: &mut [ImportedEntity], warnings: &mut Vec<String>
                 0,
                 ImportedField {
                     name: "id".to_string(),
+                    source_name: None,
                     loom_type: "UUID".to_string(),
                     original_type: "synthesized".to_string(),
                     nullable: false,
@@ -500,6 +546,9 @@ fn render_loom_system(
     }
 
     for ent in entities {
+        if ent.source_name != ent.name {
+            lines.push(format!("  // @map table={}", ent.source_name));
+        }
         lines.push(format!("  entity {} {{", ent.name));
         for f in &ent.fields {
             lines.push(format!("    {}: {}", f.name, f.loom_type));
@@ -833,6 +882,25 @@ pub(crate) fn finalize_import(
         contracts.len()
     };
 
+    let mut schema_mappings = Vec::new();
+    for ent in &entities {
+        let mut columns = BTreeMap::new();
+        for f in &ent.fields {
+            if let Some(ref sn) = f.source_name {
+                if sn != &f.name {
+                    columns.insert(f.name.clone(), sn.clone());
+                }
+            }
+        }
+        if ent.source_name != ent.name || !columns.is_empty() {
+            schema_mappings.push(SchemaMapping {
+                entity: ent.name.clone(),
+                table: ent.source_name.clone(),
+                columns,
+            });
+        }
+    }
+
     ImportResult {
         schema: LIFT_PLAN_SCHEMA.to_string(),
         kind: kind.to_string(),
@@ -841,6 +909,7 @@ pub(crate) fn finalize_import(
         contracts_imported,
         invariants_inferred,
         lift_plan,
+        schema_mappings,
         warnings,
         source_lx,
         verified_e3,

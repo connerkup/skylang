@@ -788,6 +788,7 @@ pub(crate) fn extract_sql_entities(
                     }
                     entities[eidx].fields.push(ImportedField {
                         name: field_name,
+                        source_name: None,
                         loom_type: loom_ty,
                         original_type: raw_ty,
                         nullable: !is_not_null,
@@ -944,6 +945,7 @@ pub(crate) fn extract_sql_entities(
             col_map.insert(raw_col.to_ascii_lowercase(), field_name.clone());
             fields.push(ImportedField {
                 name: field_name,
+                source_name: None,
                 loom_type: loom_ty,
                 original_type: raw_ty,
                 nullable,

@@ -333,6 +333,7 @@ pub(crate) fn extract_express_routes(
                 fields: vec![
                     ImportedField {
                         name: "id".to_string(),
+                        source_name: None,
                         loom_type: "UUID".to_string(),
                         original_type: "route-id".to_string(),
                         nullable: false,
@@ -343,6 +344,7 @@ pub(crate) fn extract_express_routes(
                     },
                     ImportedField {
                         name: "status".to_string(),
+                        source_name: None,
                         loom_type: "Enum(Active, Archived)".to_string(),
                         original_type: "inferred".to_string(),
                         nullable: false,
@@ -373,6 +375,7 @@ pub(crate) fn extract_express_routes(
             };
             ent.fields.push(ImportedField {
                 name: bf.clone(),
+                source_name: None,
                 loom_type: loom_ty.to_string(),
                 original_type: "req".to_string(),
                 nullable: false,
@@ -489,6 +492,7 @@ pub fn import_express(source: &str, system_name: Option<&str>) -> Result<ImportR
             fields: vec![
                 ImportedField {
                     name: "id".to_string(),
+                    source_name: None,
                     loom_type: "UUID".to_string(),
                     original_type: "synthesized".to_string(),
                     nullable: false,
@@ -499,6 +503,7 @@ pub fn import_express(source: &str, system_name: Option<&str>) -> Result<ImportR
                 },
                 ImportedField {
                     name: "status".to_string(),
+                    source_name: None,
                     loom_type: "Enum(Active, Archived)".to_string(),
                     original_type: "synthesized".to_string(),
                     nullable: false,

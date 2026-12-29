@@ -24,6 +24,7 @@ pub mod smt;
 pub mod studio;
 pub mod summary;
 pub mod ui_audit;
+pub mod verify_surface;
 
 #[cfg(test)]
 mod tests {

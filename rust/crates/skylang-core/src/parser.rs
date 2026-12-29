@@ -1463,7 +1463,7 @@ impl Cursor {
         })
     }
 
-    /// `policy Name on [create|update|read] Entity[.field]: <expr>`
+    /// `policy Name on [create|update|read|delete] Entity[.field]: <expr>`
     fn parse_policy(&mut self) -> Result<Policy, ParseError> {
         let tok = self.next(); // 'policy'
         let (name, _) = self.expect_ident()?;
@@ -1476,7 +1476,10 @@ impl Cursor {
                 col: t.col,
             });
         }
-        let action = if (self.at_ident("create") || self.at_ident("update") || self.at_ident("read"))
+        let action = if (self.at_ident("create")
+            || self.at_ident("update")
+            || self.at_ident("read")
+            || self.at_ident("delete"))
             && matches!(self.toks.get(self.pos + 1).map(|t| &t.kind), Some(TokKind::Ident(_)))
         {
             Some(self.expect_ident()?.0)

@@ -580,7 +580,7 @@ fn emit_policy_and_transition_checks(
             let action_ok = match pol.action.as_deref() {
                 Some("create") => is_constructed,
                 Some("update") => !is_constructed,
-                Some("read") => false,
+                Some("read") | Some("delete") => false,
                 _ => true,
             };
             if !action_ok {
@@ -3020,6 +3020,53 @@ system DeletePolGoTest {
         assert!(
             pre_del.contains("if !(((actor.Sub) == (d.OwnerId))) { return nil, &apiError{Status: http.StatusForbidden, Code: \"FORBIDDEN\"} }"),
             "expected delete policy check before DELETE:\n{pre_del}"
+        );
+    }
+
+    #[test]
+    fn go_pgx_runs_on_delete_policy_only_on_delete() {
+        let src = r#"
+system OnDeleteGo {
+  principal User {
+    sub: UUID
+  }
+  entity Doc {
+    id: UUID
+    ownerId: UUID
+  }
+  store Docs: Relational<Doc>
+  policy doc_del on delete Doc: actor.sub == row.ownerId
+
+  contract CreateDoc(actor: User, id: UUID) {
+    guarantee: Atomic
+    onExecute {
+      d = Doc(id: id, ownerId: actor.sub)
+      Docs.save(d)
+    }
+  }
+  contract DeleteDoc(actor: User, id: UUID) {
+    guarantee: Atomic
+    onExecute {
+      d = Docs.get(Doc, id) else reject("NOT_FOUND")
+      Docs.delete(d)
+    }
+  }
+}
+"#;
+        let prog = parse_source(src).expect("parse should succeed");
+        let files = emit_go_pgx_files(&prog.systems[0], "{}").expect("emit should succeed");
+        let main_go = files.get("main.go").expect("main.go");
+        let create_start = main_go.find("func (s *server) execCreateDoc(").expect("execCreateDoc");
+        let del_start = main_go.find("func (s *server) execDeleteDoc(").expect("execDeleteDoc");
+        let create_body = &main_go[create_start..del_start];
+        let del_body = &main_go[del_start..];
+        assert!(
+            !create_body.contains("StatusForbidden"),
+            "on delete policy must not run on create/save:\n{create_body}"
+        );
+        assert!(
+            del_body.contains("if !(((actor.Sub) == (d.OwnerId))) { return nil, &apiError{Status: http.StatusForbidden, Code: \"FORBIDDEN\"} }"),
+            "on delete policy must run before DELETE:\n{del_body}"
         );
     }
 }

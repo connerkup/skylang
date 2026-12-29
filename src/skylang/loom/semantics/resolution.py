@@ -845,7 +845,7 @@ def resolve_system(system: System, *, source_dir: Optional[Path] = None) -> Reso
             )
 
     for policy in getattr(system, "policies", []):
-        if getattr(policy, "action", None) in ("create", "read") and policy.field_name is not None:
+        if getattr(policy, "action", None) in ("create", "read", "delete") and policy.field_name is not None:
             raise ResolutionError(
                 f"policy {policy.name} with action {policy.action!r} cannot target a specific field {policy.entity}.{policy.field_name}",
                 code="LXR004",
