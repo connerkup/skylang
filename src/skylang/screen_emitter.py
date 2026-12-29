@@ -284,10 +284,19 @@ PERFORM
             scope_type=scope_type, scope_value=scope_value,
         )
         collection_method = "    setCollection,\n"
+    scoped_fields = [_quote(item.name) for item in screen.state if item.scoped]
     reset_collections = ""
-    if scope_field and screen.collections:
+    if scope_field and scoped_fields:
+        scoped_resets = "".join(f", [{field}]: reset[{field}]" for field in scoped_fields)
         reset_collections = (
-            f"    if (result.draft[{scope_field}] !== state[{scope_field}]) {{\n"
+            f'    if (!("refusal" in result) && result.draft[{scope_field}] !== state[{scope_field}]) {{\n'
+            "      const reset = initialState();\n"
+            f"      result.draft = {{ ...result.draft{scoped_resets}{empty_collections} }};\n"
+            "    }\n"
+        )
+    elif scope_field and screen.collections:
+        reset_collections = (
+            f'    if (!("refusal" in result) && result.draft[{scope_field}] !== state[{scope_field}]) {{\n'
             f"      result.draft = {{ ...result.draft{empty_collections} }};\n"
             "    }\n"
         )
@@ -367,6 +376,7 @@ export interface ScreenOptions {
 
 export function createScreen(client: ScreenClient, opts: ScreenOptions = {}) {
   void client;
+  void opts;
   let state = Object.freeze(initialState());
 $trace_setup
   let lastRefusal: string | null = null;
@@ -398,7 +408,7 @@ $pending_state
 
   function apply(event: ScreenEvent | Completion) {
     const result = evaluate(event, () => crypto.randomUUID());
-$monitor_step
+$reset_collections$monitor_step
     if ("refusal" in result) {
       if (lastRefusal !== result.refusal) {
         lastRefusal = result.refusal;
@@ -408,7 +418,7 @@ $monitor_step
     }
 
 $pending
-$reset_collections    const changed = (Object.keys(result.draft) as (keyof State)[]).some(
+    const changed = (Object.keys(result.draft) as (keyof State)[]).some(
       (key) => !Object.is(state[key], result.draft[key]),
     );
     const notifyCommit = changed || lastRefusal !== null;

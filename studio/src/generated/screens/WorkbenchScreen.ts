@@ -109,6 +109,7 @@ export interface ScreenOptions {
 
 export function createScreen(client: ScreenClient, opts: ScreenOptions = {}) {
   void client;
+  void opts;
   let state = Object.freeze(initialState());
 
   let lastRefusal: string | null = null;

@@ -2033,9 +2033,24 @@ fn emit_core(screen: &ScreenDecl, ctx: &SysCtx<'_>) -> String {
             .replace("$scope_value", &scope_value);
         (sc, "    setCollection,\n".to_string())
     };
-    let reset_collections = match (&scope_field, screen.collections.is_empty()) {
-        (Some(sf), false) => format!(
-            "    if (result.draft[{sf}] !== state[{sf}]) {{\n      result.draft = {{ ...result.draft{empty_collections} }};\n    }}\n"
+    let scoped_fields: Vec<String> = screen
+        .state
+        .iter()
+        .filter(|v| v.scoped)
+        .map(|v| json_quote(&v.name))
+        .collect();
+    let reset_collections = match (&scope_field, screen.collections.is_empty(), scoped_fields.is_empty()) {
+        (Some(sf), _, false) => {
+            let scoped_resets: String = scoped_fields
+                .iter()
+                .map(|f| format!(", [{f}]: reset[{f}]"))
+                .collect();
+            format!(
+                "    if (!(\"refusal\" in result) && result.draft[{sf}] !== state[{sf}]) {{\n      const reset = initialState();\n      result.draft = {{ ...result.draft{scoped_resets}{empty_collections} }};\n    }}\n"
+            )
+        }
+        (Some(sf), false, true) => format!(
+            "    if (!(\"refusal\" in result) && result.draft[{sf}] !== state[{sf}]) {{\n      result.draft = {{ ...result.draft{empty_collections} }};\n    }}\n"
         ),
         _ => String::new(),
     };
@@ -2504,6 +2519,7 @@ export interface ScreenOptions {
 
 export function createScreen(client: ScreenClient, opts: ScreenOptions = {}) {
   void client;
+  void opts;
   let state = Object.freeze(initialState());
 $trace_setup
   let lastRefusal: string | null = null;
@@ -2535,7 +2551,7 @@ $pending_state
 
   function apply(event: ScreenEvent | Completion) {
     const result = evaluate(event, () => crypto.randomUUID());
-$monitor_step
+$reset_collections$monitor_step
     if ("refusal" in result) {
       if (lastRefusal !== result.refusal) {
         lastRefusal = result.refusal;
@@ -2545,7 +2561,7 @@ $monitor_step
     }
 
 $pending
-$reset_collections    const changed = (Object.keys(result.draft) as (keyof State)[]).some(
+    const changed = (Object.keys(result.draft) as (keyof State)[]).some(
       (key) => !Object.is(state[key], result.draft[key]),
     );
     const notifyCommit = changed || lastRefusal !== null;
@@ -2685,3 +2701,66 @@ export function useScreen<State, Derived, Event, Route>(screen: {
            route: screen.route(), lastRefusal };
 }
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn emits_void_opts_and_scoped_state_auto_reset_before_monitor() {
+        let src = r#"system ScopedResetDemo {
+  stitch Events {
+    Switch(nextScope: String)
+    SetStep(nextStep: Int)
+  }
+  screen DemoScreen via Events {
+    state scopeId: String = ""
+    scope scopeId
+    scoped state step: Int = 1
+    scoped state note: Optional<String> = none
+    invariant step_ok: step >= 1
+    on Switch(nextScope) {
+      scopeId = nextScope
+    }
+    on SetStep(nextStep) {
+      step = nextStep
+    }
+  }
+  stitch BareEvents {
+    Toggle()
+  }
+  screen BareScreen via BareEvents {
+    state open: Bool = false
+    on Toggle() {
+      open = !open
+    }
+  }
+}
+"#;
+        let prog = crate::parser::parse_source(src).expect("parse screen fixture");
+        let files = emit_screen_files(&prog.systems[0]).expect("emit screens");
+
+        let bare = &files["screens/BareScreen.ts"];
+        assert!(
+            bare.contains("  void client;\n  void opts;\n"),
+            "BareScreen should mark opts used:\n{bare}"
+        );
+
+        let demo = &files["screens/DemoScreen.ts"];
+        assert!(
+            demo.contains("  void client;\n  void opts;\n"),
+            "DemoScreen should mark opts used:\n{demo}"
+        );
+        let reset_snippet = "    if (!(\"refusal\" in result) && result.draft[\"scopeId\"] !== state[\"scopeId\"]) {\n      const reset = initialState();\n      result.draft = { ...result.draft, [\"step\"]: reset[\"step\"], [\"note\"]: reset[\"note\"] };\n    }\n";
+        assert!(
+            demo.contains(reset_snippet),
+            "DemoScreen should auto-reset scoped state fields:\n{demo}"
+        );
+        let reset_pos = demo.find(reset_snippet).expect("reset snippet position");
+        let monitor_pos = demo.find("if (trace) {").expect("monitor step position");
+        assert!(
+            reset_pos < monitor_pos,
+            "scoped state reset must run before assertInvariants monitor check"
+        );
+    }
+}
