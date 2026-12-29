@@ -3372,9 +3372,37 @@ mod tests {
             let mut seen_paths = Vec::new();
             for _ in 0..3 {
                 let (mut sock, _) = listener.accept().unwrap();
-                let mut buf = vec![0u8; 65536];
-                let n = sock.read(&mut buf).unwrap();
-                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let mut raw = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = sock.read(&mut tmp).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let end = pos + 4;
+                            let hdr = String::from_utf8_lossy(&raw[..end]);
+                            for line in hdr.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse::<usize>().unwrap_or(0);
+                                    }
+                                }
+                            }
+                            header_end = Some(end);
+                        }
+                    }
+                    if let Some(end) = header_end {
+                        if raw.len() >= end + content_len {
+                            break;
+                        }
+                    }
+                }
+                let req = String::from_utf8_lossy(&raw).to_string();
                 let first_line = req.lines().next().unwrap_or("");
                 let path = first_line.split_whitespace().nth(1).unwrap_or("").to_string();
                 let body = match path.as_str() {
@@ -3393,6 +3421,8 @@ mod tests {
                     body.len()
                 );
                 sock.write_all(resp.as_bytes()).unwrap();
+                let _ = sock.flush();
+                let _ = sock.shutdown(std::net::Shutdown::Write);
             }
             seen_paths
         });

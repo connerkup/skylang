@@ -1242,6 +1242,8 @@ function _fromI64(v: bigint): number {{
   return n;
 }}
 
+void [_decodeBase64, _toI64, _fromI64];
+
 export interface SkyLangClientOptions {{
   baseUrl: string;
   getToken?: () => string | null | Promise<string | null>;

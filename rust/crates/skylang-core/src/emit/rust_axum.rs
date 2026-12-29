@@ -853,8 +853,13 @@ fn emit_contract_stmts(
             } => {
                 let cond = emit_expr(condition, bindings, enum_values, refinements, &empty_alias);
                 let rc = reject.as_deref().unwrap_or("PRECONDITION_FAILED");
+                let status_expr = match rc {
+                    "FORBIDDEN" => "StatusCode::FORBIDDEN",
+                    "INVALID_TRANSITION" => "StatusCode::CONFLICT",
+                    _ => "StatusCode::BAD_REQUEST",
+                };
                 out.push(format!(
-                    "{indent}if !({cond}) {{ return Err(ApiError::new(StatusCode::BAD_REQUEST, {rc:?})); }}"
+                    "{indent}if !({cond}) {{ return Err(ApiError::new({status_expr}, {rc:?})); }}"
                 ));
             }
             Stmt::Let {
@@ -1009,6 +1014,26 @@ fn emit_contract_stmts(
                 for t in targets {
                     if let Expr::Name(binding) = t {
                         if let Some(ename) = bindings.get(binding) {
+                            if let Some(pv) = principal_var {
+                                if let Some(ent) = entities.get(ename.as_str()) {
+                                    let lb = rs_ident(binding);
+                                    for pol in policies {
+                                        if pol.entity != ent.name {
+                                            continue;
+                                        }
+                                        if !matches!(pol.action.as_deref(), None | Some("delete") | Some("update")) {
+                                            continue;
+                                        }
+                                        let mut alias_map = BTreeMap::new();
+                                        alias_map.insert("actor".to_string(), rs_ident(pv));
+                                        alias_map.insert("row".to_string(), lb.clone());
+                                        let cond = emit_expr(&pol.expr, bindings, enum_values, refinements, &alias_map);
+                                        out.push(format!(
+                                            "{indent}if !({cond}) {{ return Err(ApiError::new(StatusCode::FORBIDDEN, \"FORBIDDEN\")); }}"
+                                        ));
+                                    }
+                                }
+                            }
                             let tbl = table_name(ename);
                             let sql = format!("DELETE FROM {tbl} WHERE id = $1::TEXT::uuid");
                             out.push(format!(
@@ -2873,11 +2898,12 @@ async fn main() {{\n\
     );
 
     let dockerfile = format!(
-        "FROM rust:1.85-slim AS builder\n\
+        "FROM rust:1.91-slim AS builder\n\
 WORKDIR /app\n\
 COPY . .\n\
 RUN cargo build --release\n\
-FROM debian:bookworm-slim\n\
+FROM debian:trixie-slim\n\
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*\n\
 COPY --from=builder /app/target/release/{pkg_name} /usr/local/bin/app\n\
 EXPOSE 3000\n\
 CMD [\"app\"]\n"
@@ -2973,5 +2999,47 @@ mod tests {
         assert!(lib.contains("access-control-allow-origin"));
         assert!(lib.contains("TOKEN_EXPIRED"));
         assert!(main.contains("CORS_ALLOW_ORIGINS"));
+    }
+
+    #[test]
+    fn rust_axum_emits_trixie_dockerfile_ensure_statuses_and_delete_policy() {
+        let src = r#"
+system DeletePolTest {
+  principal User {
+    sub: UUID
+  }
+  entity Doc {
+    id: UUID
+    ownerId: UUID
+  }
+  store Docs: Relational<Doc>
+  policy doc_owner on update Doc: actor.sub == row.ownerId
+
+  contract RemoveDoc(actor: User, id: UUID) {
+    guarantee: Atomic
+    onExecute {
+      d = Docs.get(Doc, id) else reject("NOT_FOUND")
+      ensure d.ownerId == actor.sub else reject("FORBIDDEN")
+      ensure d.id != id else reject("INVALID_TRANSITION")
+      Docs.delete(d)
+    }
+  }
+}
+"#;
+        let prog = crate::parser::parse_source(src).expect("parse should succeed");
+        let files = emit_rust_axum_files(&prog.systems[0], "{}").expect("emit should succeed");
+        let df = files.get("Dockerfile").expect("Dockerfile");
+        let lib = files.get("src/lib.rs").expect("lib.rs");
+        assert!(df.contains("FROM rust:1.91-slim AS builder"));
+        assert!(df.contains("FROM debian:trixie-slim"));
+        assert!(df.contains("ca-certificates"));
+        assert!(lib.contains("ApiError::new(StatusCode::FORBIDDEN, \"FORBIDDEN\")"));
+        assert!(lib.contains("ApiError::new(StatusCode::CONFLICT, \"INVALID_TRANSITION\")"));
+        let del_pos = lib.find("DELETE FROM docs WHERE id = $1::TEXT::uuid").expect("DELETE sql");
+        let pre_del = &lib[..del_pos];
+        assert!(
+            pre_del.contains("if !(((actor.sub) == (d.owner_id))) { return Err(ApiError::new(StatusCode::FORBIDDEN, \"FORBIDDEN\")); }"),
+            "expected delete policy check before DELETE"
+        );
     }
 }
