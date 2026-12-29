@@ -503,3 +503,78 @@ async function main() {
 
 main().catch(error => { console.error(error); process.exitCode = 1; });
 """)
+
+
+def test_scoped_state_auto_resets_and_strict_unused_opts():
+    from skylang.loom.ir.transition import lower_program
+    from skylang.loom.parser import parse_source
+    from skylang.loom.semantics.ergonomics import desugar_ergonomics
+    from skylang.loom.semantics.resolution import resolve_system
+    from skylang.screen_emitter import emit_screen_files
+
+    source = """
+    system ScopedAutoReset {
+      stitch Events {
+        Switch(wsId: String)
+        SetDraft(step: Int, note: Optional<String>)
+      }
+      screen Wizard via Events {
+        state workspaceId: String = ""
+        scope workspaceId
+        scoped state step: Int = 1
+        scoped state note: Optional<String> = none
+        derive hasNote: Bool = note.isSome
+        on Switch(wsId) {
+          ensure wsId != "blocked" else reject("BLOCKED")
+          workspaceId = wsId
+        }
+        on SetDraft(nextStep, nextNote) {
+          step = nextStep
+          note = nextNote
+        }
+      }
+    }
+    """
+    prog = parse_source(source)
+    desugar_ergonomics(prog)
+    resolved = resolve_system(prog.systems[0])
+    emitted = emit_screen_files(resolved, lower_program(prog))
+    generated = TSCHECK / "generated"
+    generated.mkdir(exist_ok=True)
+    with TemporaryDirectory(prefix="screen-scoped-reset-", dir=generated) as path:
+        workdir = Path(path)
+        (workdir / "client.ts").write_text("export function createClient() { return {}; }\n", encoding="utf-8")
+        for rel_path, content in emitted.items():
+            dest = workdir / rel_path
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(content, encoding="utf-8")
+        _tsc(workdir, "--noUnusedLocals", "--noUnusedParameters", "--outDir", "compiled")
+        _node(workdir / "compiled", "-", script=r"""
+const assert = require("node:assert/strict");
+const { createScreen } = require("./screens/Wizard");
+
+const s = createScreen({});
+s.dispatch({ type: "Switch", wsId: "ws-1" });
+s.dispatch({ type: "SetDraft", step: 4, note: "hello" });
+assert.equal(s.getState().step, 4);
+assert.equal(s.getState().note, "hello");
+
+// Re-dispatching same scope preserves scoped state.
+s.dispatch({ type: "Switch", wsId: "ws-1" });
+assert.equal(s.getState().step, 4);
+assert.equal(s.getState().note, "hello");
+
+// Refused scope switch preserves scoped state.
+s.dispatch({ type: "Switch", wsId: "blocked" });
+assert.equal(s.lastRefusal, "BLOCKED");
+assert.equal(s.getState().workspaceId, "ws-1");
+assert.equal(s.getState().step, 4);
+assert.equal(s.getState().note, "hello");
+
+// Switching to a new scope auto-resets every scoped state field.
+s.dispatch({ type: "Switch", wsId: "ws-2" });
+assert.equal(s.lastRefusal, null);
+assert.equal(s.getState().workspaceId, "ws-2");
+assert.equal(s.getState().step, 1);
+assert.equal(s.getState().note, null);
+""")
